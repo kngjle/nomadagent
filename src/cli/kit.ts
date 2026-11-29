@@ -1,0 +1,405 @@
+/**
+ * The pieces every command and every target shares, and the shape a target
+ * has: the CLI knows what an agent is, a target knows where it runs.
+ *
+ * Node's own modules only — `own` is run through `npx` out of someone else's
+ * `node_modules`, so it installs nothing and writes nothing there.
+ */
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+
+/** One flag's value: what it was given, or `true` when it was given alone. */
+export type Flag = string | boolean;
+
+/** Every flag of a command line, by name; a flag given twice is an array. */
+export type Values = Record<string, Flag | Flag[]>;
+
+/** What a command parsed from argv: flags by name, and the positionals. */
+export interface Parsed {
+	values: Values;
+	positionals: string[];
+}
+
+/** An agent name: the service name (Worker, Cloud Run) and the head of its database. */
+export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** Say why on stderr and stop; nothing was left changed. */
+export function fail(message: string): never {
+	console.error(`\n${message}`);
+	process.exit(1);
+}
+
+/** 32 bytes of randomness as one token: what `AUTH_TOKEN` is made of. */
+export function randomToken(): string {
+	return randomBytes(32).toString("base64url");
+}
+
+/** A command run and its output streamed; `input` goes to stdin, never to argv. */
+export interface RunResult {
+	code: number;
+	output: string;
+}
+
+/**
+ * Run `command` in `cwd` (the directory the user ran `own` in by default) and
+ * pass its output through. `input` goes to standard input, so a secret value
+ * stays out of the command line and the shell history.
+ */
+export function run(
+	command: string,
+	args: readonly string[],
+	shown: string,
+	input?: string,
+	cwd: string = process.cwd()
+): Promise<RunResult> {
+	console.log(`\n$ ${shown}`);
+	return new Promise((settle) => {
+		const child = spawn(command, args, {
+			cwd,
+			env: { ...process.env, FORCE_COLOR: "0" },
+			stdio: [input === undefined ? "inherit" : "pipe", "pipe", "pipe"]
+		});
+		let output = "";
+		const write = (chunk: Buffer): void => {
+			const text = chunk.toString();
+			output += text;
+			process.stdout.write(text);
+		};
+		child.stdout?.on("data", write);
+		child.stderr?.on("data", write);
+		child.on("error", (error) => settle({ code: 1, output: `${output}${error.message}` }));
+		child.on("close", (code) => settle({ code: code ?? 1, output }));
+		if (input !== undefined) child.stdin?.end(`${input}\n`);
+	});
+}
+
+/** `run`, but the output is collected instead of streamed (when a value is read from it). */
+export function capture(
+	command: string,
+	args: readonly string[],
+	shown: string,
+	cwd: string = process.cwd()
+): Promise<RunResult> {
+	console.log(`$ ${shown}`);
+	return new Promise((settle) => {
+		const child = spawn(command, args, {
+			cwd,
+			env: { ...process.env, FORCE_COLOR: "0" },
+			stdio: ["ignore", "pipe", "pipe"]
+		});
+		let output = "";
+		child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+		child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+		child.on("error", (error) => settle({ code: 1, output: error.message }));
+		child.on("close", (code) => settle({ code: code ?? 0, output }));
+	});
+}
+
+/** The temporary directories this run made, so none is left behind. */
+const STAGES = new Set<string>();
+
+/**
+ * A throwaway working directory holding only what one deploy uploads. A
+ * package installed through `npx` sits inside someone's `node_modules`, so
+ * every command that writes (`wrangler` leaves `.wrangler`, `gcloud` reads a
+ * build context) runs against this copy and it is deleted afterwards.
+ * `extra` adds generated files (`name → content`).
+ */
+export function stage(
+	packageRoot: string,
+	files: readonly string[],
+	extra: Record<string, string> = {},
+	prefix = "ownagent-"
+): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	STAGES.add(dir);
+	for (const entry of files) {
+		const from = resolve(packageRoot, entry);
+		if (existsSync(from)) cpSync(from, resolve(dir, entry), { recursive: true });
+	}
+	for (const [name, content] of Object.entries(extra)) {
+		const at = resolve(dir, name);
+		mkdirSync(dirname(at), { recursive: true });
+		writeFileSync(at, content);
+	}
+	return dir;
+}
+
+/** Delete every temporary directory this run made; one that will not go is left to the OS. */
+export function cleanStages(): void {
+	for (const dir of STAGES) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// A temporary directory — the OS clears it later.
+		}
+	}
+	STAGES.clear();
+}
+
+/** This package's root: the bundle in `dist/` or the sources in `src/`. */
+export function packageRootOf(start: string): string {
+	let at = resolve(start);
+	for (;;) {
+		const manifest = resolve(at, "package.json");
+		if (existsSync(manifest)) {
+			try {
+				if (JSON.parse(readFileSync(manifest, "utf8")).name === "ownagent") return at;
+			} catch {
+				// A broken package.json — keep walking up.
+			}
+		}
+		const parent = dirname(at);
+		if (parent === at) return resolve(start, "..");
+		at = parent;
+	}
+}
+
+/**
+ * Make sure a prebuilt bundle is in `dist/`. An installed package always has
+ * them (`files` carries `dist`); only a checkout where `npm run build` was
+ * forgotten builds here.
+ */
+export async function ensureBundle(packageRoot: string, name: string): Promise<string> {
+	const bundle = resolve(packageRoot, "dist", name);
+	if (existsSync(bundle)) return bundle;
+	const script = resolve(packageRoot, "scripts/build.mjs");
+	if (!existsSync(script)) {
+		fail(
+			`패키지에 번들이 없습니다: dist/${name}\n` +
+				`  ${packageRoot}\n` +
+				"  패키지를 다시 설치하거나 그 패키지에서 `npm run build` 를 실행하세요."
+		);
+	}
+	console.log(`\n번들을 만듭니다: dist/${name}`);
+	const built = await run(process.execPath, [script], "npm run build", undefined, packageRoot);
+	if (built.code !== 0 || !existsSync(bundle)) fail("번들 빌드가 실패했습니다. `npm run build` 의 출력을 확인하세요.");
+	return bundle;
+}
+
+/** `node_modules/.bin/<name>` above `dir`, or null when there is none. */
+export function findBinary(dir: string, name: string): string | null {
+	if (process.platform === "win32") return null;
+	let at = resolve(dir);
+	for (;;) {
+		const candidate = resolve(at, "node_modules/.bin", name);
+		if (existsSync(candidate)) return candidate;
+		const parent = dirname(at);
+		if (parent === at) return null;
+		at = parent;
+	}
+}
+
+/** One line from standard input; a non-interactive shell cannot answer, so it stops. */
+export async function askText(question: string): Promise<string> {
+	if (!process.stdin.isTTY) fail(`입력이 필요합니다: ${question}`);
+	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	try {
+		return (await rl.question(question)).trim();
+	} finally {
+		rl.close();
+	}
+}
+
+/** A question whose default is "no". */
+export async function confirmNo(question: string): Promise<boolean> {
+	const answer = (await askText(`${question} [y/N]: `)).toLowerCase();
+	return answer === "y" || answer === "yes";
+}
+
+/** A question whose default is "yes". */
+export async function confirm(question: string): Promise<boolean> {
+	const answer = (await askText(`${question} [Y/n]: `)).toLowerCase();
+	return answer === "" || answer === "y" || answer === "yes";
+}
+
+/**
+ * Whether to really delete: a dry run never does, `--yes` does without asking,
+ * and otherwise the agent's name has to be typed again. A non-interactive
+ * shell has nobody to ask, so it stops instead of guessing.
+ */
+export async function approveDestroy(name: string, values: Values): Promise<boolean> {
+	if (values["dry-run"] === true) return false;
+	if (values.yes === true) return true;
+	if (!process.stdin.isTTY) {
+		fail(
+			"비대화형 셸에서는 --yes 없이 지우지 않습니다.\n" +
+				"  확인할 사람이 없으니 아무것도 지우지 않고 멈췄습니다. 지우려면 --yes 를 붙여 다시 실행하세요."
+		);
+	}
+	console.log("\n되돌릴 수 없습니다.");
+	const answer = await askText(`계속하려면 에이전트 이름을 그대로 입력하세요 (${name}): `);
+	if (answer !== name) fail(`이름이 일치하지 않습니다: ${JSON.stringify(answer)}\n아무것도 지우지 않았습니다.`);
+	return true;
+}
+
+/** `--prompt` or `--prompt-file`: the agent's own instructions, or `""`. */
+export function promptText(values: Values): string {
+	if (values.prompt !== undefined && values["prompt-file"] !== undefined) {
+		fail("--prompt 와 --prompt-file 은 함께 쓸 수 없습니다.");
+	}
+	if (values["prompt-file"] !== undefined) {
+		if (typeof values["prompt-file"] !== "string") fail("--prompt-file 에는 경로를 넣으세요.");
+		const path = resolve(process.cwd(), values["prompt-file"]);
+		if (!existsSync(path)) fail(`프롬프트 파일이 없습니다: ${path}`);
+		const text = readFileSync(path, "utf8").trim();
+		if (text === "") fail(`프롬프트 파일이 비어 있습니다: ${path}`);
+		return text;
+	}
+	if (values.prompt === undefined) return "";
+	if (typeof values.prompt !== "string") fail("--prompt 에는 지시문을 넣으세요.");
+	return values.prompt.trim();
+}
+
+/**
+ * The `AUTH_TOKEN` to deploy with. `--token` uses the owner's own, `--generate-token`
+ * makes one, and neither (a fresh `create`) makes one too — an agent on a public
+ * address is locked unless the owner said otherwise.
+ */
+export function tokenText(
+	values: Values,
+	fallback: "generate" | "none" = "generate"
+): { token: string; generated: boolean } {
+	if (values.token !== undefined && values["generate-token"] === true) {
+		fail("--token 과 --generate-token 은 함께 쓸 수 없습니다.");
+	}
+	const given = values.token;
+	if (given !== undefined) {
+		if (typeof given !== "string" || given.trim() === "" || /\s/.test(given)) {
+			fail("--token 에는 공백·줄바꿈 없는 값을 넣으세요.");
+		}
+		return { token: given.trim(), generated: false };
+	}
+	if (values["generate-token"] === true) return { token: randomToken(), generated: true };
+	if (fallback === "generate") return { token: randomToken(), generated: true };
+	return { token: "", generated: false };
+}
+
+/** `--model`, checked against what the target can run. */
+export function modelText(
+	values: Values,
+	models: readonly string[]
+): string | undefined {
+	const model = values.model;
+	if (model === undefined) return undefined;
+	if (typeof model !== "string" || !models.includes(model)) {
+		fail(`지원하지 않는 모델입니다: ${String(model)}\n쓸 수 있는 모델:\n  ${models.join("\n  ")}`);
+	}
+	return model;
+}
+
+/** `--port`: 1 to 65535. */
+export function portOf(
+	values: Values,
+	fallback = 8787
+): number {
+	const raw = values.port;
+	if (raw === undefined) return fallback;
+	if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) fail(`--port 가 올바르지 않습니다: ${String(raw)}`);
+	const port = Number(raw.trim());
+	if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`--port 가 올바르지 않습니다: ${raw}`);
+	return port;
+}
+
+/** One flag's value, which must be a string when present. */
+export function textOf(
+	values: Values,
+	key: string,
+	label: string
+): string {
+	const value = values[key];
+	if (value === undefined) return "";
+	if (typeof value !== "string") fail(`${label} 에는 값을 넣으세요.`);
+	return value.trim();
+}
+
+/** What a target is handed to do its work. */
+export interface TargetContext {
+	/** The agent's name: its Worker, Cloud Run service, or directory on the server. */
+	name: string;
+	values: Values;
+	dryRun: boolean;
+	/** The directory `own` was run in. */
+	cwd: string;
+	/** This package's root: the bundles in `dist/` are what a target uploads. */
+	packageRoot: string;
+	/** The Gemini API key the target should inject, when it needs one. */
+	geminiKey: string;
+	run: typeof run;
+	capture: typeof capture;
+	fail: typeof fail;
+	askText: typeof askText;
+	confirm: typeof confirm;
+	confirmNo: typeof confirmNo;
+	approveDestroy: typeof approveDestroy;
+	findBinary: typeof findBinary;
+	promptText: typeof promptText;
+	tokenText: typeof tokenText;
+	modelText: typeof modelText;
+	portOf: typeof portOf;
+	textOf: typeof textOf;
+	stage: typeof stage;
+	ensureBundle: typeof ensureBundle;
+}
+
+/** What a target says it did: where the agent answers, and the token it runs behind. */
+export interface TargetResult {
+	url: string;
+	/** The token that locks the agent, when this run set one. */
+	token?: string;
+	/** Whether `token` was made by this run and has never been shown before. */
+	generated?: boolean;
+}
+
+/**
+ * One place an agent can run. The CLI hands a target the name and the options
+ * and lets it deal with its platform; a target never decides what an agent is.
+ */
+export interface Target {
+	/** `cf`, `gcp`, `server` — what `--target` takes. */
+	key: string;
+	title: string;
+	detail: string;
+	/** The models this target can run, first one the default. */
+	models: readonly string[];
+	/** Whether `create` needs a Gemini API key for this target. */
+	needsKey: boolean;
+	/** Create the resources and put the agent on them. */
+	deploy(ctx: TargetContext): Promise<TargetResult>;
+	/** Replace the code, keeping conversations, settings and `AUTH_TOKEN`. */
+	upgrade(ctx: TargetContext): Promise<TargetResult>;
+	/** Delete the resources, and the agent's data with them. */
+	destroy(ctx: TargetContext): Promise<void>;
+}
+
+/**
+ * The Gemini API key to deploy with: `--gemini-key`, else `GEMINI_API_KEY`,
+ * else a question. An empty answer means "make one in my project", which the
+ * `gcp` target does with the project's own service account, so the key never
+ * has to travel through the terminal.
+ */
+export async function geminiKeyFor(
+	values: Values,
+	dryRun: boolean
+): Promise<string> {
+	const given = typeof values["gemini-key"] === "string" ? values["gemini-key"].trim() : "";
+	if (given !== "") return given;
+	const fromEnv = (process.env.GEMINI_API_KEY ?? "").trim();
+	if (fromEnv !== "") return fromEnv;
+	if (dryRun) return "";
+	if (!process.stdin.isTTY) {
+		fail(
+			"Gemini API 키가 없습니다.\n" +
+				"  --gemini-key <키> 로 주거나 GEMINI_API_KEY 환경변수를 설정하세요.\n" +
+				"  키는 https://aistudio.google.com/apikey 에서 무료로 만든다 (cf 구성은 키가 필요 없다)."
+		);
+	}
+	const answer = await askText(
+		"Gemini API 키 — 엔터면 같은 프로젝트에 새로 발급 (https://aistudio.google.com/apikey): "
+	);
+	return answer;
+}
