@@ -1,0 +1,40 @@
+{
+	"name": "ownagent",
+	"version": "0.1.0",
+	"description": "자기 소유 에이전트 — 내 클라우드·내 서버에 만들고, 옮기고, 지우는 CLI(own)와 에이전트 본체. AG-UI 를 말하고 pi-durable 기억을 내 손에 쥔다.",
+	"license": "MIT",
+	"type": "module",
+	"bin": {
+		"own": "dist/cli.mjs",
+		"ownagent": "dist/cli.mjs"
+	},
+	"files": [
+		"dist",
+		"src",
+		"Dockerfile",
+		".dockerignore",
+		"README.md"
+	],
+	"engines": {
+		"node": ">=22.18"
+	},
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"prepack": "npm run build",
+		"check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
+		"test": "node --experimental-strip-types test/ownership-test.mjs && node --experimental-strip-types test/routes-test.mjs && node test/server-test.mjs && node --experimental-strip-types test/cli-test.mjs"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^5.20261123.1",
+		"@earendil-works/chord": "1.6.0",
+		"@earendil-works/pi-ai": "1.6.0",
+		"@earendil-works/pi-durable": "1.6.0",
+		"@earendil-works/pi-schema": "1.6.0",
+		"@modelcontextprotocol/client": "^2.4.0",
+		"@types/node": "^26.6.11",
+		"agents": "0.34.0",
+		"esbuild": "^0.28.2",
+		"typescript": "^5.9.3",
+		"wrangler": "4.166.0"
+	}
+}
