@@ -1,0 +1,179 @@
+#!/usr/bin/env node
+// CLI 시험 (`src/cli/index.ts` 를 직접 import 하고, 타깃·HTTP 만 가짜로 바꾼다):
+//   node --experimental-strip-types test/cli-test.mjs
+//  - 인자 파싱: --이름 값 · --이름=값 · 불리언 · 위치 인자 · 모르는 옵션.
+//  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
+//  - move 가 원본 /_export → 대상 create(같은 토큰) → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - --dry-run 이면 아무것도 부르지 않는다.
+import { parse, runCli, usage } from "../src/cli/index.ts";
+
+let passed = 0;
+const failures = [];
+function check(name, condition, detail) {
+	if (condition) {
+		passed += 1;
+		console.log(`  ok   ${name}`);
+		return;
+	}
+	failures.push(name);
+	console.log(`  FAIL ${name}${detail === undefined ? "" : ` — ${detail}`}`);
+}
+
+// ── 인자 ────────────────────────────────────────────────────────────────
+const parsed = parse(["create", "mybot", "--target", "gcp", "--model=gemini-2.5-flash", "--dry-run", "--region", "us-central1"]);
+check("명령과 이름을 읽는다", parsed.positionals[0] === "create" && parsed.positionals[1] === "mybot", JSON.stringify(parsed));
+check("--이름 값을 읽는다", parsed.values.target === "gcp");
+check("--이름=값 을 읽는다", parsed.values.model === "gemini-2.5-flash");
+check("불리언 플래그", parsed.values["dry-run"] === true);
+check("타깃의 플래그도 값으로 받는다", parsed.values.region === "us-central1");
+check("모르는 옵션은 오류", parse(["create", "--nope"]).error === undefined && parse(["-x"]).error !== undefined, JSON.stringify(parse(["-x"])));
+check("같은 플래그 두 번은 배열", Array.isArray(parse(["--project", "a", "--project", "b"]).values.project));
+
+const help = usage();
+check("도움말에 다섯 명령이 있다", ["create", "upgrade", "move", "delete", "dev"].every((word) => help.includes(`own ${word}`)), "");
+check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
+
+// ── 가짜 타깃 ───────────────────────────────────────────────────────────
+/** One target that only records what it was asked to do, in `calls` and in the shared `timeline`. */
+function fakeTarget(key, calls, timeline, options = {}) {
+	return {
+		key,
+		title: `가짜 ${key}`,
+		detail: "",
+		models: ["test-model"],
+		needsKey: options.needsKey === true,
+		async deploy(ctx) {
+			calls.push({ kind: "deploy", target: key, name: ctx.name, dryRun: ctx.dryRun, values: { ...ctx.values } });
+			timeline?.push(`deploy:${key}`);
+			// The token the command would deploy with: made here, as cf/gcp/server do.
+			const { token, generated } = ctx.tokenText(ctx.values);
+			return { url: `https://${key}.test/${ctx.name}`, token, generated };
+		},
+		async upgrade(ctx) {
+			calls.push({ kind: "upgrade", target: key, name: ctx.name, dryRun: ctx.dryRun });
+			timeline?.push(`upgrade:${key}`);
+			return { url: `https://${key}.test/${ctx.name}` };
+		},
+		async destroy(ctx) {
+			calls.push({ kind: "destroy", target: key, name: ctx.name, dryRun: ctx.dryRun });
+			timeline?.push(`destroy:${key}`);
+		}
+	};
+}
+
+const calls = [];
+const timeline = [];
+const cf = fakeTarget("cf", calls, timeline);
+const gcp = fakeTarget("gcp", calls, timeline);
+const server = fakeTarget("server", calls, timeline);
+
+const created = await runCli(["create", "mybot", "--target", "cf"], { targets: [cf, gcp, server] });
+check("create 가 deploy 를 부른다", calls.length === 1 && calls[0].kind === "deploy" && calls[0].name === "mybot", JSON.stringify(calls));
+check("create 가 만든 토큰을 돌려준다 (32바이트 base64url)", typeof created.token === "string" && created.token.length >= 40, String(created.token));
+check("create 가 주소를 돌려준다", created.url === "https://cf.test/mybot", String(created.url));
+
+calls.length = 0;
+await runCli(["create", "dry", "--target", "gcp", "--dry-run"], { targets: [cf, gcp, server] });
+check("create --dry-run 도 계획은 타깃에 넘긴다 (dryRun=true)", calls.length === 1 && calls[0].dryRun === true, JSON.stringify(calls));
+
+calls.length = 0;
+await runCli(["upgrade", "mybot", "--target", "gcp"], { targets: [cf, gcp, server] });
+check("upgrade 가 upgrade 를 부른다", calls.length === 1 && calls[0].kind === "upgrade" && calls[0].target === "gcp", JSON.stringify(calls));
+
+calls.length = 0;
+await runCli(["delete", "mybot", "--target", "server", "--yes"], { targets: [cf, gcp, server] });
+check("delete 가 destroy 를 부른다", calls.length === 1 && calls[0].kind === "destroy" && calls[0].target === "server", JSON.stringify(calls));
+
+// ── move ────────────────────────────────────────────────────────────────
+const snapshot = {
+	format: "ownagent.state",
+	version: 1,
+	exportedAt: "2026-11-30T00:00:00.000Z",
+	agent: {},
+	conversations: [{ id: 2 }],
+	entries: [],
+	tasks: [],
+	submissions: [],
+	documents: [],
+	threads: [],
+	mcp: []
+};
+const seen = [];
+const moveTransport = {
+	async export(url, token) {
+		seen.push({ kind: "export", url, token });
+		timeline.push("export");
+		return snapshot;
+	},
+	async import(url, token, body) {
+		seen.push({ kind: "import", url, token, conversations: body.conversations.length });
+		timeline.push("import");
+		return { conversations: 1, entries: 0, tasks: 0, submissions: 0, documents: 0, threads: 0, mcp: 0, skipped: 0 };
+	},
+	async health(url) {
+		seen.push({ kind: "health", url });
+		timeline.push("health");
+		return true;
+	},
+	async sessions(url, token) {
+		seen.push({ kind: "sessions", url, token });
+		timeline.push("sessions");
+		return 1;
+	}
+};
+
+calls.length = 0;
+seen.length = 0;
+timeline.length = 0;
+const moved = await runCli(
+	["move", "mybot", "--from", "cf", "--to", "gcp", "--url", "https://cf.test/mybot", "--token", "src-token", "--yes"],
+	{ targets: [cf, gcp, server], move: moveTransport }
+);
+check(
+	"move 순서: export → deploy → import → 확인 → 원본 정리",
+	JSON.stringify(timeline) === JSON.stringify(["export", "deploy:gcp", "import", "health", "sessions", "destroy:cf"]),
+	timeline.join(" → ")
+);
+check("원본 토큰으로 내보낸다", seen[0].token === "src-token" && seen[0].url === "https://cf.test/mybot", JSON.stringify(seen[0]));
+check("대상도 같은 토큰으로 만든다", calls[0].values.token === "src-token", JSON.stringify(calls[0].values));
+check("대상에 같은 토큰으로 넣는다", seen[1].token === "src-token" && seen[1].url === "https://gcp.test/mybot", JSON.stringify(seen[1]));
+check("이사한 주소를 돌려준다", moved.url === "https://gcp.test/mybot", String(moved.url));
+
+calls.length = 0;
+seen.length = 0;
+await runCli(["move", "mybot", "--from", "cf", "--to", "server", "--url", "https://cf.test/mybot", "--token", "src-token"], {
+	targets: [cf, gcp, server],
+	move: moveTransport
+});
+check(
+	"확인 없이(--yes 없이)는 원본을 지우지 않는다",
+	calls.every((entry) => entry.kind !== "destroy"),
+	JSON.stringify(calls)
+);
+check("확인 없이도 이사는 한다", calls.some((entry) => entry.kind === "deploy"), JSON.stringify(calls));
+
+calls.length = 0;
+seen.length = 0;
+await runCli(
+	["move", "mybot", "--from", "cf", "--to", "gcp", "--url", "https://cf.test/mybot", "--token", "src-token", "--dry-run"],
+	{ targets: [cf, gcp, server], move: moveTransport }
+);
+check("move --dry-run 은 아무것도 부르지 않는다", calls.length === 0 && seen.length === 0, `${calls.length}/${seen.length}`);
+
+// ── 도움말·dev ──────────────────────────────────────────────────────────
+const helped = await runCli(["--help"], { targets: [cf] });
+check("--help 는 0", helped.code === 0);
+const version = await runCli(["--version"], { targets: [cf] });
+check("--version 은 0", version.code === 0);
+const unknown = await runCli(["nonsense"], { targets: [cf] });
+check("모르는 명령은 1", unknown.code === 1, String(unknown.code));
+const badFlag = await runCli(["-x"], { targets: [cf] });
+check("모르는 옵션은 1", badFlag.code === 1, String(badFlag.code));
+const devPlan = await runCli(["dev", "--dry-run"], { targets: [cf] });
+check("dev --dry-run 은 계획만", devPlan.code === 0);
+
+console.log(`\n${passed} 통과, ${failures.length} 실패`);
+if (failures.length > 0) {
+	for (const name of failures) console.log(`  - ${name}`);
+	process.exit(1);
+}
