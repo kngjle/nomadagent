@@ -1,0 +1,670 @@
+/**
+ * The Node.js runtime, and the entry both `own dev` and a plain server run:
+ * the same agent as the Worker, in one process, with no `cloudflare:workers`
+ * and no `agents` package. pi-durable runs on Node's own SQLite
+ * (`node:sqlite`) or, for `dev`, in memory, and `node:http` serves the routes
+ * `./routes.ts` defines.
+ *
+ * The split. What the platform gives (a disk, a database, an object store) is
+ * a `Runtime`: pi's `Storage`, the MCP table and the AG-UI thread table. Three
+ * of them live here — memory (nothing on disk: `own dev`), SQLite (a laptop, a
+ * server), and Firestore (Cloud Run, opened by `./gcp-cloudrun.ts`). Everything
+ * above storage — the agent, the routes, the HTTP server — knows nothing about
+ * the platform.
+ *
+ * `OWN_STORAGE` picks one: `memory` | `sqlite` (default) | `firestore`.
+ */
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Readable } from "node:stream";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { Api, Model, Provider } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { contentText } from "@earendil-works/pi-ai/utils/text";
+import {
+	createRegistry,
+	Harness,
+	LiveDoc,
+	MemoryStorage,
+	type AgentChange,
+	type Conversation,
+	type ConversationId,
+	type ConversationWatch,
+	type Cursor,
+	type EntryRecord,
+	type Storage
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+	Agent,
+	type AgentSession,
+	type AgentSessions,
+	type AgentThreads,
+	type SessionSettled,
+	type SessionSettings,
+	type SessionSummary
+} from "../agent/core.ts";
+import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
+import { GEMINI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
+import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
+import { CORS, handle, type AgentApi, type OwnershipApi } from "../agent/routes.ts";
+import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
+
+/**
+ * What a platform gives the agent: pi's own storage, plus the two small tables
+ * the agent keeps beside it (the MCP switchboard and the AG-UI threads).
+ */
+export interface Runtime extends OwnedState {
+	/** What the process closes on shutdown. */
+	close(): void;
+}
+
+/**
+ * The memory runtime: nothing is written anywhere. `own dev` uses it, so a
+ * development run leaves no file, no directory and no row behind when it
+ * stops.
+ */
+export function openMemoryRuntime(): Runtime {
+	return {
+		storage: new MemoryStorage(),
+		mcp: new MemoryMcpStore(),
+		threads: new MemoryThreads(),
+		close: () => undefined
+	};
+}
+
+/**
+ * The disk runtime: two SQLite files under `dataDir`. `pi.sqlite` holds pi's
+ * conversations, tasks and documents; `agent.sqlite` holds this server's own
+ * tables. Separate connections keep the two out of each other's locks.
+ */
+export async function openSqliteRuntime(dataDir: string): Promise<Runtime> {
+	mkdirSync(dataDir, { recursive: true });
+	const storage = await openNodeSqliteStorage(join(dataDir, "pi.sqlite"));
+	const db = new DatabaseSync(join(dataDir, "agent.sqlite"));
+	return {
+		storage,
+		mcp: new SqlMcpStore(new NodeSql(db)),
+		threads: new NodeThreads(db),
+		close: () => db.close()
+	};
+}
+
+/** Everything `startAgentServer` reads, resolved by the entry that starts it. */
+export interface AgentServerOptions {
+	/** Where the agent keeps its conversations. */
+	runtime: Runtime;
+	/** The provider the models run on (Gemini, Workers AI via a local shim, …). */
+	provider: Provider;
+	/** The models this deployment offers, in picker order. */
+	models: readonly ModelInfo[];
+	/** `DEFAULT_MODEL`: the model a new session starts on. Unknown keeps `models[0]`. */
+	defaultModel?: string;
+	/** The agent's own instructions; `""` keeps pi's prompt. */
+	systemPrompt: string;
+	/** The bearer token the routes require; `""` leaves them open. */
+	authToken: string;
+	/** The name the page shows; `""` shows `ownagent`. */
+	agentName?: string;
+	port: number;
+	/** The interface to listen on; `0.0.0.0` in a container, `127.0.0.1` on a laptop. */
+	host: string;
+	/** Where the conversations are, for the start-up log (`Firestore p · db`, a path, `memory`). */
+	storageLabel: string;
+}
+
+/** A server that is listening: its address, and the one call that stops it. */
+export interface AgentServer {
+	url: string;
+	close(): Promise<void>;
+}
+
+/**
+ * Open pi over `runtime`, put the routes on `port`, and start answering. The
+ * caller owns `runtime` and the signal handlers; this returns once the socket
+ * is open, or throws if it cannot listen.
+ */
+export async function startAgentServer(options: AgentServerOptions): Promise<AgentServer> {
+	const models = createModels();
+	models.setProvider(options.provider);
+
+	const model = (id: string): Model<Api> => {
+		const found = models.getModel(options.provider.id, id);
+		if (found === undefined) throw new Error(`${options.provider.id} 모델 목록에 ${id} 가 없습니다.`);
+		return found;
+	};
+	const defaultModel = model(defaultModelFor(options.defaultModel, options.models).id);
+	const switchable = new Map(options.models.map((entry) => [entry.id, model(entry.id)] as const));
+
+	const registry = createRegistry();
+	const harness = await Harness.open(options.runtime.storage, { models, registry }, BACKGROUND_CONTEXT);
+	// Work the last process left — a run cut off by a restart — continues now.
+	harness.resume();
+
+	const mcp = new Mcp(options.runtime.mcp, registry);
+	await mcp.restore();
+	void mcp.refreshAll().catch(() => undefined);
+
+	const agent = new Agent({
+		sessions: new NodeSessions(harness, options.runtime.storage, {
+			model: { provider: defaultModel.provider, modelId: defaultModel.id }
+		}),
+		threads: options.runtime.threads,
+		models: options.models,
+		switchable,
+		defaultModel,
+		systemPrompt: options.systemPrompt
+	});
+
+	const api = nodeApi(agent, mcp, options.models, defaultModel.id);
+	const ownership: OwnershipApi = {
+		export: () =>
+			exportSnapshot(options.runtime, {
+				...(options.agentName === undefined || options.agentName === "" ? {} : { name: options.agentName }),
+				model: defaultModel.id,
+				source: options.storageLabel
+			}),
+		import: (snapshot) => importSnapshot(options.runtime, snapshot)
+	};
+	const env = {
+		AUTH_TOKEN: options.authToken,
+		...(options.agentName === undefined ? {} : { AGENT_NAME: options.agentName })
+	};
+	const server = createServer((request, response) => {
+		void respond(request, response, api, ownership, env);
+	});
+	await listen(server, options.port, options.host);
+
+	console.log(`ownagent (Node ${process.versions.node})`);
+	console.log(`  주소: http://${options.host}:${options.port}`);
+	console.log(`  모델: ${defaultModel.id} (${options.models.map((entry) => entry.id).join(", ")})`);
+	console.log(`  데이터: ${options.storageLabel}`);
+	console.log(
+		options.authToken === ""
+			? "  인증: AUTH_TOKEN 없음 — 주소를 아는 누구나 쓸 수 있습니다."
+			: "  인증: AUTH_TOKEN 있음 (Authorization: Bearer <토큰>)"
+	);
+	console.log(
+		options.systemPrompt === ""
+			? "  지시문: 없음 (pi 기본 프롬프트)"
+			: `  지시문: ${options.systemPrompt.split("\n").length}줄 · ${options.systemPrompt.length}자`
+	);
+
+	return {
+		url: `http://${options.host}:${options.port}`,
+		close: async () => {
+			server.close();
+			await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
+			options.runtime.close();
+		}
+	};
+}
+
+/**
+ * The agent's instructions, from `SYSTEM_PROMPT_FILE` when it is set and
+ * `SYSTEM_PROMPT` otherwise: a file keeps a multi-line prompt out of the
+ * environment-file quoting a deploy CLI would need.
+ */
+export function systemPromptText(): string {
+	const file = process.env.SYSTEM_PROMPT_FILE?.trim() ?? "";
+	if (file !== "") return readFileSync(resolve(file), "utf8").trim();
+	return process.env.SYSTEM_PROMPT?.trim() ?? "";
+}
+
+/** `PORT`, checked. */
+export function portFrom(value: string | undefined, fallback: number): number {
+	const port = Number(value ?? String(fallback));
+	if (!Number.isInteger(port) || port < 1 || port > 65535) {
+		throw new Error(`PORT 가 올바르지 않습니다: ${value ?? ""}`);
+	}
+	return port;
+}
+
+/** Listen on `host:port`, resolving once the socket is open. */
+function listen(server: Server, port: number, host: string): Promise<void> {
+	return new Promise((settle, reject) => {
+		server.once("error", reject);
+		server.listen(port, host, () => {
+			server.off("error", reject);
+			settle();
+		});
+	});
+}
+
+/** The routes' view of the agent, over one `Agent` in this process. */
+function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultModel: string): AgentApi {
+	return {
+		modelList: () => ({ default: defaultModel, models }),
+		ask: (prompt, sessionId, model) => agent.ask(prompt, sessionId, model),
+		listSessions: () => agent.listSessions(),
+		mcpState: () => Promise.resolve(mcp.state()),
+		addMcp: (input) => mcp.add(input),
+		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),
+		refreshMcp: (id) => mcp.refresh(id),
+		removeMcp: (id) => mcp.remove(id),
+		agentResponse: async (run, signal) => agent.response(run, signal)
+	};
+}
+
+/** Hand one Node request to the routes, then write their answer to the socket. */
+async function respond(
+	request: IncomingMessage,
+	response: ServerResponse,
+	api: AgentApi,
+	ownership: OwnershipApi,
+	env: { AUTH_TOKEN: string; AGENT_NAME?: string }
+): Promise<void> {
+	// A client that hangs up aborts the request, which ends an AG-UI stream's watch.
+	const abort = new AbortController();
+	request.once("aborted", () => abort.abort());
+	response.once("close", () => abort.abort());
+	try {
+		const answer = await handle(await toRequest(request, abort.signal), env, api, ownership);
+		response.statusCode = answer.status;
+		answer.headers.forEach((value, name) => response.setHeader(name, value));
+		// Every answer is readable from a browser origin, as the Worker's are.
+		for (const [name, value] of Object.entries(CORS)) response.setHeader(name, value);
+		if (answer.body === null) {
+			response.end();
+			return;
+		}
+		const reader = answer.body.getReader();
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!response.write(value)) await drained(response);
+		}
+		response.end();
+	} catch (error) {
+		if (abort.signal.aborted) return;
+		console.error(error);
+		if (!response.headersSent) response.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+		response.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+	}
+}
+
+/** Wait for the socket to take what was written, so a slow client is not buffered whole. */
+function drained(response: ServerResponse): Promise<void> {
+	return new Promise((settle) => {
+		response.once("drain", settle);
+		response.once("close", settle);
+	});
+}
+
+/** A Node request as the web `Request` the routes read. */
+async function toRequest(request: IncomingMessage, signal: AbortSignal): Promise<Request> {
+	const host = request.headers.host ?? "localhost";
+	const url = new URL(request.url ?? "/", `http://${host}`);
+	const headers = new Headers();
+	for (const [name, value] of Object.entries(request.headers)) {
+		if (value === undefined) continue;
+		if (Array.isArray(value)) {
+			for (const item of value) headers.append(name, item);
+		} else {
+			headers.set(name, value);
+		}
+	}
+	const method = request.method ?? "GET";
+	const init: RequestInit = { method, headers, signal };
+	if (method !== "GET" && method !== "HEAD") {
+		init.body = Readable.toWeb(request) as unknown as ReadableStream;
+		// Node streams a request body only when told it is half-duplex, a field
+		// the Workers `RequestInit` does not declare.
+		(init as RequestInit & { duplex: "half" }).duplex = "half";
+	}
+	return new Request(url, init);
+}
+
+/** This server's conversations: pi's own, over the one `Harness`. */
+class NodeSessions implements AgentSessions {
+	private readonly harness: Harness;
+	private readonly storage: Storage;
+	private readonly defaults: AgentChange;
+
+	constructor(harness: Harness, storage: Storage, defaults: AgentChange) {
+		this.harness = harness;
+		this.storage = storage;
+		this.defaults = defaults;
+	}
+
+	get(id: string): AgentSession {
+		return new NodeSession(this.harness, this.storage, id);
+	}
+
+	async create(): Promise<AgentSession> {
+		const conversation = await this.harness.createConversation(
+			{ ownership: { kind: "ownerless" }, agent: this.defaults },
+			BACKGROUND_CONTEXT
+		);
+		return new NodeSession(this.harness, this.storage, String(conversation.id));
+	}
+
+	async list(): Promise<SessionSummary[]> {
+		const sessions: SessionSummary[] = [];
+		let cursor: Cursor | undefined;
+		for (;;) {
+			const page = await this.storage.scanConversations({}, 100, cursor, BACKGROUND_CONTEXT);
+			for (const record of page.items) {
+				const live = await this.harness.snapshot(LiveDoc, record.id, BACKGROUND_CONTEXT);
+				const session: SessionSummary = { id: String(record.id), busy: live?.run !== undefined };
+				if (record.parent !== undefined) session.parent = String(record.parent.conversationId);
+				sessions.push(session);
+			}
+			if (page.next === undefined) return sessions;
+			cursor = page.next;
+		}
+	}
+}
+
+/** One pi conversation in this process, as `Agent` uses it. */
+class NodeSession implements AgentSession {
+	readonly id: string;
+	private readonly harness: Harness;
+	private readonly storage: Storage;
+
+	constructor(harness: Harness, storage: Storage, id: string) {
+		this.harness = harness;
+		this.storage = storage;
+		this.id = id;
+	}
+
+	/** The conversation pi keeps for this id. */
+	private async conversation(context = BACKGROUND_CONTEXT): Promise<Conversation | undefined> {
+		return this.harness.conversation(conversationId(this.id), context);
+	}
+
+	async exists(): Promise<boolean> {
+		return (await this.conversation()) !== undefined;
+	}
+
+	async settings(): Promise<SessionSettings> {
+		const conversation = await this.conversation();
+		if (conversation === undefined) throw new Error(`Unknown pi session ${this.id}`);
+		const agent = await conversation.agent(BACKGROUND_CONTEXT);
+		return { model: agent.model, instructions: agent.instructions, thinkingLevel: agent.thinkingLevel };
+	}
+
+	async configure(change: AgentChange): Promise<void> {
+		await (await this.required()).configure(change, BACKGROUND_CONTEXT);
+	}
+
+	async setModel(model: Model<Api>): Promise<void> {
+		await this.configure({ model: { provider: model.provider, modelId: model.id } });
+	}
+
+	async messages(): Promise<EntryRecord[]> {
+		return [...(await (await this.required()).context(BACKGROUND_CONTEXT)).entries];
+	}
+
+	async entries(
+		query: { order?: "ascending" | "descending" },
+		limit: number
+	): Promise<{ items: readonly EntryRecord[] }> {
+		return (await this.required()).entries(query, limit, undefined, BACKGROUND_CONTEXT);
+	}
+
+	async watch(): Promise<ConversationWatch> {
+		return (await this.required()).watch(BACKGROUND_CONTEXT);
+	}
+
+	async submit(input: string): Promise<{ operationId: string }> {
+		const operationId = crypto.randomUUID();
+		await (await this.required()).submit({ type: "input", content: input, requestId: operationId }, BACKGROUND_CONTEXT);
+		return { operationId };
+	}
+
+	/**
+	 * Wait for the operation `submit()` admitted, then read the answer's text
+	 * from the transcript. `signal` stops only this wait, not the run.
+	 */
+	async wait(operationId: string, signal?: AbortSignal): Promise<SessionSettled> {
+		const context = signal === undefined ? BACKGROUND_CONTEXT : withAbortSignal(signal, BACKGROUND_CONTEXT);
+		const record = await this.storage.submissionByRequest(conversationId(this.id), operationId, context);
+		if (record === undefined) return { status: "unanswered", reason: "not_found" };
+		const submission = await this.harness.submission(record.id, context);
+		if (submission === undefined) return { status: "unanswered", reason: "not_found" };
+
+		const settled = await submission.wait(context);
+		if (settled.status === "unanswered") return { status: "unanswered", reason: settled.reason };
+		if (settled.type === "write") return { status: "done" };
+
+		const page = await (
+			await this.required()
+		).entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, context);
+		return { status: "done", text: assistantText(page.items[0]) };
+	}
+
+	/** The conversation, or the error pi's own session handle would throw. */
+	private async required(): Promise<Conversation> {
+		const conversation = await this.conversation();
+		if (conversation === undefined) throw new Error(`Unknown pi session ${this.id}`);
+		return conversation;
+	}
+}
+
+/** The text of the assistant entry a run ended on. */
+function assistantText(entry: EntryRecord | undefined): string {
+	const message = entry?.model?.[0];
+	if (message?.role !== "assistant") return "";
+	return contentText(message.content, "");
+}
+
+/** A pi session's id, as pi's numeric conversation id. */
+function conversationId(session: string): ConversationId {
+	return Number(session) as ConversationId;
+}
+
+/** This server's own tables (`agent.sqlite`): MCP servers, AG-UI threads and state. */
+class NodeThreads implements AgentThreads {
+	private readonly db: DatabaseSync;
+
+	constructor(db: DatabaseSync) {
+		this.db = db;
+		db.exec(
+			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);" +
+				"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL);"
+		);
+	}
+
+	async session(threadId: string): Promise<string | undefined> {
+		const row = this.db.prepare("SELECT session_id FROM agui_threads WHERE thread_id = ?").get(threadId);
+		return row === undefined ? undefined : String(row.session_id);
+	}
+
+	async link(threadId: string, sessionId: string): Promise<void> {
+		this.db
+			.prepare("INSERT OR IGNORE INTO agui_threads (thread_id, session_id) VALUES (?, ?)")
+			.run(threadId, sessionId);
+	}
+
+	async list(): Promise<string[]> {
+		return this.db
+			.prepare("SELECT thread_id FROM agui_threads ORDER BY thread_id")
+			.all()
+			.map((row) => String(row.thread_id));
+	}
+
+	async state(threadId: string): Promise<Record<string, unknown>> {
+		const row = this.db.prepare("SELECT state FROM agui_state WHERE thread_id = ?").get(threadId);
+		if (row === undefined) return {};
+		try {
+			const parsed: unknown = JSON.parse(String(row.state));
+			return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+				? (parsed as Record<string, unknown>)
+				: {};
+		} catch {
+			return {};
+		}
+	}
+
+	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
+		this.db
+			.prepare("INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)")
+			.run(threadId, JSON.stringify(state));
+	}
+}
+
+/** The memory runtime's AG-UI threads: a map, gone with the process. */
+class MemoryThreads implements AgentThreads {
+	private readonly sessions = new Map<string, string>();
+	private readonly states = new Map<string, Record<string, unknown>>();
+
+	async session(threadId: string): Promise<string | undefined> {
+		return this.sessions.get(threadId);
+	}
+
+	async link(threadId: string, sessionId: string): Promise<void> {
+		if (!this.sessions.has(threadId)) this.sessions.set(threadId, sessionId);
+	}
+
+	async list(): Promise<string[]> {
+		return [...this.sessions.keys()];
+	}
+
+	async state(threadId: string): Promise<Record<string, unknown>> {
+		return this.states.get(threadId) ?? {};
+	}
+
+	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
+		this.states.set(threadId, state);
+	}
+}
+
+/** The memory runtime's MCP servers: a map, gone with the process. */
+class MemoryMcpStore implements McpStore {
+	private readonly rows = new Map<string, McpRow>();
+
+	async list(): Promise<McpRow[]> {
+		return [...this.rows.values()].sort((left, right) => left.updated_at - right.updated_at);
+	}
+
+	async get(id: string): Promise<McpRow | undefined> {
+		return this.rows.get(id);
+	}
+
+	async put(row: McpRow): Promise<void> {
+		this.rows.set(row.id, row);
+	}
+
+	async delete(id: string): Promise<void> {
+		this.rows.delete(id);
+	}
+}
+
+/** `McpSql` over one `node:sqlite` database: the Durable Object's `SqlStorage` surface. */
+class NodeSql implements McpSql {
+	private readonly db: DatabaseSync;
+
+	constructor(db: DatabaseSync) {
+		this.db = db;
+	}
+
+	/**
+	 * Run `query` now, as the Durable Object's `SqlStorage.exec()` does — a
+	 * `CREATE TABLE` and an `INSERT` take effect without a read — and keep the
+	 * rows for `toArray()`.
+	 */
+	exec<T extends Record<string, McpSqlValue>>(query: string, ...bindings: McpSqlValue[]): { toArray(): T[] } {
+		const statement = this.db.prepare(query);
+		const input = inputValues(bindings);
+		const rows = input.length === 0 ? statement.all() : statement.all(...input);
+		return { toArray: () => rows as unknown as T[] };
+	}
+}
+
+/** `McpSql` bindings as `node:sqlite` takes them: a buffer goes in as its bytes. */
+function inputValues(bindings: McpSqlValue[]): Array<null | number | bigint | string | Uint8Array> {
+	const input: Array<null | number | bigint | string | Uint8Array> = [];
+	for (const value of bindings) input.push(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
+	return input;
+}
+
+/** The storage this process was told to use. */
+type StorageBackend = "memory" | "sqlite" | "firestore";
+
+/** `OWN_STORAGE`, checked against what this build can open. */
+function storageBackend(): StorageBackend {
+	const requested = (process.env.OWN_STORAGE ?? "").trim().toLowerCase();
+	if (requested === "") return process.env.FIRESTORE_PROJECT_ID === undefined || process.env.FIRESTORE_PROJECT_ID === ""
+		? "sqlite"
+		: "firestore";
+	if (requested !== "memory" && requested !== "sqlite" && requested !== "firestore") {
+		throw new Error(`OWN_STORAGE 는 memory · sqlite · firestore 중 하나입니다: ${requested}`);
+	}
+	return requested;
+}
+
+async function main(): Promise<void> {
+	const key = (process.env.GEMINI_API_KEY ?? "").trim();
+	if (key === "") {
+		console.error(
+			"\nGEMINI_API_KEY 가 없습니다.\n" +
+				"  Google AI Studio(https://aistudio.google.com/apikey)에서 무료 키를 만들고,\n" +
+				"  GEMINI_API_KEY=... 로 실행하거나 `own create` 가 넣어 주게 하세요."
+		);
+		process.exit(1);
+	}
+
+	const backend = storageBackend();
+	const dataDir = resolve(process.env.DATA_DIR?.trim() || "./data");
+	const runtime =
+		backend === "memory"
+			? openMemoryRuntime()
+			: backend === "sqlite"
+				? await openSqliteRuntime(dataDir)
+				: await openFirestoreRuntime();
+	const storageLabel =
+		backend === "memory"
+			? "memory (이 프로세스 안 — 끝나면 사라진다)"
+			: backend === "sqlite"
+				? dataDir
+				: `Firestore ${process.env.FIRESTORE_PROJECT_ID ?? ""} · 데이터베이스 ${process.env.FIRESTORE_DATABASE ?? "(default)"}`;
+
+	const server = await startAgentServer({
+		runtime,
+		provider: googleProvider(),
+		models: GEMINI_MODELS,
+		defaultModel: process.env.DEFAULT_MODEL,
+		systemPrompt: systemPromptText(),
+		authToken: process.env.AUTH_TOKEN?.trim() ?? "",
+		agentName: process.env.AGENT_NAME?.trim() ?? "",
+		port: portFrom(process.env.PORT, 8787),
+		// A laptop server stays on this machine; `HOST=0.0.0.0` opens it to the LAN.
+		host: process.env.HOST?.trim() || "127.0.0.1",
+		storageLabel
+	});
+
+	let closing = false;
+	const shutdown = async (signal: string): Promise<void> => {
+		if (closing) return;
+		closing = true;
+		console.log(`\n${signal} — 종료합니다.`);
+		await server.close().catch(() => undefined);
+		process.exit(0);
+	};
+	process.on("SIGINT", () => void shutdown("SIGINT"));
+	process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+// Only when run as the entry: the tests import this module for its pieces.
+// `realpath` because a `bin` and the bundle it links to are the same program.
+function isEntry(): boolean {
+	const invoked = process.argv[1];
+	if (invoked === undefined) return false;
+	try {
+		return realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url));
+	} catch {
+		return import.meta.url === pathToFileURL(invoked).href;
+	}
+}
+
+if (isEntry()) {
+	main().catch((error: unknown) => {
+		console.error(`\n${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	});
+}

@@ -1,0 +1,45 @@
+/**
+ * GCP Cloud Run: the same agent, with the storage a container gets. A Cloud
+ * Run instance has no disk that survives a restart, so pi's conversations live
+ * in Firestore — this agent's own database (`<name>-db`), at its root, with the
+ * documents `./firestore.ts` writes.
+ *
+ * The server itself is `./node-server.ts`; this module is what makes it a
+ * Cloud Run service: the Firestore runtime the container opens (`OWN_STORAGE`
+ * stays `firestore`) and the environment Cloud Run hands in. One bundle serves
+ * both a Cloud Run container and a plain server (the shared `Dockerfile`), so
+ * the choice is storage, not code.
+ */
+import { firestoreClient, FirestoreMcpStore, FirestoreThreads, openFirestoreStorage } from "./firestore.ts";
+import type { Runtime } from "./node-server.ts";
+
+/**
+ * Open the agent's Firestore runtime: pi's storage and the agent's own tables,
+ * all in the database `FIRESTORE_DATABASE` names (`<이름>-db`), in the project
+ * `FIRESTORE_PROJECT_ID` or `GOOGLE_CLOUD_PROJECT` names.
+ */
+export async function openFirestoreRuntime(): Promise<Runtime> {
+	const projectId = (process.env.FIRESTORE_PROJECT_ID ?? process.env.GOOGLE_CLOUD_PROJECT ?? "").trim();
+	if (projectId === "") {
+		throw new Error(
+			"Firestore 를 쓰려면 FIRESTORE_PROJECT_ID 가 필요합니다.\n" +
+				"  Cloud Run 에서는 서비스 환경변수로 넣어 주세요. (OWN_STORAGE=firestore)"
+		);
+	}
+	const client = firestoreClient(projectId);
+	return {
+		storage: await openFirestoreStorage(client),
+		mcp: new FirestoreMcpStore(client),
+		threads: new FirestoreThreads(client),
+		close: () => undefined
+	};
+}
+
+/**
+ * The database this deployment writes to, as the start-up log and a snapshot
+ * name it. Firestore's default database is `(default)`; every agent `own`
+ * creates has its own.
+ */
+export function firestoreDatabaseName(): string {
+	return process.env.FIRESTORE_DATABASE?.trim() || "(default)";
+}
