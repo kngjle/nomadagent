@@ -1,0 +1,372 @@
+/**
+ * What makes the agent the owner's: the whole of its state as one JSON
+ * snapshot, and the same snapshot put back into any runtime.
+ *
+ * `GET /_export` hands out this document and `POST /_import` takes it in, both
+ * behind `AUTH_TOKEN`. Moving an agent to another cloud (`own move`) is an
+ * export here, a create there, and an import there — the CLI never touches a
+ * platform's database, so Cloudflare's Durable Object SQLite, a server's
+ * SQLite file and Cloud Run's Firestore all speak the same snapshot.
+ *
+ * The snapshot is pi's own records — conversations, entries, tasks,
+ * submissions, documents — plus the agent's own tables beside them (AG-UI
+ * threads, remote MCP servers). Restoring writes them back through
+ * `Storage.commit()`, the one write path every backend implements, so the
+ * target runtime needs no knowledge of where the state came from.
+ */
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import type {
+	ConversationRecord,
+	Cursor,
+	DocumentContent,
+	DocumentCreate,
+	DocumentRecord,
+	EntryRecord,
+	JsonObject,
+	Storage,
+	SubmissionRecord,
+	TaskRecord
+} from "@earendil-works/pi-durable";
+import type { AgentThreads } from "./core.ts";
+import type { McpRow, McpStore } from "./mcp.ts";
+
+/** The name this document gives itself, so an import can refuse a stranger's JSON. */
+export const SNAPSHOT_FORMAT = "ownagent.state";
+
+/** The snapshot shape this build writes and reads. */
+export const SNAPSHOT_VERSION = 1;
+
+/** One document incarnation with its materialized value. */
+export interface SnapshotDocument {
+	readonly record: DocumentRecord;
+	/** The document definition version of `value`. */
+	readonly version: number;
+	readonly value: JsonObject;
+}
+
+/** One AG-UI thread: the session it is linked to and its state document. */
+export interface SnapshotThread {
+	readonly threadId: string;
+	readonly sessionId: string;
+	readonly state: JsonObject;
+}
+
+/** What `GET /_export` answers: everything that makes this agent itself. */
+export interface Snapshot {
+	readonly format: typeof SNAPSHOT_FORMAT;
+	readonly version: typeof SNAPSHOT_VERSION;
+	/** When it was taken, ISO 8601. */
+	readonly exportedAt: string;
+	/** Who took it, for a person reading the file. */
+	readonly agent: { readonly name?: string; readonly model?: string; readonly source?: string };
+	readonly conversations: readonly ConversationRecord[];
+	readonly entries: readonly EntryRecord[];
+	readonly tasks: readonly TaskRecord<JsonValue, JsonValue, JsonValue>[];
+	readonly submissions: readonly SubmissionRecord[];
+	readonly documents: readonly SnapshotDocument[];
+	readonly threads: readonly SnapshotThread[];
+	readonly mcp: readonly McpRow[];
+}
+
+/** What a runtime keeps, as this module uses it. */
+export interface OwnedState {
+	/** pi's conversations, tasks and documents. */
+	readonly storage: Storage;
+	/** The agent's AG-UI threads and their state documents. */
+	readonly threads: AgentThreads;
+	/** The remote MCP servers this agent remembers. */
+	readonly mcp: McpStore;
+}
+
+/** How many records one commit carries, so a big agent still imports in pieces. */
+const RECORDS_PER_COMMIT = 50;
+/** Document bases are the heaviest writes, so fewer per commit. */
+const DOCUMENTS_PER_COMMIT = 20;
+/** One page of a scan. */
+const SCAN_PAGE = 200;
+
+/** What `POST /_import` answers. */
+export interface ImportResult {
+	conversations: number;
+	entries: number;
+	tasks: number;
+	submissions: number;
+	documents: number;
+	threads: number;
+	mcp: number;
+	/** Records the target already held, left as they were. */
+	skipped: number;
+}
+
+/** One page after another: every item of a scan, oldest first. */
+async function scanAll<T>(
+	first: (cursor: Cursor | undefined) => Promise<{ items: readonly T[]; next?: Cursor }>
+): Promise<T[]> {
+	const items: T[] = [];
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await first(cursor);
+		items.push(...page.items);
+		if (page.next === undefined) return items;
+		cursor = page.next;
+	}
+}
+
+/** Whether `value` is the snapshot this build writes. */
+export function isSnapshot(value: unknown): value is Snapshot {
+	if (typeof value !== "object" || value === null) return false;
+	const record = value as Record<string, unknown>;
+	return record.format === SNAPSHOT_FORMAT && record.version === SNAPSHOT_VERSION;
+}
+
+/**
+ * Read the whole of `state` as one snapshot. Reads only: the agent keeps
+ * running, and a run in flight shows up as the entries it has written so far.
+ */
+export async function exportSnapshot(
+	state: OwnedState,
+	agent: Snapshot["agent"] = {}
+): Promise<Snapshot> {
+	const context = BACKGROUND_CONTEXT;
+	const conversations = await scanAll((cursor) =>
+		state.storage.scanConversations({ order: "ascending" }, SCAN_PAGE, cursor, context)
+	);
+
+	const entries: EntryRecord[] = [];
+	for (const conversation of conversations) {
+		entries.push(
+			...(await scanAll((cursor) =>
+				state.storage.scanEntries(
+					{ conversationId: conversation.id, order: "ascending" },
+					SCAN_PAGE,
+					cursor,
+					context
+				)
+			))
+		);
+	}
+
+	const tasks = await scanAll((cursor) =>
+		state.storage.scanTasks({ order: "ascending" }, SCAN_PAGE, cursor, context)
+	);
+	const submissions = await scanAll((cursor) =>
+		state.storage.scanSubmissions({ order: "ascending" }, SCAN_PAGE, cursor, context)
+	);
+
+	// A document lives in one scope: the session, one conversation, or one task.
+	const scopes: DocumentRecord["scope"][] = [{ kind: "session" }];
+	for (const conversation of conversations) {
+		scopes.push({ kind: "conversation", conversationId: conversation.id });
+	}
+	for (const task of tasks) scopes.push({ kind: "task", taskId: task.id });
+
+	const documents: SnapshotDocument[] = [];
+	for (const scope of scopes) {
+		const records = await scanAll((cursor) =>
+			state.storage.scanDocuments({ scope, at: "current" }, SCAN_PAGE, cursor, context)
+		);
+		for (const record of records) {
+			const stored = await state.storage.document(record.id, "current", context);
+			// A record retired between the scan and the read is not current any more.
+			if (stored === undefined || stored.record.retiredAt !== undefined) continue;
+			documents.push({ record: stored.record, version: stored.version, value: stored.value });
+		}
+	}
+
+	// The agent's own tables: which session each AG-UI thread continues, and the
+	// remote MCP servers it was given. They are not pi records, so they are read
+	// through the stores that keep them.
+	const threadIds = await state.threads.list();
+	const threads: SnapshotThread[] = [];
+	for (const threadId of threadIds) {
+		const sessionId = await state.threads.session(threadId);
+		if (sessionId === undefined) continue;
+		threads.push({
+			threadId,
+			sessionId,
+			state: (await state.threads.state(threadId)) as JsonObject
+		});
+	}
+
+	const mcp = await state.mcp.list();
+	return {
+		format: SNAPSHOT_FORMAT,
+		version: SNAPSHOT_VERSION,
+		exportedAt: new Date().toISOString(),
+		agent,
+		conversations,
+		entries,
+		tasks,
+		submissions,
+		documents,
+		threads,
+		mcp
+	};
+}
+
+/**
+ * `record` without the fields storage stamps, as `document.create` takes it.
+ * `DocumentRecord` is a union whose members differ in `scope`, so each member
+ * is stripped on its own and the result is the union `DocumentCreate` is.
+ */
+type Stamped = Omit<DocumentRecord, "createdAt" | "retiredAt">;
+
+function documentCreate(record: DocumentRecord): DocumentCreate {
+	const { createdAt: _createdAt, retiredAt: _retiredAt, ...rest } = record;
+	return rest as Stamped as DocumentCreate;
+}
+
+/** Writes in groups, each group one atomic commit; throws on the first refusal. */
+async function commitAll(storage: Storage, writes: readonly StorageWriteOf[], what: string): Promise<void> {
+	if (writes.length === 0) return;
+	const result = await storage.commit([writes], () => undefined, BACKGROUND_CONTEXT);
+	if (result.refused !== undefined) {
+		throw new Error(`${what} 복원이 거부되었습니다: ${describe(result.refused)}`);
+	}
+}
+
+/** One write this module builds, as `Storage.commit()` takes them. */
+type StorageWriteOf = Parameters<Storage["commit"]>[0][number][number];
+
+/** A refusal as one line, whatever shape the backend reported. */
+function describe(refused: unknown): string {
+	if (refused instanceof Error) return refused.message;
+	if (typeof refused === "string") return refused;
+	try {
+		return JSON.stringify(refused).slice(0, 300);
+	} catch {
+		return String(refused);
+	}
+}
+
+/** Split `items` into groups of at most `size`. */
+function groups<T>(items: readonly T[], size: number): T[][] {
+	const out: T[][] = [];
+	for (let index = 0; index < items.length; index += size) out.push(items.slice(index, index + size));
+	return out;
+}
+
+/**
+ * Put `snapshot` into `state`, keeping what the target already holds: a record
+ * whose id is already there is left alone and counted as skipped, so importing
+ * the same snapshot twice does not double a transcript.
+ *
+ * Writes go in dependency order — conversations, then entries, then tasks and
+ * submissions, then documents — because a commit may only reference what an
+ * earlier one stored.
+ */
+export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Promise<ImportResult> {
+	const context = BACKGROUND_CONTEXT;
+	const result: ImportResult = {
+		conversations: 0,
+		entries: 0,
+		tasks: 0,
+		submissions: 0,
+		documents: 0,
+		threads: 0,
+		mcp: 0,
+		skipped: 0
+	};
+
+	// Conversations first: every entry, task and document below names one.
+	const freshConversations = [];
+	for (const conversation of snapshot.conversations) {
+		if ((await state.storage.conversation(conversation.id, context)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		freshConversations.push({ type: "conversation" as const, value: conversation });
+	}
+	for (const group of groups(freshConversations, RECORDS_PER_COMMIT)) {
+		await commitAll(state.storage, group, "대화");
+		result.conversations += group.length;
+	}
+
+	const freshEntries = [];
+	for (const entry of snapshot.entries) {
+		if ((await state.storage.entry(entry.id, context)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		freshEntries.push({ type: "entry" as const, value: entry });
+	}
+	for (const group of groups(freshEntries, RECORDS_PER_COMMIT)) {
+		await commitAll(state.storage, group, "대화 기록");
+		result.entries += group.length;
+	}
+
+	const freshTasks = [];
+	for (const task of snapshot.tasks) {
+		if ((await state.storage.task(task.id, context)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		freshTasks.push({ type: "task" as const, value: task });
+	}
+	for (const group of groups(freshTasks, RECORDS_PER_COMMIT)) {
+		await commitAll(state.storage, group, "태스크");
+		result.tasks += group.length;
+	}
+
+	const freshSubmissions = [];
+	for (const submission of snapshot.submissions) {
+		if ((await state.storage.submission(submission.id, context)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		freshSubmissions.push({ type: "submission" as const, value: submission });
+	}
+	for (const group of groups(freshSubmissions, RECORDS_PER_COMMIT)) {
+		await commitAll(state.storage, group, "제출 기록");
+		result.submissions += group.length;
+	}
+
+	// Documents last: they name conversations and tasks, and their base content
+	// is the value the source materialized, so the target keeps the state
+	// without replaying the source's whole delta history.
+	const freshDocuments = [];
+	for (const document of snapshot.documents) {
+		if ((await state.storage.document(document.record.id, "current", context)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		const content: DocumentContent = { version: document.version, kind: "base", value: document.value };
+		freshDocuments.push({
+			type: "document.create" as const,
+			record: documentCreate(document.record),
+			content: content as Extract<DocumentContent, { kind: "base" }>
+		});
+	}
+	for (const group of groups(freshDocuments, DOCUMENTS_PER_COMMIT)) {
+		await commitAll(state.storage, group, "문서");
+		result.documents += group.length;
+	}
+
+	for (const thread of snapshot.threads) {
+		if ((await state.threads.session(thread.threadId)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		await state.threads.link(thread.threadId, thread.sessionId);
+		await state.threads.saveState(thread.threadId, thread.state);
+		result.threads += 1;
+	}
+
+	for (const server of snapshot.mcp) {
+		if ((await state.mcp.get(server.id)) !== undefined) {
+			result.skipped += 1;
+			continue;
+		}
+		await state.mcp.put(server);
+		result.mcp += 1;
+	}
+
+	return result;
+}
+
+/** What one agent holds, for a person reading `/_export` or a health check. */
+export async function stateCounts(state: OwnedState): Promise<{ conversations: number }> {
+	const page = await state.storage.scanConversations({}, 1, undefined, BACKGROUND_CONTEXT);
+	return { conversations: page.items.length };
+}
