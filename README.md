@@ -1,4 +1,4 @@
-# ownagent
+# OwnAgent
 
 **내 소유로 돌아가는 AI 에이전트.** 내 클라우드·내 서버에 만들고, 코드만 바꾸고, 통째로 옮기고, 완전히 지운다.
 CLI 이름은 `ownagent` 이다.
@@ -127,7 +127,7 @@ npm test          # 상태 이사·AG-UI·라우트·서버(SQLite/memory)·CLI
 npm run dev       # 소스에서 바로 메모리 모드로 실행 (디스크에 흔적 없음, --watch)
 ```
 
-`npm run dev` 는 빌드(`dist/`) 없이 `src/runtimes/node-server.ts` 를 그대로 띄운다. `OWN_STORAGE=memory`
+`npm run dev` 는 빌드(`dist/`) 없이 `src/runtimes/node-server.ts` 를 그대로 띄운다. `STORAGE=memory`
 라서 대화도 파일도 프로세스를 끄면 사라지고, 소스를 고치면 `--watch` 가 다시 띄운다.
 `GEMINI_API_KEY` 는 환경변수로 주거나 저장소 뿌리의 `.env` 에 둔다 (`.env` 는 git 에 올리지 않는다).
 기본 주소는 `http://127.0.0.1:8787/` 이고, `PORT`·`HOST`·`AUTH_TOKEN` 도 환경변수로 바꿀 수 있다.

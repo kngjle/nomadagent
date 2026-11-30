@@ -153,7 +153,7 @@ export async function handle(
 	}
 
 	if (url.pathname === "/" && request.method === "GET") {
-		return new Response(page(env.AGENT_NAME?.trim() || "ownagent"), {
+		return new Response(page(env.AGENT_NAME?.trim() || "OwnAgent"), {
 			headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
 		});
 	}

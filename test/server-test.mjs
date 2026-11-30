@@ -68,7 +68,7 @@ function start(dir, storage) {
 		cwd: dir,
 		env: {
 			...process.env,
-			OWN_STORAGE: storage,
+			STORAGE: storage,
 			PORT: String(port),
 			HOST: "127.0.0.1",
 			GEMINI_API_KEY: "test-key",

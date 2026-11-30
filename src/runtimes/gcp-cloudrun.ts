@@ -5,7 +5,7 @@
  * documents `./firestore.ts` writes.
  *
  * The server itself is `./node-server.ts`; this module is what makes it a
- * Cloud Run service: the Firestore runtime the container opens (`OWN_STORAGE`
+ * Cloud Run service: the Firestore runtime the container opens (`STORAGE`
  * stays `firestore`) and the environment Cloud Run hands in. One bundle serves
  * both a Cloud Run container and a plain server (the shared `Dockerfile`), so
  * the choice is storage, not code.
@@ -22,8 +22,8 @@ export async function openFirestoreRuntime(): Promise<Runtime> {
 	const projectId = (process.env.FIRESTORE_PROJECT_ID ?? process.env.GOOGLE_CLOUD_PROJECT ?? "").trim();
 	if (projectId === "") {
 		throw new Error(
-			"Firestore 를 쓰려면 FIRESTORE_PROJECT_ID 가 필요합니다.\n" +
-				"  Cloud Run 에서는 서비스 환경변수로 넣어 주세요. (OWN_STORAGE=firestore)"
+			"FIRESTORE_PROJECT_ID is required for Firestore.\n" +
+				"  On Cloud Run, set it as a service environment variable. (STORAGE=firestore)"
 		);
 	}
 	const client = firestoreClient(projectId);

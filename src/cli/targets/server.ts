@@ -47,7 +47,7 @@ function envText(input: {
 	name: string;
 }): string {
 	const lines = [
-		`OWN_STORAGE=sqlite`,
+		`STORAGE=sqlite`,
 		`HOST=0.0.0.0`,
 		`PORT=${input.port}`,
 		`AGENT_NAME=${input.name}`,

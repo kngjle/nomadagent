@@ -12,7 +12,7 @@
  * above storage — the agent, the routes, the HTTP server — knows nothing about
  * the platform.
  *
- * `OWN_STORAGE` picks one: `memory` | `sqlite` (default) | `firestore`.
+ * `STORAGE` picks one: `memory` | `sqlite` (default) | `firestore`.
  */
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -108,7 +108,7 @@ export interface AgentServerOptions {
 	systemPrompt: string;
 	/** The bearer token the routes require; `""` leaves them open. */
 	authToken: string;
-	/** The name the page shows; `""` shows `ownagent`. */
+	/** The name the page shows; `""` shows `OwnAgent`. */
 	agentName?: string;
 	port: number;
 	/** The interface to listen on; `0.0.0.0` in a container, `127.0.0.1` on a laptop. */
@@ -134,7 +134,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 
 	const model = (id: string): Model<Api> => {
 		const found = models.getModel(options.provider.id, id);
-		if (found === undefined) throw new Error(`${options.provider.id} 모델 목록에 ${id} 가 없습니다.`);
+		if (found === undefined) throw new Error(`${options.provider.id} has no model ${id}.`);
 		return found;
 	};
 	const defaultModel = model(defaultModelFor(options.defaultModel, options.models).id);
@@ -179,19 +179,19 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	});
 	await listen(server, options.port, options.host);
 
-	console.log(`ownagent (Node ${process.versions.node})`);
-	console.log(`  주소: http://${options.host}:${options.port}`);
-	console.log(`  모델: ${defaultModel.id} (${options.models.map((entry) => entry.id).join(", ")})`);
-	console.log(`  데이터: ${options.storageLabel}`);
+	console.log(`OwnAgent (Node ${process.versions.node})`);
+	console.log(`  url:     http://${options.host}:${options.port}`);
+	console.log(`  model:   ${defaultModel.id} (${options.models.map((entry) => entry.id).join(", ")})`);
+	console.log(`  storage: ${options.storageLabel}`);
 	console.log(
 		options.authToken === ""
-			? "  인증: AUTH_TOKEN 없음 — 주소를 아는 누구나 쓸 수 있습니다."
-			: "  인증: AUTH_TOKEN 있음 (Authorization: Bearer <토큰>)"
+			? "  auth:    none — AUTH_TOKEN is not set, so anyone with the URL can use it"
+			: "  auth:    AUTH_TOKEN (Authorization: Bearer <token>)"
 	);
 	console.log(
 		options.systemPrompt === ""
-			? "  지시문: 없음 (pi 기본 프롬프트)"
-			: `  지시문: ${options.systemPrompt.split("\n").length}줄 · ${options.systemPrompt.length}자`
+			? "  prompt:  none (pi's default)"
+			: `  prompt:  ${options.systemPrompt.split("\n").length} lines · ${options.systemPrompt.length} chars`
 	);
 
 	return {
@@ -219,7 +219,7 @@ export function systemPromptText(): string {
 export function portFrom(value: string | undefined, fallback: number): number {
 	const port = Number(value ?? String(fallback));
 	if (!Number.isInteger(port) || port < 1 || port > 65535) {
-		throw new Error(`PORT 가 올바르지 않습니다: ${value ?? ""}`);
+		throw new Error(`PORT is not a valid port: ${value ?? ""}`);
 	}
 	return port;
 }
@@ -586,14 +586,14 @@ function inputValues(bindings: McpSqlValue[]): Array<null | number | bigint | st
 /** The storage this process was told to use. */
 type StorageBackend = "memory" | "sqlite" | "firestore";
 
-/** `OWN_STORAGE`, checked against what this build can open. */
+/** `STORAGE`, checked against what this build can open. */
 function storageBackend(): StorageBackend {
-	const requested = (process.env.OWN_STORAGE ?? "").trim().toLowerCase();
+	const requested = (process.env.STORAGE ?? "").trim().toLowerCase();
 	if (requested === "") return process.env.FIRESTORE_PROJECT_ID === undefined || process.env.FIRESTORE_PROJECT_ID === ""
 		? "sqlite"
 		: "firestore";
 	if (requested !== "memory" && requested !== "sqlite" && requested !== "firestore") {
-		throw new Error(`OWN_STORAGE 는 memory · sqlite · firestore 중 하나입니다: ${requested}`);
+		throw new Error(`STORAGE must be memory, sqlite or firestore: ${requested}`);
 	}
 	return requested;
 }
@@ -602,9 +602,9 @@ async function main(): Promise<void> {
 	const key = (process.env.GEMINI_API_KEY ?? "").trim();
 	if (key === "") {
 		console.error(
-			"\nGEMINI_API_KEY 가 없습니다.\n" +
-				"  Google AI Studio(https://aistudio.google.com/apikey)에서 무료 키를 만들고,\n" +
-				"  GEMINI_API_KEY=... 로 실행하거나 `ownagent create` 가 넣어 주게 하세요."
+			"\nGEMINI_API_KEY is not set.\n" +
+				"  Create a free key at Google AI Studio (https://aistudio.google.com/apikey),\n" +
+				"  then start with GEMINI_API_KEY=... or let `ownagent create` set it."
 		);
 		process.exit(1);
 	}
@@ -619,10 +619,10 @@ async function main(): Promise<void> {
 				: await openFirestoreRuntime();
 	const storageLabel =
 		backend === "memory"
-			? "memory (이 프로세스 안 — 끝나면 사라진다)"
+			? "memory (inside this process — gone when it stops)"
 			: backend === "sqlite"
 				? dataDir
-				: `Firestore ${process.env.FIRESTORE_PROJECT_ID ?? ""} · 데이터베이스 ${process.env.FIRESTORE_DATABASE ?? "(default)"}`;
+				: `Firestore ${process.env.FIRESTORE_PROJECT_ID ?? ""} · database ${process.env.FIRESTORE_DATABASE ?? "(default)"}`;
 
 	const server = await startAgentServer({
 		runtime,
@@ -642,7 +642,7 @@ async function main(): Promise<void> {
 	const shutdown = async (signal: string): Promise<void> => {
 		if (closing) return;
 		closing = true;
-		console.log(`\n${signal} — 종료합니다.`);
+		console.log(`\n${signal} — shutting down`);
 		await server.close().catch(() => undefined);
 		process.exit(0);
 	};

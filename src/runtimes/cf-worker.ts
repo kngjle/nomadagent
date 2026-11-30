@@ -201,7 +201,7 @@ export class Assistant extends DurableObject<Env> {
 	/** pi's storage, opening the harness first when nothing has needed it yet. */
 	private async piStorage(): Promise<Storage> {
 		if (this.storage === undefined) await this.harness.pi();
-		if (this.storage === undefined) throw new Error("pi 저장소를 열지 못했습니다.");
+		if (this.storage === undefined) throw new Error("Could not open pi storage.");
 		return this.storage;
 	}
 

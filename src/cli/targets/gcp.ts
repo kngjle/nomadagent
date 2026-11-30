@@ -72,7 +72,7 @@ function envFileText(input: {
 	mask?: boolean;
 }): string {
 	const lines = [
-		`OWN_STORAGE: "firestore"`,
+		`STORAGE: "firestore"`,
 		`FIRESTORE_PROJECT_ID: ${JSON.stringify(input.project)}`,
 		`FIRESTORE_DATABASE: ${JSON.stringify(input.database)}`,
 		`GEMINI_API_KEY: ${JSON.stringify(input.mask === true ? "***" : input.geminiKey)}`,

@@ -675,5 +675,5 @@ export function page(name: string): string {
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")
 		.replace(/"/g, "&quot;");
-	return PAGE.replaceAll("__NAME__", safe || "ownagent");
+	return PAGE.replaceAll("__NAME__", safe || "OwnAgent");
 }

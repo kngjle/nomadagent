@@ -19,7 +19,7 @@
 	},
 	"scripts": {
 		"build": "node scripts/build.mjs",
-		"dev": "OWN_STORAGE=memory node --watch --env-file-if-exists=.env --experimental-strip-types src/runtimes/node-server.ts",
+		"dev": "STORAGE=memory node --watch --env-file-if-exists=.env --experimental-strip-types src/runtimes/node-server.ts",
 		"prepack": "npm run build",
 		"check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
 		"test": "node --experimental-strip-types test/ownership-test.mjs && node --experimental-strip-types test/routes-test.mjs && node test/server-test.mjs && node --experimental-strip-types test/cli-test.mjs"

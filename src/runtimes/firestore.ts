@@ -544,7 +544,7 @@ export class FirestoreClient {
 			token_uri?: string;
 		};
 		if (key.client_email === undefined || key.private_key === undefined) {
-			throw new Error(`서비스계정 키에 client_email·private_key 가 없습니다: ${path}`);
+			throw new Error(`Service account key has no client_email or private_key: ${path}`);
 		}
 		const issued = Math.floor(Date.now() / 1000);
 		const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
@@ -570,7 +570,7 @@ export class FirestoreClient {
 		});
 		const body = (await response.json()) as { access_token?: string; expires_in?: number; error_description?: string };
 		if (!response.ok || body.access_token === undefined) {
-			throw new Error(`서비스계정 토큰을 받지 못했습니다: ${body.error_description ?? response.statusText}`);
+			throw new Error(`No service account token: ${body.error_description ?? response.statusText}`);
 		}
 		this.token = { value: body.access_token, expires: Date.now() + (body.expires_in ?? 3600) * 1000 };
 		return body.access_token;
@@ -584,13 +584,13 @@ export class FirestoreClient {
 			response = await fetch(endpoint, { headers: { "Metadata-Flavor": "Google" } });
 		} catch (error) {
 			throw new Error(
-				"Firestore 접근 토큰을 얻지 못했습니다. Cloud Run 밖에서 실행한다면 GOOGLE_ACCESS_TOKEN 이나\n" +
-					`  GOOGLE_APPLICATION_CREDENTIALS(서비스계정 키 파일)를 설정하세요. (${error instanceof Error ? error.message : String(error)})`
+				"Could not get a Firestore access token. Outside Cloud Run, set GOOGLE_ACCESS_TOKEN or\n" +
+					`  GOOGLE_APPLICATION_CREDENTIALS (a service account key file). (${error instanceof Error ? error.message : String(error)})`
 			);
 		}
-		if (!response.ok) throw new Error(`메타데이터 서버가 토큰을 주지 않았습니다: HTTP ${response.status}`);
+		if (!response.ok) throw new Error(`Metadata server gave no token: HTTP ${response.status}`);
 		const body = (await response.json()) as { access_token?: string; expires_in?: number };
-		if (body.access_token === undefined) throw new Error("메타데이터 서버 응답에 access_token 이 없습니다.");
+		if (body.access_token === undefined) throw new Error("Metadata server response has no access_token.");
 		this.token = { value: body.access_token, expires: Date.now() + (body.expires_in ?? 3600) * 1000 };
 		return body.access_token;
 	}
@@ -1389,7 +1389,7 @@ export class FirestoreStorage implements Storage {
 		batches: readonly (readonly StorageWrite[])[]
 	): Promise<{ seqs: number[]; refused?: unknown }> {
 		const meta = await this.client.get("meta/global");
-		if (meta === undefined) throw new Error("Firestore 저장소의 meta/global 문서가 없습니다.");
+		if (meta === undefined) throw new Error("Firestore storage has no meta/global document.");
 		const storedNextId = meta.fields.nextId;
 		const storedNextSeq = meta.fields.nextSeq;
 		const metaNextId = typeof storedNextId === "number" ? storedNextId : NEW_NEXT_ID;
@@ -1433,7 +1433,7 @@ export class FirestoreStorage implements Storage {
 			)
 		);
 		if (writes.length > MAX_WRITES) {
-			throw new Error(`한 commit 의 Firestore 쓰기가 너무 많습니다: ${writes.length} (최대 ${MAX_WRITES})`);
+			throw new Error(`Too many Firestore writes in one commit: ${writes.length} (max ${MAX_WRITES})`);
 		}
 		await this.client.commit(writes);
 		this.nextId = Math.max(this.nextId, metaNextId, candidateNextId);
