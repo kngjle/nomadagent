@@ -6,7 +6,7 @@
  * It speaks the same AG-UI 1.0 `POST /agent` the API does, and reads the whole
  * event set: a run's `data:` lines are parsed off the response stream and each
  * family is applied as it arrives — the thinking process into a collapsible
- * `생각 과정` block, the answer into the bubble, tool calls and results into
+ * `Thinking` block, the answer into the bubble, tool calls and results into
  * their own blocks, and snapshots, state deltas, activity, subagent and custom
  * events without breaking the stream. Kept to plain HTML/CSS/JS so the page
  * stays small and the worker bundle barely moves.
@@ -17,7 +17,7 @@
  * it and repeats the request that got it.
  */
 const PAGE = `<!doctype html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -43,7 +43,7 @@ button{cursor:pointer}
 button:disabled{opacity:.5;cursor:default}
 #lock{flex:none;padding:8px 9px;line-height:1}
 #mcp-open{flex:none;padding:8px 9px;line-height:1}
-/* MCP 서랍: 등록한 MCP 서버를 켜고 끄고, 추가·다시 연결·삭제한다. */
+/* The MCP drawer: switch registered servers on and off, add, reconnect, delete. */
 #mcp-sheet{position:fixed;inset:0;display:none;align-items:flex-end;justify-content:center;
  padding:16px;background:rgba(0,0,0,.45);z-index:8}
 #mcp-sheet.on{display:flex}
@@ -96,29 +96,29 @@ form{padding:8px 12px;padding-bottom:calc(8px + env(safe-area-inset-bottom));bor
 <body>
 <header>
  <h1>__NAME__</h1>
- <select id="sessions" aria-label="대화 선택"><option value="">새 대화</option></select>
- <button id="new" type="button" title="새 대화">+ 새 대화</button>
- <button id="lock" type="button" title="토큰 지우고 다시 입력" aria-label="토큰">🔒</button>
- <button id="mcp-open" type="button" title="MCP 서버" aria-label="MCP">⚙</button>
- <select id="model" aria-label="모델 선택"></select>
+ <select id="sessions" aria-label="Select conversation"><option value="">New conversation</option></select>
+ <button id="new" type="button" title="New conversation">+ New</button>
+ <button id="lock" type="button" title="Clear the token and enter it again" aria-label="Token">🔒</button>
+ <button id="mcp-open" type="button" title="MCP servers" aria-label="MCP">⚙</button>
+ <select id="model" aria-label="Select model"></select>
 </header>
 <div id="log" role="log" aria-live="polite"></div>
 <form id="form">
- <input id="text" autocomplete="off" autocapitalize="sentences" enterkeyhint="send" placeholder="메시지">
- <button id="send" type="submit">보내기</button>
+ <input id="text" autocomplete="off" autocapitalize="sentences" enterkeyhint="send" placeholder="Message">
+ <button id="send" type="submit">Send</button>
 </form>
 <div id="mcp-sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
  <div class="sheet">
-  <header><strong id="mcp-title">MCP 서버</strong><button id="mcp-close" type="button">닫기</button></header>
+  <header><strong id="mcp-title">MCP servers</strong><button id="mcp-close" type="button">Close</button></header>
   <section>
    <div id="mcp-list"></div>
    <form id="mcp-form">
-    <input id="mcp-name" placeholder="이름 (선택)" autocomplete="off">
+    <input id="mcp-name" placeholder="Name (optional)" autocomplete="off">
     <input id="mcp-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url">
-    <input id="mcp-headers" placeholder='헤더 JSON (선택) 예: {"Authorization":"Bearer ..."}' autocapitalize="off" autocomplete="off">
-    <button type="submit">MCP 추가</button>
+    <input id="mcp-headers" placeholder='Headers JSON (optional), e.g. {"Authorization":"Bearer ..."}' autocapitalize="off" autocomplete="off">
+    <button type="submit">Add MCP</button>
    </form>
-   <p class="meta">인증이 필요한 서버는 헤더 JSON에 Authorization을 넣으세요.</p>
+   <p class="meta">A server that needs auth takes an Authorization header in the headers JSON.</p>
    <p id="mcp-msg" class="status"></p>
   </section>
   <p id="mcp-tools" class="meta"></p>
@@ -126,10 +126,10 @@ form{padding:8px 12px;padding-bottom:calc(8px + env(safe-area-inset-bottom));bor
 </div>
 <div id="auth" role="dialog" aria-modal="true" aria-labelledby="auth-title">
  <form id="auth-form">
-  <strong id="auth-title">토큰</strong>
-  <p id="auth-note">이 에이전트는 토큰이 필요합니다.</p>
+  <strong id="auth-title">Token</strong>
+  <p id="auth-note">This agent needs a token.</p>
   <input id="token" type="password" autocomplete="current-password" placeholder="AUTH_TOKEN" enterkeyhint="go">
-  <button type="submit">연결</button>
+  <button type="submit">Connect</button>
  </form>
 </div>
 <script>
@@ -169,7 +169,7 @@ function uuid(){return crypto.randomUUID?crypto.randomUUID():"thr-"+Date.now()+"
 function bottom(){log.scrollTop=log.scrollHeight}
 function bubble(role,text){var el=document.createElement("div");el.className="msg "+role;el.textContent=text;log.appendChild(el);bottom();return el}
 function note(text){var el=document.createElement("p");el.className="note";el.textContent=text;log.appendChild(el);bottom();return el}
-function busyNow(on){busy=on;sendButton.disabled=on;input.disabled=on;input.placeholder=on?"답변 중…":"메시지"}
+function busyNow(on){busy=on;sendButton.disabled=on;input.disabled=on;input.placeholder=on?"Answering…":"Message"}
 
 /* One run's bubble: a column of blocks (status line, history, thinking, tools,
    the answer, notes) that each event family fills in. */
@@ -201,7 +201,7 @@ function reasonBlock(out,id){
   var block=out.reasons[id];
   if(!block){
     var box=document.createElement("details");box.className="reason";
-    var summary=document.createElement("summary");summary.textContent="생각 중…";box.appendChild(summary);
+    var summary=document.createElement("summary");summary.textContent="Thinking…";box.appendChild(summary);
     var body=document.createElement("div");body.className="reason-body";box.appendChild(body);
     out.el.appendChild(box);bottom();
     block=out.reasons[id]={box:box,summary:summary,body:body,text:""};
@@ -229,7 +229,7 @@ function activityBlock(out,id,type,content,replace){
   var block=out.acts[id];
   if(!block){
     var box=document.createElement("details");box.className="act";
-    var summary=document.createElement("summary");summary.textContent="활동 "+(type||"");box.appendChild(summary);
+    var summary=document.createElement("summary");summary.textContent="Activity "+(type||"");box.appendChild(summary);
     var body=document.createElement("div");body.className="act-body";box.appendChild(body);
     out.el.appendChild(box);bottom();
     block=out.acts[id]={box:box,summary:summary,body:body,type:type||"",content:undefined};
@@ -244,7 +244,7 @@ function activityBlock(out,id,type,content,replace){
 function history(out,list){
   if(!out.hist){
     var box=document.createElement("details");box.className="hist";
-    var summary=document.createElement("summary");summary.textContent="이전 대화";box.appendChild(summary);
+    var summary=document.createElement("summary");summary.textContent="History";box.appendChild(summary);
     var body=document.createElement("div");body.className="hist-body";box.appendChild(body);
     out.el.appendChild(box);bottom();
     out.hist={box:box,summary:summary,body:body,rows:{}};
@@ -259,7 +259,7 @@ function history(out,list){
         return c&&c.function&&c.function.name?c.function.name:"tool";
       }).join(", ");
     }
-    var prefix=m.role==="user"?"나: ":m.role==="assistant"?"":m.role==="tool"?"도구: ":(m.role||"")+": ";
+    var prefix=m.role==="user"?"You: ":m.role==="assistant"?"":m.role==="tool"?"Tool: ":(m.role||"")+": ";
     var row=rows[id];
     if(!row){
       row=document.createElement("div");row.className="hist-row "+(m.role||"");
@@ -267,7 +267,7 @@ function history(out,list){
     }
     row.textContent=prefix+text;
   });
-  out.hist.summary.textContent="이전 대화 "+Object.keys(rows).length+"개";
+  out.hist.summary.textContent="History ("+Object.keys(rows).length+")";
 }
 
 /* RFC 6902's add/replace/remove over the paths a state delta uses. */
@@ -304,10 +304,10 @@ function patch(doc,ops){
 function tokens(usage){
   if(!usage)return "";
   var parts=[];
-  if(typeof usage.input==="number")parts.push("입력 "+usage.input);
-  if(typeof usage.output==="number")parts.push("출력 "+usage.output);
-  if(typeof usage.reasoning==="number")parts.push("추론 "+usage.reasoning);
-  if(!parts.length&&typeof usage.total==="number")parts.push("전체 "+usage.total);
+  if(typeof usage.input==="number")parts.push("in "+usage.input);
+  if(typeof usage.output==="number")parts.push("out "+usage.output);
+  if(typeof usage.reasoning==="number")parts.push("reasoning "+usage.reasoning);
+  if(!parts.length&&typeof usage.total==="number")parts.push("total "+usage.total);
   return parts.join(" · ");
 }
 
@@ -316,19 +316,19 @@ function tokens(usage){
 function event(ev,out){
   var type=ev&&ev.type;
   if(type==="RUN_STARTED"){
-    out.status.textContent="시작…";
+    out.status.textContent="Starting…";
   }else if(type==="STEP_STARTED"){
-    out.status.textContent=(ev.stepName||"단계")+" 진행 중…";
+    out.status.textContent="Running "+(ev.stepName||"step")+"…";
   }else if(type==="STEP_FINISHED"){
     out.status.textContent="";
   }else if(type==="REASONING_START"){
     reasonBlock(out,ev.messageId);
   }else if(type==="REASONING_MESSAGE_START"){
-    var start=reasonBlock(out,ev.messageId);start.summary.textContent="생각 중…";
+    var start=reasonBlock(out,ev.messageId);start.summary.textContent="Thinking…";
   }else if(type==="REASONING_MESSAGE_CONTENT"){
     var reason=reasonBlock(out,ev.messageId);
     reason.text+=ev.delta||"";reason.body.textContent=reason.text;
-    reason.summary.textContent="생각 중…";bottom();
+    reason.summary.textContent="Thinking…";bottom();
   }else if(type==="REASONING_MESSAGE_CHUNK"){
     if(ev.delta){
       var chunk=reasonBlock(out,ev.messageId);
@@ -336,10 +336,10 @@ function event(ev,out){
     }
   }else if(type==="REASONING_MESSAGE_END"){
     var ended=out.reasons[ev.messageId];
-    if(ended)ended.summary.textContent="생각 과정";
+    if(ended)ended.summary.textContent="Thinking";
   }else if(type==="REASONING_END"){
     var done=out.reasons[ev.messageId];
-    if(done){done.summary.textContent="생각 과정";done.box.open=false}
+    if(done){done.summary.textContent="Thinking";done.box.open=false}
   }else if(type==="REASONING_ENCRYPTED_VALUE"){
     /* Encrypted reasoning is forwarded to the agent, never shown. */
   }else if(type==="TEXT_MESSAGE_START"){
@@ -365,11 +365,11 @@ function event(ev,out){
     if(ev.delta){part.text+=ev.delta;part.args.textContent=part.text;bottom()}
   }else if(type==="TOOL_CALL_END"){
     var endedCall=out.tools[ev.toolCallId];
-    if(endedCall)endedCall.summary.textContent="🔧 "+endedCall.name+" (호출 끝)";
+    if(endedCall)endedCall.summary.textContent="🔧 "+endedCall.name+" (call ended)";
   }else if(type==="TOOL_CALL_RESULT"){
     var result=toolBlock(out,ev.toolCallId);
-    result.result.textContent="결과: "+(ev.content===undefined?"":String(ev.content));
-    result.summary.textContent="🔧 "+result.name+" (결과 도착)";bottom();
+    result.result.textContent="Result: "+(ev.content===undefined?"":String(ev.content));
+    result.summary.textContent="🔧 "+result.name+" (result)";bottom();
   }else if(type==="STATE_SNAPSHOT"){
     state=ev.snapshot===undefined?{}:ev.snapshot;
   }else if(type==="STATE_DELTA"){
@@ -383,23 +383,23 @@ function event(ev,out){
     activity.content=patch(activity.content,ev.patch);
     activity.body.textContent=typeof activity.content==="string"?activity.content:JSON.stringify(activity.content);
   }else if(type==="SUBAGENT_STARTED"){
-    line(out,"meta","↳ 서브에이전트 "+(ev.name||"")+" 시작");
+    line(out,"meta","↳ Subagent "+(ev.name||"")+" started");
   }else if(type==="SUBAGENT_FINISHED"){
-    line(out,"meta","↳ 서브에이전트 "+(ev.subagentRunId||"")+" 완료");
+    line(out,"meta","↳ Subagent "+(ev.subagentRunId||"")+" done");
   }else if(type==="SUBAGENT_ERROR"){
-    line(out,"meta err","↳ 서브에이전트 오류: "+(ev.message||ev.code||""));
+    line(out,"meta err","↳ Subagent error: "+(ev.message||ev.code||""));
   }else if(type==="RAW"){
     line(out,"meta","RAW"+(ev.source?" · "+ev.source:""));
   }else if(type==="CUSTOM"){
     line(out,"meta","CUSTOM "+(ev.name||""));
   }else if(type==="RUN_FINISHED"){
     out.status.textContent="";
-    if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"meta","입력 대기 (interrupt)");
+    if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"meta","Waiting for input (interrupt)");
     var usage=tokens(ev.usage);
     if(usage)line(out,"meta",usage);
   }else if(type==="RUN_ERROR"){
     out.failed=true;
-    var error=line(out,"answer err","⚠ "+(ev.message||ev.code||"오류"));
+    var error=line(out,"answer err","⚠ "+(ev.message||ev.code||"Error"));
     error.className="answer err";
     out.status.textContent="";
   }
@@ -426,7 +426,7 @@ authForm.addEventListener("submit",function(e){
   store.set(value);
   authBox.classList.remove("on");
   tokenInput.value="";
-  authNote.textContent="이 에이전트는 토큰이 필요합니다.";
+  authNote.textContent="This agent needs a token.";
   var wait=pending;pending=null;
   if(wait)wait.resolve(true);
   loadAll();
@@ -434,13 +434,13 @@ authForm.addEventListener("submit",function(e){
 
 lockButton.addEventListener("click",function(){
   store.clear();
-  askToken("토큰을 지웠습니다. 다시 입력하세요.");
+  askToken("Token cleared. Enter it again.");
 });
 
 function reset(text){
   if(hint){hint.remove();hint=null}
   log.textContent="";messages=[];state={};threadId=uuid();select.value="";
-  hint=note(text||"새 대화");
+  hint=note(text||"New conversation");
 }
 
 /* The model picker: GET /models fills it and the default model is selected
@@ -449,7 +449,7 @@ function loadModels(){
   return fetch("/models",{headers:headers()}).then(function(r){
     if(r.status===401){
       store.clear();
-      return askToken("이 에이전트는 토큰이 필요합니다. AUTH_TOKEN 을 입력하세요.").then(loadModels);
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadModels);
     }
     return r.json().then(function(data){
       var keep=modelSelect.value,list=data.models||[];
@@ -465,7 +465,7 @@ function loadModels(){
 
 function loadAll(){loadModels();loadSessions()}
 
-/* ---- MCP 서랍 ---- */
+/* ---- The MCP drawer ---- */
 function mcpMsg(text,error){
   mcpMessage.textContent=text||"";
   mcpMessage.className=error?"status err":"status";
@@ -478,7 +478,7 @@ function api(method,path,body){
   return fetch(path,options).then(function(r){
     if(r.status===401){
       store.clear();
-      return askToken("이 에이전트는 토큰이 필요합니다. AUTH_TOKEN 을 입력하세요.").then(function(){return api(method,path,body)});
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return api(method,path,body)});
     }
     if(!r.ok)return r.json().catch(function(){return{}}).then(function(data){
       throw new Error(data&&data.error?data.error:"HTTP "+r.status);
@@ -499,13 +499,13 @@ function renderMcp(data){
   var servers=(data&&data.servers)||[];
   mcpBox.textContent="";
   if(!servers.length){
-    var empty=document.createElement("p");empty.className="meta";empty.textContent="등록된 MCP 서버가 없습니다.";
+    var empty=document.createElement("p");empty.className="meta";empty.textContent="No MCP servers registered.";
     mcpBox.appendChild(empty);
   }
   servers.forEach(function(s){
     var row=document.createElement("div");row.className="row";
     var box=document.createElement("input");box.type="checkbox";box.checked=!!s.enabled;
-    box.setAttribute("aria-label",s.name+" 켜기");
+    box.setAttribute("aria-label",s.name+" enabled");
     box.addEventListener("change",function(){
       box.disabled=true;mcpMsg("",false);
       api("POST","/mcp/"+encodeURIComponent(s.id)+"/toggle",{enabled:box.checked}).then(renderMcp).catch(function(err){
@@ -515,22 +515,22 @@ function renderMcp(data){
     var grow=document.createElement("div");grow.className="grow";
     var title=document.createElement("b");title.textContent=s.name+" · "+s.status;grow.appendChild(title);
     var detail=document.createElement("p");
-    detail.textContent=s.url+(s.error?"\\n오류: "+s.error:"")+"\\n도구: "+(s.tools.length?s.tools.join(", "):"없음");
+    detail.textContent=s.url+(s.error?"\\nError: "+s.error:"")+"\\nTools: "+(s.tools.length?s.tools.join(", "):"none");
     grow.appendChild(detail);
     var controls=document.createElement("div");controls.style.display="flex";controls.style.gap="6px";
-    controls.appendChild(mcpButton("↻","다시 연결",function(){
-      mcpMsg("다시 연결 중…",false);
+    controls.appendChild(mcpButton("↻","Reconnect",function(){
+      mcpMsg("Reconnecting…",false);
       api("POST","/mcp/"+encodeURIComponent(s.id)+"/refresh",{}).then(function(next){
         mcpMsg("",false);renderMcp(next);
       }).catch(function(err){mcpMsg(err.message,true)});
     }));
-    controls.appendChild(mcpButton("삭제","MCP 서버 삭제",function(){
-      if(!confirm(s.name+" MCP 서버를 삭제할까요?"))return;
+    controls.appendChild(mcpButton("Delete","Delete this MCP server",function(){
+      if(!confirm("Delete the MCP server "+s.name+"?"))return;
       api("DELETE","/mcp/"+encodeURIComponent(s.id)).then(renderMcp).catch(function(err){mcpMsg(err.message,true)});
     }));
     row.appendChild(box);row.appendChild(grow);row.appendChild(controls);mcpBox.appendChild(row);
   });
-  mcpTools.textContent="등록된 도구: "+(((data&&data.tools)||[]).join(", ")||"없음");
+  mcpTools.textContent="Tools: "+(((data&&data.tools)||[]).join(", ")||"none");
 }
 
 function loadMcp(){
@@ -549,11 +549,11 @@ mcpForm.addEventListener("submit",function(e){
   if(mcpName.value.trim())body.name=mcpName.value.trim();
   var raw=mcpHeaders.value.trim();
   if(raw){
-    var parsed;try{parsed=JSON.parse(raw)}catch(err){mcpMsg("헤더는 JSON 객체로 넣어 주세요.",true);return}
-    if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)){mcpMsg("헤더는 JSON 객체로 넣어 주세요.",true);return}
+    var parsed;try{parsed=JSON.parse(raw)}catch(err){mcpMsg("Headers must be a JSON object.",true);return}
+    if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)){mcpMsg("Headers must be a JSON object.",true);return}
     body.headers=parsed;
   }
-  mcpMsg("연결 중…",false);
+  mcpMsg("Connecting…",false);
   api("POST","/mcp",body).then(function(data){
     mcpName.value="";mcpUrl.value="";mcpHeaders.value="";mcpMsg("",false);renderMcp(data);
   }).catch(function(err){mcpMsg(err.message,true)});
@@ -563,13 +563,13 @@ function loadSessions(){
   fetch("/sessions",{headers:headers()}).then(function(r){
     if(r.status===401){
       store.clear();
-      return askToken("이 에이전트는 토큰이 필요합니다. AUTH_TOKEN 을 입력하세요.").then(loadSessions);
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadSessions);
     }
     return r.json().then(function(data){
       sessions=data.sessions||[];
       var keep=select.value;
       select.textContent="";
-      var first=document.createElement("option");first.value="";first.textContent="새 대화";select.appendChild(first);
+      var first=document.createElement("option");first.value="";first.textContent="New conversation";select.appendChild(first);
       sessions.forEach(function(s){
         var o=document.createElement("option");o.value=s.id;
         o.textContent="#"+s.id+(s.lastAnswer?" · "+s.lastAnswer.slice(0,24):"");
@@ -585,7 +585,7 @@ function loadSessions(){
    page shows that as context and lets the model's own history do the rest. */
 function open(id){
   var s=sessions.filter(function(x){return x.id===id})[0]||{id:id};
-  reset("세션 #"+id+" 이어서 대화");
+  reset("Continuing session #"+id);
   threadId=id;select.value=id;
   if(s.lastAnswer)bubble("ai",s.lastAnswer);
 }
@@ -605,7 +605,7 @@ function run(out){
       out.text="";out.failed=false;
       if(out.status)out.status.textContent="";
       Object.keys(out.answers).forEach(function(id){out.answers[id].text="";out.answers[id].el.textContent=""});
-      return askToken("이 에이전트는 토큰이 필요합니다. AUTH_TOKEN 을 입력하세요.").then(function(){return run(out)});
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return run(out)});
     }
     if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
       throw new Error(body.error||("HTTP "+res.status));
@@ -639,11 +639,11 @@ form.addEventListener("submit",function(e){
   bubble("me",text);
   messages.push({id:uuid(),role:"user",content:text});
   var out=panel();
-  out.status.textContent="연결 중…";
+  out.status.textContent="Connecting…";
   busyNow(true);
   run(out).then(function(){
     if(out.text)messages.push({id:uuid(),role:"assistant",content:out.text});
-    if(!out.text&&!out.failed)line(out,"answer","(빈 답변)");
+    if(!out.text&&!out.failed)line(out,"answer","(empty answer)");
     if(!out.failed)loadSessions();
   }).catch(function(err){
     out.failed=true;
@@ -654,10 +654,10 @@ form.addEventListener("submit",function(e){
   });
 });
 
-newButton.addEventListener("click",function(){reset("새 대화");input.focus()});
+newButton.addEventListener("click",function(){reset("New conversation");input.focus()});
 select.addEventListener("change",function(){if(select.value)open(select.value)});
 
-reset("메시지를 보내 대화를 시작하세요.");
+reset("Send a message to start.");
 loadAll();
 </script>
 </body>
