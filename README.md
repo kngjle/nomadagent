@@ -10,7 +10,7 @@ completely.
 
 ```bash
 npx ownagent create mybot
-# → Where should it run? (cf · gcp · server) → AI key → done
+# → Where should it run? (cf · gcp · server) → Gemini key (gcp, server) → done
 # → prints the URL and the AUTH_TOKEN
 ```
 
@@ -57,8 +57,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
-Nothing is cached locally — for `move` you pass the source `--url` and `--token` that `create`
-printed.
+`move` takes the source `--url` and `--token` that `create` printed.
 
 ### Examples
 
@@ -212,8 +211,6 @@ src/
 
 - `pi-durable` is experimental. Its storage format is not guaranteed compatible across minor
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
-- There is **no `list`, no local cache file, no magic link and no QR code** in this version. With
-  several agents, keep each URL yourself; `move` takes the source `--url` and `--token`.
 - Costs are zero within the free tiers (Workers AI, Cloud Run and Firestore monthly allowances) and
   billed only for what goes beyond them.
 - A `/_export` snapshot contains every conversation and the **header values of your MCP servers**
