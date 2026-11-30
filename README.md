@@ -29,7 +29,6 @@ npx ownagent create mybot
 | `ownagent upgrade <이름>` | 대화·기억·`AUTH_TOKEN` 은 두고 코드/이미지만 최신으로 바꾼다 |
 | `ownagent move <이름> --from cf --to gcp` | 원본 `/_export` → 새 곳에 만들기(같은 토큰) → `/_import` → 헬스·세션 확인 → 원본 삭제 |
 | `ownagent delete <이름>` | 그 구성의 에이전트와 데이터를 완전히 지운다 (`--delete-data` 로 GCP 의 Firestore DB 까지) |
-| `ownagent dev` | 이 기기에서 **메모리 저장소**로만 띄운다. 끄면 디스크에 아무것도 남지 않는다 |
 
 모든 명령이 `--dry-run` 을 받는다. 아무것도 만들지·지우지 않고 계획만 보여 준다.
 
@@ -125,8 +124,13 @@ npm install
 npm run check     # tsc (Node 쪽) + tsc (Worker 쪽)
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
 npm test          # 상태 이사·AG-UI·라우트·서버(SQLite/memory)·CLI
-ownagent dev      # 메모리 모드로 로컬 실행 (디스크에 흔적 없음)
+npm run dev       # 소스에서 바로 메모리 모드로 실행 (디스크에 흔적 없음, --watch)
 ```
+
+`npm run dev` 는 빌드(`dist/`) 없이 `src/runtimes/node-server.ts` 를 그대로 띄운다. `OWN_STORAGE=memory`
+라서 대화도 파일도 프로세스를 끄면 사라지고, 소스를 고치면 `--watch` 가 다시 띄운다.
+`GEMINI_API_KEY` 는 환경변수로 주거나 저장소 뿌리의 `.env` 에 둔다 (`.env` 는 git 에 올리지 않는다).
+기본 주소는 `http://127.0.0.1:8787/` 이고, `PORT`·`HOST`·`AUTH_TOKEN` 도 환경변수로 바꿀 수 있다.
 
 ### 구조
 
@@ -142,11 +146,11 @@ src/
 │   └── ui.ts             한 장짜리 웹 채팅
 ├── runtimes/             에이전트가 올라타는 곳
 │   ├── cf-worker.ts      Cloudflare Worker + Durable Object
-│   ├── node-server.ts    일반 서버(SQLite) · dev(memory) · Cloud Run 공용 서버
+│   ├── node-server.ts    일반 서버(SQLite) · npm run dev(memory) · Cloud Run 공용 서버
 │   ├── gcp-cloudrun.ts   Cloud Run 의 Firestore 런타임
 │   └── firestore.ts      Firestore 위의 pi Storage
 └── cli/
-    ├── index.ts          create · upgrade · move · delete · dev
+    ├── index.ts          create · upgrade · move · delete
     ├── kit.ts            공통 도구와 타깃 규약
     ├── targets/          cf.ts · gcp.ts · server.ts (플랫폼을 아는 유일한 곳)
     └── lib/              gcloud · Firestore Admin REST

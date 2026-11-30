@@ -3,7 +3,7 @@
 //   node test/server-test.mjs
 //  - SQLite 모드: 대화 파일이 디스크에 생기고, 복원한 대화가 재시작 뒤에도 남는다.
 //  - HTTP 로 옮기기: A 에서 /_export → B 에 /_import → B 의 /sessions 에 그 대화가 보인다.
-//  - 메모리 모드(dev): 디스크에 아무것도 남기지 않고, 다시 띄우면 비어 있다.
+//  - 메모리 모드(npm run dev): 디스크에 아무것도 남기지 않고, 다시 띄우면 비어 있다.
 // 모델은 부르지 않는다 — 대화는 /_import 로 넣는다.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -161,7 +161,7 @@ try {
 	await b.stop();
 	await a.stop();
 
-	// ── 메모리 (dev) ──────────────────────────────────────────────────────
+	// ── 메모리 (npm run dev) ────────────────────────────────────────────
 	const dataC = join(base, "c");
 	let c = start(dataC, "memory");
 	check("메모리 모드가 뜬다", await c.ready(), c.output().slice(0, 400));

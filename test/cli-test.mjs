@@ -30,7 +30,8 @@ check("모르는 옵션은 오류", parse(["create", "--nope"]).error === undefi
 check("같은 플래그 두 번은 배열", Array.isArray(parse(["--project", "a", "--project", "b"]).values.project));
 
 const help = usage();
-check("도움말에 다섯 명령이 있다", ["create", "upgrade", "move", "delete", "dev"].every((word) => help.includes(`ownagent ${word}`)), "");
+check("도움말에 네 명령이 있다", ["create", "upgrade", "move", "delete"].every((word) => help.includes(`ownagent ${word}`)), "");
+check("도움말에 dev 명령이 없다", !help.includes("ownagent dev"));
 check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
 
 // ── 가짜 타깃 ───────────────────────────────────────────────────────────
@@ -160,7 +161,7 @@ await runCli(
 );
 check("move --dry-run 은 아무것도 부르지 않는다", calls.length === 0 && seen.length === 0, `${calls.length}/${seen.length}`);
 
-// ── 도움말·dev ──────────────────────────────────────────────────────────
+// ── 도움말 ──────────────────────────────────────────────────────────
 const helped = await runCli(["--help"], { targets: [cf] });
 check("--help 는 0", helped.code === 0);
 const version = await runCli(["--version"], { targets: [cf] });
@@ -169,8 +170,8 @@ const unknown = await runCli(["nonsense"], { targets: [cf] });
 check("모르는 명령은 1", unknown.code === 1, String(unknown.code));
 const badFlag = await runCli(["-x"], { targets: [cf] });
 check("모르는 옵션은 1", badFlag.code === 1, String(badFlag.code));
-const devPlan = await runCli(["dev", "--dry-run"], { targets: [cf] });
-check("dev --dry-run 은 계획만", devPlan.code === 0);
+const removedDev = await runCli(["dev"], { targets: [cf] });
+check("dev 서브커맨드는 없다", removedDev.code === 1, String(removedDev.code));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

@@ -6,18 +6,15 @@
  *   ownagent upgrade <name>  replace the code, keep the conversations and the token
  *   ownagent move <name>     export there, create here, import here, delete there
  *   ownagent delete <name>   remove the agent and its data completely
- *   ownagent dev             run it here, in memory, leaving nothing behind
  *
  * The agent itself is `src/agent/` and the three runtimes are `src/runtimes/`;
  * a target (`src/cli/targets/`) is the only place that knows a platform. A
  * command never talks to a platform's database: moving an agent is the agent's
  * own `/_export` and `/_import`, so any two targets move between each other.
  */
-import { spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { GEMINI_MODELS } from "../agent/models.ts";
 import type { ImportResult, Snapshot } from "../agent/ownership.ts";
 import {
 	NAME,
@@ -162,7 +159,6 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  ownagent upgrade <이름> [옵션]           기억·대화·AUTH_TOKEN 은 두고 코드만 최신으로 바꾼다",
 		"  ownagent move <이름> --from a --to b     통째로 옮긴다 (원본 /_export → 새로 만들기 → /_import → 확인 → 원본 삭제)",
 		"  ownagent delete <이름> [옵션]            에이전트와 그 데이터를 완전히 지운다",
-		"  ownagent dev [옵션]                      이 기기에서 메모리 모드로 띄운다 (디스크에 흔적을 남기지 않는다)",
 		"  ownagent help                            이 도움말 (-h, --help)",
 		"  ownagent --version                       버전 (-v)",
 		"",
@@ -198,11 +194,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"",
 		"삭제 (delete)",
 		"  --yes               이름을 다시 받지 않고 진행한다",
-		"  --delete-data       Firestore 데이터베이스까지 지운다 (--target gcp)",
-		"",
-		"개발 (dev)",
-		"  ownagent dev --gemini-key <키> --port 8787",
-		"  메모리 저장소로만 돈다 — 대화도 파일도 끝나면 사라진다."
+		"  --delete-data       Firestore 데이터베이스까지 지운다 (--target gcp)"
 	];
 	return `${lines.join("\n")}\n`;
 }
@@ -478,49 +470,6 @@ async function move(
 	return { code: 0, url: created.url, token: sourceToken };
 }
 
-/** `ownagent dev`: the server in memory mode, in this terminal, gone when it stops. */
-async function dev(values: Values): Promise<CommandResult> {
-	if (values["dry-run"] === true) {
-		console.log("\n개발 실행 계획");
-		console.log("  - 저장: memory (이 프로세스 안 — 끝나면 사라진다)");
-		console.log(`  - 주소: http://127.0.0.1:${portOf(values)}/`);
-		console.log(`  - 기본 모델: ${modelText(values, GEMINI_MODELS.map((model) => model.id)) ?? GEMINI_MODELS[0].id}`);
-		console.log("\n드라이런입니다. 실행하지 않았습니다.");
-		return { code: 0 };
-	}
-	const key = await geminiKeyFor(values, false);
-	if (key === "") fail("Gemini API 키가 필요합니다.");
-	const bundle = await ensureBundle(PACKAGE_ROOT, "node-server.mjs");
-	const port = portOf(values);
-	const model = typeof values.model === "string" ? values.model : "";
-	const prompt = promptText(values);
-	console.log(`\nownagent dev — 메모리 모드 (디스크에 아무것도 남기지 않는다)`);
-	console.log(`  주소: http://127.0.0.1:${port}/`);
-	console.log("  Ctrl+C 로 끝냅니다.\n");
-	const child = spawn(process.execPath, [bundle], {
-		cwd: WORK_DIR,
-		stdio: "inherit",
-		env: {
-			...process.env,
-			OWN_STORAGE: "memory",
-			HOST: "127.0.0.1",
-			PORT: String(port),
-			GEMINI_API_KEY: key,
-			...(model === "" ? {} : { DEFAULT_MODEL: model }),
-			...(prompt === "" ? {} : { SYSTEM_PROMPT: prompt }),
-			AUTH_TOKEN: process.env.AUTH_TOKEN ?? ""
-		}
-	});
-	const code = await new Promise<number>((settle) => {
-		child.on("error", (error) => {
-			console.error(error.message);
-			settle(1);
-		});
-		child.on("close", (exit) => settle(exit ?? 1));
-	});
-	return { code };
-}
-
 /**
  * Run one command line. `options.targets` and `options.move` are what a test
  * swaps; a person gets the real targets and the real HTTP calls.
@@ -552,7 +501,6 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 	if (command === "upgrade") return upgrade(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
 	if (command === "move") return move(rest, values, targets, calls);
-	if (command === "dev") return dev(values);
 	console.error(`\n알 수 없는 명령입니다: ${command}`);
 	console.log(usage(targets));
 	return { code: 1 };
