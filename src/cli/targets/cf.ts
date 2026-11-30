@@ -63,15 +63,15 @@ function wranglerOf(ctx: TargetContext): { command: string; prefix: string[]; sh
 function hint(output: string): void {
 	const text = output.toLowerCase();
 	if (/not authenticated|wrangler login|cloudflare_api_token|non-interactive environment|authentication|10000/.test(text)) {
-		console.log("\n힌트: wrangler 로그인이 필요합니다. `npx wrangler login` 을 하거나 CLOUDFLARE_API_TOKEN 을 설정하세요.");
+		console.log("\nHint: wrangler needs a login. Run `npx wrangler login` or set CLOUDFLARE_API_TOKEN.");
 	} else if (/enoent|command not found|not found: npx/.test(text)) {
-		console.log("힌트: wrangler 를 찾지 못했습니다. 네트워크를 확인하거나 `npm i -g wrangler` 로 설치하세요.");
+		console.log("Hint: wrangler was not found. Check your network, or install it with `npm i -g wrangler`.");
 	} else if (/does not exist|no worker found|worker .* not found|not found \(10090\)/.test(text)) {
-		console.log("\n힌트: 그 이름의 Worker 가 없습니다. `wrangler deployments list` 로 실제 이름을 확인하세요.");
+		console.log("\nHint: no Worker with that name. Check the real name with `wrangler deployments list`.");
 	} else if (/code: 10007|already exists|duplicate/.test(text)) {
-		console.log("\n힌트: 같은 이름의 Worker 가 이미 있습니다. `ownagent upgrade` 로 코드만 바꾸거나 다른 이름을 쓰세요.");
+		console.log("\nHint: a Worker with that name already exists. Use `ownagent upgrade` to replace only its code, or pick another name.");
 	} else if (/compatibility|bundle|esbuild/.test(text)) {
-		console.log("\n힌트: 번들 단계에서 실패했습니다. `npm run build` 와 `wrangler deploy --dry-run` 으로 먼저 확인하세요.");
+		console.log("\nHint: the bundle step failed. Check it first with `npm run build` and `wrangler deploy --dry-run`.");
 	}
 }
 
@@ -87,7 +87,7 @@ async function prepare(ctx: TargetContext): Promise<{ dir: string; wrangler: Ret
 function urlOf(output: string, name: string): string {
 	return (
 		output.match(/https:\/\/[^\s"'<>]+\.workers\.dev[^\s"'<>]*/)?.[0] ??
-		`https://${name}.<계정-서브도메인>.workers.dev`
+		`https://${name}.<account-subdomain>.workers.dev`
 	);
 }
 
@@ -119,8 +119,8 @@ async function putSecret(
 	if (put.code !== 0) {
 		hint(put.output);
 		ctx.fail(
-			`${key} 등록이 실패했습니다.\n` +
-				`  Worker 는 이미 올라갔습니다. 다시 실행: ${wrangler.shown} secret put ${key} --name ${ctx.name}`
+			`Failed to set ${key}.\n` +
+				`  The Worker is already deployed. Retry: ${wrangler.shown} secret put ${key} --name ${ctx.name}`
 		);
 	}
 }
@@ -135,39 +135,39 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
 	const shown = `${wrangler.shown} deploy cf-worker.mjs --name ${ctx.name}`;
 
-	console.log("\n배포 계획");
-	console.log("  - 구성: cf (Cloudflare Workers + Durable Objects)");
+	console.log("\nDeploy plan");
+	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log(`  - 저장: 이 Worker 의 Durable Object SQLite (대화·기억이 여기에 남는다)`);
-	console.log(`  - 기본 모델: ${model ?? `${MODELS[0]} (저장소 기본값)`}`);
+	console.log(`  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)`);
+	console.log(`  - Default model: ${model ?? `${MODELS[0]} (runtime default)`}`);
 	console.log(
-		`  - 시스템 프롬프트: ${prompt === "" ? "없음 (pi 기본 프롬프트)" : `${prompt.split("\n").length}줄 · ${prompt.length}자`}`
+		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
-	console.log(`  - 인증 토큰: ${generated ? "새로 생성" : `지정됨 (…${token.slice(-4)})`}`);
-	console.log(`  - 작업 디렉터리: ${dir} (끝나면 지운다)`);
-	console.log("\n실행할 명령");
+	console.log(`  - Auth token: ${generated ? "generated" : `given (…${token.slice(-4)})`}`);
+	console.log(`  - Work directory: ${dir} (removed afterwards)`);
+	console.log("\nCommands to run");
 	console.log(`  ${shown}`);
-	if (prompt !== "") console.log(`  ${wrangler.shown} secret put SYSTEM_PROMPT --name ${ctx.name}   (값은 표준입력)`);
-	console.log(`  ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}   (값은 표준입력)`);
+	if (prompt !== "") console.log(`  ${wrangler.shown} secret put SYSTEM_PROMPT --name ${ctx.name}   (value over stdin)`);
+	console.log(`  ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}   (value over stdin)`);
 
 	if (ctx.dryRun) {
-		console.log("\n드라이런입니다. 배포도, 시크릿 등록도 하지 않았습니다.");
-		return { url: `https://${ctx.name}.<계정-서브도메인>.workers.dev`, token, generated };
+		console.log("\nDry run. Nothing was deployed and no secret was set.");
+		return { url: `https://${ctx.name}.<account-subdomain>.workers.dev`, token, generated };
 	}
 
 	const deployed = await ctx.run(wrangler.command, args, shown, undefined, dir);
 	if (deployed.code !== 0) {
 		hint(deployed.output);
-		ctx.fail("배포가 실패했습니다.");
+		ctx.fail("Deployment failed.");
 	}
 
 	if (prompt !== "") await putSecret(ctx, wrangler, dir, "SYSTEM_PROMPT", prompt);
 	await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token);
 
 	const url = urlOf(deployed.output, ctx.name);
-	console.log(`\n배포 완료: ${ctx.name}`);
-	console.log(`  - 주소: ${url}`);
-	console.log(`  - 확인: ${(await waitForHealth(url)) ? "GET /health 응답함" : "아직 응답하지 않음 — 잠시 뒤 다시 확인하세요"}`);
+	console.log(`\nDeployed: ${ctx.name}`);
+	console.log(`  - URL: ${url}`);
+	console.log(`  - Check: ${(await waitForHealth(url)) ? "GET /health responded" : "no response yet — check again in a moment"}`);
 	return { url, token, generated };
 }
 
@@ -180,33 +180,33 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
 	const shown = `${wrangler.shown} deploy cf-worker.mjs --name ${ctx.name}`;
 
-	console.log("\n업그레이드 계획");
-	console.log("  - 구성: cf (Cloudflare Workers + Durable Objects)");
+	console.log("\nUpgrade plan");
+	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log("  - 유지: Durable Object SQLite 의 대화·기억, AUTH_TOKEN, 시스템 프롬프트");
-	console.log("  - 교체: Worker 코드(dist/cf-worker.mjs)");
-	console.log(`  - 기본 모델: ${model ?? "그대로 (새 세션은 저장소 기본값)"}`);
-	console.log("\n실행할 명령");
+	console.log("  - Kept: conversations and memory in the Durable Object SQLite, AUTH_TOKEN, system prompt");
+	console.log("  - Replaced: the Worker code (dist/cf-worker.mjs)");
+	console.log(`  - Default model: ${model ?? "unchanged (new sessions use the runtime default)"}`);
+	console.log("\nCommands to run");
 	console.log(`  ${shown}`);
 
 	if (ctx.dryRun) {
-		console.log("\n드라이런입니다. 배포하지 않았습니다.");
-		return { url: `https://${ctx.name}.<계정-서브도메인>.workers.dev` };
+		console.log("\nDry run. Nothing was deployed.");
+		return { url: `https://${ctx.name}.<account-subdomain>.workers.dev` };
 	}
 
 	const deployed = await ctx.run(wrangler.command, args, shown, undefined, dir);
 	if (deployed.code !== 0) {
 		hint(deployed.output);
 		if (/does not exist|not found|10090/.test(deployed.output)) {
-			fail(`그 이름의 Worker 가 없습니다: ${ctx.name}\n  새로 만들려면: ownagent create ${ctx.name} --target cf`);
+			fail(`No Worker with that name: ${ctx.name}\n  To create it: ownagent create ${ctx.name} --target cf`);
 		}
-		ctx.fail("업그레이드가 실패했습니다.");
+		ctx.fail("Upgrade failed.");
 	}
 
 	const url = urlOf(deployed.output, ctx.name);
-	console.log(`\n업그레이드 완료: ${ctx.name}`);
-	console.log(`  - 주소: ${url}`);
-	console.log(`  - 확인: ${(await waitForHealth(url)) ? "GET /health 응답함" : "아직 응답하지 않음 — 잠시 후 다시 확인하세요"}`);
+	console.log(`\nUpgraded: ${ctx.name}`);
+	console.log(`  - URL: ${url}`);
+	console.log(`  - Check: ${(await waitForHealth(url)) ? "GET /health responded" : "no response yet — check again in a moment"}`);
 	return { url };
 }
 
@@ -216,31 +216,31 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	// wrangler reads a config even to delete, so it runs against a staged copy.
 	const dir = ctx.stage(ctx.packageRoot, [], { "wrangler.jsonc": wranglerConfig(ctx.name) });
 
-	console.log("\n삭제 계획");
-	console.log("  - 구성: cf (Cloudflare Workers + Durable Objects)");
+	console.log("\nDelete plan");
+	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log("  - Durable Object SQLite 대화·기억과 시크릿(AUTH_TOKEN·SYSTEM_PROMPT)도 함께 사라진다");
-	console.log("\n실행할 명령");
+	console.log("  - The Durable Object SQLite conversations and memory, and the secrets (AUTH_TOKEN, SYSTEM_PROMPT), go with it");
+	console.log("\nCommands to run");
 	console.log(`  ${wrangler.shown} ${args.join(" ")}`);
 
 	if (!(await ctx.approveDestroy(ctx.name, ctx.values))) {
-		console.log("\n드라이런입니다. 아무것도 지우지 않았습니다.");
+		console.log("\nDry run. Nothing was deleted.");
 		return;
 	}
 
 	const deleted = await ctx.run(wrangler.command, args, `${wrangler.shown} ${args.join(" ")}`, undefined, dir);
 	if (deleted.code !== 0) {
 		hint(deleted.output);
-		ctx.fail("Worker 삭제가 실패했습니다.");
+		ctx.fail("Failed to delete the Worker.");
 	}
-	console.log(`\n삭제 완료: ${ctx.name}`);
-	console.log(`  - 확인: ${wrangler.shown} deployments list  (목록에 없으면 지워진 것이다)`);
+	console.log(`\nDeleted: ${ctx.name}`);
+	console.log(`  - Check: ${wrangler.shown} deployments list  (gone from the list means deleted)`);
 }
 
 export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
-	detail: "카드 등록 없이 무료 사용 한도 안에서 바로 시작한다. 대화는 Worker 의 Durable Object SQLite 에 남는다.",
+	detail: "Starts right away on the free tier, no card needed. Conversations stay in the Worker's Durable Object SQLite.",
 	models: MODELS,
 	needsKey: false,
 	deploy,

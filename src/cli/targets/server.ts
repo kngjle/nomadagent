@@ -102,7 +102,7 @@ function writeLocal(ctx: TargetContext, dir: string, env: string, bundle: string
 async function writeRemote(ctx: TargetContext, host: string, dir: string, env: string, bundle: string): Promise<void> {
 	const made = await ctx.run("ssh", [host, `mkdir -p ${quote(join(dir, "data"))}`], `ssh ${host} mkdir -p ${dir}`);
 	if (made.code !== 0) {
-		ctx.fail("원격 서버에 디렉터리를 만들지 못했습니다. SSH 접속과 경로를 확인하세요.");
+		ctx.fail("Could not create the directory on the remote server. Check the SSH connection and the path.");
 	}
 	const local = ctx.stage(ctx.packageRoot, [], { "agent.env": env }, "ownagent-env-");
 	try {
@@ -112,7 +112,7 @@ async function writeRemote(ctx: TargetContext, host: string, dir: string, env: s
 			`scp ${basename(bundle)} agent.env ${host}:${dir}/`
 		);
 		if (copied.code !== 0) {
-			ctx.fail("원격 서버로 파일을 복사하지 못했습니다 (scp). SSH 접속을 확인하세요.");
+			ctx.fail("Could not copy the files to the remote server (scp). Check the SSH connection.");
 		}
 	} finally {
 		rmSync(local, { recursive: true, force: true });
@@ -161,7 +161,7 @@ async function healthy(ctx: TargetContext, port: number): Promise<boolean> {
 /** Both `create` and `upgrade` land here; `keepToken` is what tells them apart. */
 async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetResult> {
 	if (process.platform === "win32") {
-		fail("server 구성은 Linux·macOS 또는 --host 의 원격 서버에서 지원합니다. Cloudflare(cf) 구성을 쓰세요.");
+		fail("The server target supports Linux and macOS, or a remote host through --host. Use the cf target instead.");
 	}
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
@@ -170,32 +170,32 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	const prompt = ctx.promptText(ctx.values);
 	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
 
-	console.log(keepToken ? "\n업그레이드 계획" : "\n배포 계획");
-	console.log("  - 구성: server (Node + SQLite)");
-	console.log(`  - 위치: ${host === "" ? "이 기기" : host} ${dir}`);
-	console.log(`  - 주소: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
-	console.log(`  - 저장: ${dir}/data (SQLite — 대화·기억이 여기에 남는다)`);
-	console.log(`  - 기본 모델: ${model}`);
+	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
+	console.log("  - Target: server (Node + SQLite)");
+	console.log(`  - Location: ${host === "" ? "this machine" : host} ${dir}`);
+	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
+	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
+	console.log(`  - Default model: ${model}`);
 	console.log(
-		`  - 시스템 프롬프트: ${prompt === "" ? "없음 (pi 기본 프롬프트)" : `${prompt.split("\n").length}줄 · ${prompt.length}자`}`
+		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
 	const existing = ctx.dryRun ? "" : await existingToken(ctx, dir);
 	if (keepToken && given.token === "") given = { token: existing, generated: false };
 	console.log(
-		`  - 인증 토큰: ${
-			given.token === "" ? "없음 (주소를 아는 누구나 쓸 수 있다)" : given.generated ? "새로 생성" : `지정됨 (…${given.token.slice(-4)})`
+		`  - Auth token: ${
+			given.token === "" ? "none (anyone with the URL can use it)" : given.generated ? "generated" : `given (…${given.token.slice(-4)})`
 		}`
 	);
 
 	if (ctx.dryRun) {
-		console.log("\n드라이런입니다. 파일도 만들지 않고, 프로세스도 띄우지 않았습니다.");
+		console.log("\nDry run. No file was written and no process was started.");
 		return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
 	}
 
 	if (given.token === "" && !keepToken) {
 		// A server on the owner's own machine is reachable to whoever it is opened
 		// to; without a token the API is open, so say so rather than lock it silently.
-		console.log("\n주의: AUTH_TOKEN 없이 배포합니다 — 포트를 여는 누구나 쓸 수 있습니다. `--token` 또는 `--generate-token` 으로 잠글 수 있습니다.");
+		console.log("\nNote: deploying without AUTH_TOKEN — anyone who can reach the port can use it. Lock it with `--token` or `--generate-token`.");
 	}
 
 	const bundle = await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
@@ -204,26 +204,26 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	else await writeRemote(ctx, host, dir, env, bundle);
 
 	const started = await shellOn(ctx, `cd ${dir} && nohup node node-server.mjs >> ownagent.log 2>&1 & echo $! > pid`);
-	if (started.code !== 0) ctx.fail("에이전트를 시작하지 못했습니다. 위 출력을 확인하세요.");
+	if (started.code !== 0) ctx.fail("Could not start the agent. Check the output above.");
 	const up = await waitForHealth(() => healthy(ctx, port));
-	console.log(`\n${keepToken ? "업그레이드" : "배포"} 완료: ${ctx.name}`);
-	console.log(`  - 주소: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
-	console.log(`  - 확인: ${up ? "GET /health 응답함" : "아직 응답하지 않음 — ownagent.log 를 확인하세요"}`);
-	console.log(`  - 로그: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -f ${dir}/ownagent.log`}`);
-	if (given.token !== "") console.log(`  - API: curl -H "Authorization: Bearer <토큰>" http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/sessions`);
+	console.log(`\n${keepToken ? "Upgraded" : "Deployed"}: ${ctx.name}`);
+	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
+	console.log(`  - Check: ${up ? "GET /health responded" : "no response yet — check ownagent.log"}`);
+	console.log(`  - Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -f ${dir}/ownagent.log`}`);
+	if (given.token !== "") console.log(`  - API: curl -H "Authorization: Bearer <token>" http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/sessions`);
 	return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
 }
 
 async function destroy(ctx: TargetContext): Promise<void> {
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
-	console.log("\n삭제 계획");
-	console.log("  - 구성: server (Node + SQLite)");
-	console.log(`  - 위치: ${host === "" ? "이 기기" : host} ${dir}`);
-	console.log("  - 프로세스를 멈추고, SQLite 대화·기억과 환경변수(토큰 포함)를 함께 지운다");
+	console.log("\nDelete plan");
+	console.log("  - Target: server (Node + SQLite)");
+	console.log(`  - Location: ${host === "" ? "this machine" : host} ${dir}`);
+	console.log("  - Stops the process and deletes the SQLite conversations, memory and environment file (token included)");
 
 	if (!(await ctx.approveDestroy(ctx.name, ctx.values))) {
-		console.log("\n드라이런입니다. 아무것도 지우지 않았습니다.");
+		console.log("\nDry run. Nothing was deleted.");
 		return;
 	}
 
@@ -246,15 +246,15 @@ async function destroy(ctx: TargetContext): Promise<void> {
 			[host, `cd ${quote(dir)} 2>/dev/null && { [ -f pid ] && kill "$(cat pid)" 2>/dev/null || true; }; rm -rf ${quote(dir)}`],
 			`ssh ${host} rm -rf ${dir}`
 		);
-		if (stopped.code !== 0) ctx.fail("원격 서버에서 지우지 못했습니다. SSH 접속을 확인하세요.");
+		if (stopped.code !== 0) ctx.fail("Could not delete on the remote server. Check the SSH connection.");
 	}
-	console.log(`\n삭제 완료: ${ctx.name}`);
+	console.log(`\nDeleted: ${ctx.name}`);
 }
 
 export const server: Target = {
 	key: "server",
-	title: "내 서버 (Node + SQLite)",
-	detail: "이 기기나 --host 의 서버에서 Node 프로세스로 상시 실행한다. 대화는 그 기기의 SQLite 파일에 남는다. 비용은 서버 값뿐이다.",
+	title: "Your server (Node + SQLite)",
+	detail: "Runs as a Node process on this machine or on a server given by --host. Conversations stay in that machine's SQLite file. The only cost is the server.",
 	models: MODELS,
 	needsKey: true,
 	deploy: (ctx) => install(ctx, false),

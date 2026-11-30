@@ -29,12 +29,12 @@ export const INDEX_POLL_MS = 10 * 1000;
  * storage contract scans the last three newest-first too.
  */
 export const FIRESTORE_INDEXES = [
-	{ collection: "documents", usedBy: "findDocument · findLatestRevision(최신 리비전)" },
-	{ collection: "convHeads", usedBy: "findLatestHeadMarker(마지막 head)" },
-	{ collection: "entries", usedBy: "entrySegment(order 내림차순) — 최신 답 읽기" },
-	{ collection: "conversations", usedBy: "scanRecords(order 내림차순)" },
-	{ collection: "tasks", usedBy: "scanRecords(order 내림차순)" },
-	{ collection: "submissions", usedBy: "scanRecords(order 내림차순)" }
+	{ collection: "documents", usedBy: "findDocument · findLatestRevision (latest revision)" },
+	{ collection: "convHeads", usedBy: "findLatestHeadMarker (last head)" },
+	{ collection: "entries", usedBy: "entrySegment (order descending) — reading the latest answer" },
+	{ collection: "conversations", usedBy: "scanRecords (order descending)" },
+	{ collection: "tasks", usedBy: "scanRecords (order descending)" },
+	{ collection: "submissions", usedBy: "scanRecords (order descending)" }
 ];
 
 /** Every index has the same shape: `__name__`, descending. */
@@ -54,14 +54,14 @@ export function databaseIdFor(agentName: string): string {
  * never an agent's. Names starting `goog` are reserved by Google.
  */
 export function databaseIdError(database: string): string | null {
-	if (typeof database !== "string" || database === "") return "데이터베이스 이름이 비어 있습니다.";
-	if (database === "(default)") return "`(default)` 는 에이전트 전용 데이터베이스가 아닙니다 — 에이전트는 `<이름>-db` 를 씁니다.";
-	if (database.length < 4) return `영문 소문자로 시작하는 4자 이상이어야 합니다 (지금 ${database.length}자).`;
-	if (database.length > 63) return `63자 이하여야 합니다 (지금 ${database.length}자).`;
-	if (!/^[a-z]/.test(database)) return "영문 소문자로 시작해야 합니다.";
-	if (!/^[a-z0-9-]+$/.test(database)) return "영문 소문자·숫자·하이픈(-)만 쓸 수 있습니다.";
-	if (!/[a-z0-9]$/.test(database)) return "영문 소문자나 숫자로 끝나야 합니다.";
-	if (database.startsWith("goog")) return "`goog` 로 시작하는 이름은 Google 예약 접두사라 쓸 수 없습니다.";
+	if (typeof database !== "string" || database === "") return "the database name is empty.";
+	if (database === "(default)") return "`(default)` is not an agent's own database — an agent uses `<name>-db`.";
+	if (database.length < 4) return `it must be at least 4 characters starting with a lowercase letter (currently ${database.length}).`;
+	if (database.length > 63) return `it must be at most 63 characters (currently ${database.length}).`;
+	if (!/^[a-z]/.test(database)) return "it must start with a lowercase letter.";
+	if (!/^[a-z0-9-]+$/.test(database)) return "only lowercase letters, digits and hyphens (-) are allowed.";
+	if (!/[a-z0-9]$/.test(database)) return "it must end with a lowercase letter or digit.";
+	if (database.startsWith("goog")) return "names starting with `goog` are reserved by Google.";
 	return null;
 }
 
@@ -190,7 +190,7 @@ export async function ensureIndexes(input: {
 		const listed = await request({ method: "GET", url, token: input.token });
 		if (listed.status !== 200) {
 			failed.push({ collection, reason: reasonOf(listed) });
-			log(`  - ${collection}: 목록을 읽지 못했습니다 (${reasonOf(listed)})`);
+			log(`  - ${collection}: could not read the list (${reasonOf(listed)})`);
 			continue;
 		}
 		const indexes = (Array.isArray(listed.body.indexes) ? listed.body.indexes : []).filter((index) =>
@@ -208,11 +208,11 @@ export async function ensureIndexes(input: {
 		}
 		if (post.status < 200 || post.status > 299) {
 			failed.push({ collection, reason: reasonOf(post) });
-			log(`  - ${collection}: 만들지 못했습니다 (${reasonOf(post)})`);
+			log(`  - ${collection}: could not create it (${reasonOf(post)})`);
 			continue;
 		}
 		created.push(collection);
-		log(`  - ${collection}: 만들었습니다 — READY 를 기다립니다`);
+		log(`  - ${collection}: created — waiting for READY`);
 	}
 
 	const pending = new Set(created);
@@ -258,7 +258,7 @@ function operationError(operation: Record<string, unknown> | undefined): string 
 	const error = operation?.error;
 	if (error === undefined || error === null) return "";
 	const message = typeof error === "object" ? (error as { message?: unknown }).message : error;
-	return typeof message === "string" && message !== "" ? message : "알 수 없는 오류";
+	return typeof message === "string" && message !== "" ? message : "unknown error";
 }
 
 /**
@@ -281,7 +281,7 @@ export async function deleteDatabase(input: {
 	if (problem !== null) {
 		throw new FirestoreDatabaseError(
 			0,
-			`데이터베이스 이름이 올바르지 않습니다: ${JSON.stringify(input.database)} — ${problem}`
+			`Invalid database name: ${JSON.stringify(input.database)} — ${problem}`
 		);
 	}
 	const request = input.request ?? fetchJson;
@@ -292,13 +292,13 @@ export async function deleteDatabase(input: {
 
 	const deleted = await request({ method: "DELETE", url, token: input.token });
 	if (deleted.status === 404) {
-		log(`  - ${input.database}: 없습니다 — 건너뜀`);
+		log(`  - ${input.database}: not found — skipped`);
 		return { deleted: false, missing: true, pending: false };
 	}
 	if (deleted.status < 200 || deleted.status > 299) {
 		throw new FirestoreDatabaseError(
 			deleted.status,
-			`데이터베이스 ${input.database} 를 지우지 못했습니다: ${reasonOf(deleted)}`
+			`Could not delete database ${input.database}: ${reasonOf(deleted)}`
 		);
 	}
 
@@ -311,7 +311,7 @@ export async function deleteDatabase(input: {
 		if (polled.status < 200 || polled.status > 299) {
 			throw new FirestoreDatabaseError(
 				polled.status,
-				`데이터베이스 ${input.database} 삭제 상태를 읽지 못했습니다: ${reasonOf(polled)}`
+				`Could not read the deletion state of database ${input.database}: ${reasonOf(polled)}`
 			);
 		}
 		operation = polled.body;
@@ -319,12 +319,12 @@ export async function deleteDatabase(input: {
 
 	const failure = operationError(operation);
 	if (failure !== "") {
-		throw new FirestoreDatabaseError(500, `데이터베이스 ${input.database} 를 지우지 못했습니다: ${failure}`);
+		throw new FirestoreDatabaseError(500, `Could not delete database ${input.database}: ${failure}`);
 	}
 	if (operation.done === true) {
-		log(`  - ${input.database}: 지웠습니다`);
+		log(`  - ${input.database}: deleted`);
 		return { deleted: true, missing: false, operation: name === "" ? undefined : name, pending: false };
 	}
-	log(`  - ${input.database}: 지우는 중입니다 (끝나기를 기다리지 못했습니다)`);
+	log(`  - ${input.database}: deleting (did not wait for it to finish)`);
 	return { deleted: true, missing: false, operation: name === "" ? undefined : name, pending: true };
 }

@@ -140,7 +140,7 @@ export function parse(argv: readonly string[]): {
 			index++;
 			continue;
 		}
-		if (arg.startsWith("-") && arg !== "-") return { values: {}, positionals: [], error: `알 수 없는 옵션입니다: ${arg}` };
+		if (arg.startsWith("-") && arg !== "-") return { values: {}, positionals: [], error: `Unknown option: ${arg}` };
 		positionals.push(arg);
 	}
 	return { values, positionals };
@@ -149,52 +149,52 @@ export function parse(argv: readonly string[]): {
 /** The help text, with the targets this build carries. */
 export function usage(targets: readonly Target[] = TARGETS): string {
 	const lines = [
-		`ownagent ${PACKAGE.version} — 자기 소유 에이전트`,
+		`ownagent ${PACKAGE.version} — your own agent`,
 		"",
-		"내 클라우드·내 서버에 에이전트를 만들고, 코드만 바꾸고, 통째로 옮기고, 완전히 지운다.",
-		"에이전트는 AG-UI 를 말하고, 대화·기억은 내 계정 안에 남으며, AUTH_TOKEN 으로 잠근다.",
+		"Create an agent in your cloud or on your server, replace only its code, move it whole, delete it completely.",
+		"The agent speaks AG-UI; conversations and memory stay in your account, locked with AUTH_TOKEN.",
 		"",
-		"사용법 (설치하지 않았다면 'npx ownagent …')",
-		"  ownagent create <이름> [옵션]            에이전트를 만들고 접속 URL 과 AUTH_TOKEN 을 출력한다",
-		"  ownagent upgrade <이름> [옵션]           기억·대화·AUTH_TOKEN 은 두고 코드만 최신으로 바꾼다",
-		"  ownagent move <이름> --from a --to b     통째로 옮긴다 (원본 /_export → 새로 만들기 → /_import → 확인 → 원본 삭제)",
-		"  ownagent delete <이름> [옵션]            에이전트와 그 데이터를 완전히 지운다",
-		"  ownagent help                            이 도움말 (-h, --help)",
-		"  ownagent --version                       버전 (-v)",
+		"Usage (run 'npx ownagent …' when not installed)",
+		"  ownagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
+		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations and AUTH_TOKEN",
+		"  ownagent move <name> --from a --to b      Move it whole (source /_export → create → /_import → verify → delete source)",
+		"  ownagent delete <name> [options]          Delete the agent and its data completely",
+		"  ownagent help                             This help (-h, --help)",
+		"  ownagent --version                        Version (-v)",
 		"",
-		"구성 (--target)",
+		"Targets (--target)",
 		...targets.flatMap((target) => [
 			`  ${target.key.padEnd(7)} ${target.title}`,
 			`          ${target.detail}`,
-			`          모델: ${target.models.join(", ")} (기본 ${target.models[0]})`
+			`          Models: ${target.models.join(", ")} (default ${target.models[0]})`
 		]),
-		"  --target 을 주지 않으면 위 구성을 설명과 함께 보여 주고 고르게 한다.",
+		"  Without --target, the targets are listed with their descriptions so you can pick one.",
 		"",
-		"공통 옵션",
-		"  --model <id>        이 에이전트의 기본 모델 (DEFAULT_MODEL)",
-		"  --prompt <text>     시스템 프롬프트 (SYSTEM_PROMPT)",
-		"  --prompt-file <p>   시스템 프롬프트를 파일에서 읽는다",
-		"  --token <secret>    AUTH_TOKEN 으로 쓸 토큰 (없으면 새로 만들어 출력한다)",
-		"  --generate-token    AUTH_TOKEN 을 새로 만든다",
-		"  --gemini-key <key>  Gemini API 키 (gcp·server). 없으면 GEMINI_API_KEY, 그것도 없으면 묻는다",
-		"  --dry-run           아무것도 만들지·지우지 않고 계획만 출력한다",
-		"  -h, --help          이 도움말",
-		"  -v, --version       버전",
+		"Common options",
+		"  --model <id>        Default model for this agent (DEFAULT_MODEL)",
+		"  --prompt <text>     System prompt (SYSTEM_PROMPT)",
+		"  --prompt-file <p>   Read the system prompt from a file",
+		"  --token <secret>    Use this value as AUTH_TOKEN (otherwise a new one is generated and printed)",
+		"  --generate-token    Generate a new AUTH_TOKEN",
+		"  --gemini-key <key>  Gemini API key (gcp, server). Otherwise GEMINI_API_KEY, then a question",
+		"  --dry-run           Print the plan without creating or deleting anything",
+		"  -h, --help          This help",
+		"  -v, --version       Version",
 		"",
-		"구성별 옵션",
-		"  cf       -- (Wrangler 로그인이 필요하다: npx wrangler login)",
-		"  gcp      --project <id> --region <리전>  (기본 리전 us-central1)",
-		"  server   --port <포트> --host <user@host> --dir <에이전트 폴더 뿌리>",
+		"Target options",
+		"  cf       -- (requires a Wrangler login: npx wrangler login)",
+		"  gcp      --project <id> --region <region>  (default region us-central1)",
+		"  server   --port <port> --host <user@host> --dir <agent folder root>",
 		"",
-		"이사 (move)",
-		"  ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <원본 토큰>",
-		"  원본은 자기 /_export 로 기억을 내주고, 새 곳은 같은 토큰으로 만들어 /_import 로 받는다.",
-		"  옮긴 뒤 헬스·세션을 확인하고, --yes 가 있거나 확인을 받으면 원본을 지운다.",
-		"  로컬 캐시 파일은 두지 않는다 — 원본 URL 과 토큰은 --url·--token 으로 받는다.",
+		"Move",
+		"  ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <source token>",
+		"  The source hands over its memory through /_export; the destination is created with the same token and receives it through /_import.",
+		"  Health and sessions are then checked, and the source is deleted with --yes or after you confirm.",
+		"  No local cache file — the source URL and token come from --url and --token.",
 		"",
-		"삭제 (delete)",
-		"  --yes               이름을 다시 받지 않고 진행한다",
-		"  --delete-data       Firestore 데이터베이스까지 지운다 (--target gcp)"
+		"Delete",
+		"  --yes               Proceed without typing the name again",
+		"  --delete-data       Also delete the Firestore database (--target gcp)"
 	];
 	return `${lines.join("\n")}\n`;
 }
@@ -234,18 +234,18 @@ export function contextFor(
 /** The name, from the positionals or a question. */
 async function nameOf(command: string, positionals: readonly string[]): Promise<string> {
 	const [name, ...rest] = positionals;
-	if (rest.length > 0) fail(`이름은 하나만 줍니다: ${positionals.join(" ")}`);
+	if (rest.length > 0) fail(`Only one name is allowed: ${positionals.join(" ")}`);
 	if (name !== undefined) {
 		if (!NAME.test(name)) {
 			fail(
-				`에이전트 이름이 올바르지 않습니다: ${JSON.stringify(name)}\n` +
-					"소문자·숫자·하이픈만 쓰고, 하이픈으로 시작하거나 끝나지 않게 63자 이내로 지으세요."
+				`Invalid agent name: ${JSON.stringify(name)}\n` +
+					"Use lowercase letters, digits and hyphens only, within 63 characters, and do not start or end with a hyphen."
 			);
 		}
 		return name;
 	}
-	if (!process.stdin.isTTY) fail(`에이전트 이름이 필요합니다.\n예: ownagent ${command} my-agent`);
-	return askText("에이전트 이름 (예: my-agent): ");
+	if (!process.stdin.isTTY) fail(`An agent name is required.\nExample: ownagent ${command} my-agent`);
+	return askText("Agent name (for example my-agent): ");
 }
 
 /** The target `--target` names, or one chosen from a numbered list. */
@@ -255,28 +255,28 @@ async function chooseTarget(
 	purpose: "deploy" | "delete"
 ): Promise<Target> {
 	const given = values.target;
-	if (given === true) fail(`--target 에는 구성을 넣으세요: ${targets.map((target) => target.key).join(" | ")}`);
+	if (given === true) fail(`--target needs a target: ${targets.map((target) => target.key).join(" | ")}`);
 	if (typeof given === "string") {
 		const found = targets.find((target) => target.key === given);
 		if (found !== undefined) return found;
-		fail(`--target 은 ${targets.map((target) => target.key).join(" | ")} 중 하나다: ${given}`);
+		fail(`--target must be one of ${targets.map((target) => target.key).join(" | ")}: ${given}`);
 	}
-	if (targets.length === 0) fail("쓸 수 있는 구성이 없습니다.");
+	if (targets.length === 0) fail("No targets are available in this build.");
 	if (!process.stdin.isTTY) {
 		fail(
-			`${purpose === "deploy" ? "배포" : "삭제"}할 구성을 고르려면 --target 이 필요합니다.\n` +
-				`  예: ownagent ${purpose === "deploy" ? "create" : "delete"} my-agent --target ${targets[0].key}\n` +
-				`  고를 수 있는 것: ${targets.map((target) => target.key).join(", ")}`
+			`--target is required to choose where to ${purpose === "deploy" ? "deploy" : "delete"}.\n` +
+				`  Example: ownagent ${purpose === "deploy" ? "create" : "delete"} my-agent --target ${targets[0].key}\n` +
+				`  Available: ${targets.map((target) => target.key).join(", ")}`
 		);
 	}
-	console.log(purpose === "deploy" ? "\n어디에 올릴까요?" : "\n어느 구성에 만든 에이전트인가요?");
+	console.log(purpose === "deploy" ? "\nWhere should it run?" : "\nWhich target holds this agent?");
 	for (const [index, target] of targets.entries()) {
 		console.log(`\n  ${index + 1}) ${target.title} (${target.key})`);
 		console.log(`     ${target.detail}`);
 	}
-	const answer = (await askText("\n번호 [1]: ")) || "1";
+	const answer = (await askText("\nNumber [1]: ")) || "1";
 	const picked = targets[Number(answer) - 1];
-	if (picked === undefined) fail(`1~${targets.length} 중에서 고르세요: ${answer}`);
+	if (picked === undefined) fail(`Choose a number from 1 to ${targets.length}: ${answer}`);
 	return picked;
 }
 
@@ -287,11 +287,11 @@ function announce(name: string, target: Target, result: TargetResult): void {
 	console.log(`  URL:   ${result.url}`);
 	if (result.token !== undefined && result.token !== "") {
 		console.log(`  TOKEN: ${result.token}`);
-		if (result.generated === true) console.log("  (이 토큰은 지금 한 번만 보여 줍니다 — 따로 보관하세요)");
+		if (result.generated === true) console.log("  (Shown only once — keep it somewhere safe.)");
 	} else if (result.token === "") {
-		console.log("  TOKEN: 없음 (주소를 아는 누구나 쓸 수 있습니다)");
+		console.log("  TOKEN: none (anyone with the URL can use it)");
 	}
-	console.log(`  채팅:  ${result.url}/`);
+	console.log(`  Chat:  ${result.url}/`);
 	console.log("────────────────────────────");
 }
 
@@ -344,7 +344,7 @@ const transport: MoveTransport = {
 		const response = await call(`${url}/_export`, token);
 		if (!response.ok) {
 			const body = (await response.json().catch(() => ({}))) as { error?: string };
-			throw new Error(`원본 /_export 실패: HTTP ${response.status} ${body.error ?? ""}`.trim());
+			throw new Error(`Source /_export failed: HTTP ${response.status} ${body.error ?? ""}`.trim());
 		}
 		return (await response.json()) as Snapshot;
 	},
@@ -356,7 +356,7 @@ const transport: MoveTransport = {
 		});
 		if (!response.ok) {
 			const body = (await response.json().catch(() => ({}))) as { error?: string };
-			throw new Error(`대상 /_import 실패: HTTP ${response.status} ${body.error ?? ""}`.trim());
+			throw new Error(`Destination /_import failed: HTTP ${response.status} ${body.error ?? ""}`.trim());
 		}
 		return (await response.json()) as ImportResult;
 	},
@@ -386,41 +386,41 @@ async function move(
 	const fromKey = values.from;
 	const toKey = values.to;
 	if (typeof fromKey !== "string" || typeof toKey !== "string") {
-		fail("--from 과 --to 가 필요합니다.\n  예: ownagent move mybot --from cf --to gcp --url https://… --token <원본 토큰>");
+		fail("--from and --to are required.\n  Example: ownagent move mybot --from cf --to gcp --url https://… --token <source token>");
 	}
 	const origin = targets.find((target) => target.key === fromKey);
 	const destination = targets.find((target) => target.key === toKey);
-	if (origin === undefined) fail(`--from 은 ${targets.map((target) => target.key).join(" | ")} 중 하나다: ${fromKey}`);
-	if (destination === undefined) fail(`--to 는 ${targets.map((target) => target.key).join(" | ")} 중 하나다: ${toKey}`);
-	if (origin.key === destination.key) fail("--from 과 --to 가 같습니다 — 옮길 곳이 아닙니다.");
+	if (origin === undefined) fail(`--from must be one of ${targets.map((target) => target.key).join(" | ")}: ${fromKey}`);
+	if (destination === undefined) fail(`--to must be one of ${targets.map((target) => target.key).join(" | ")}: ${toKey}`);
+	if (origin.key === destination.key) fail("--from and --to are the same target — there is nowhere to move.");
 	const sourceUrl = textOf(values, "url", "--url").replace(/\/+$/, "");
 	const sourceToken = textOf(values, "token", "--token");
 	if (sourceUrl === "") {
 		fail(
-			"원본 에이전트의 주소가 필요합니다: --url https://<이름>.xxx.workers.dev\n" +
-				"  (ownagent 는 로컬 캐시를 두지 않습니다 — 주소와 토큰은 배포할 때 출력한 값을 그대로 넣으세요.)"
+			"The source agent's URL is required: --url https://<name>.xxx.workers.dev\n" +
+				"  (ownagent keeps no local cache — use the URL and token printed when it was deployed.)"
 		);
 	}
 	if (sourceToken === "" && values["dry-run"] !== true) {
-		fail("원본 에이전트의 AUTH_TOKEN 이 필요합니다: --token <토큰>");
+		fail("The source agent's AUTH_TOKEN is required: --token <token>");
 	}
 
 	const dryRun = values["dry-run"] === true;
-	console.log("\n이사 계획");
-	console.log(`  - 에이전트: ${name}`);
-	console.log(`  - 원본: ${origin.key} (${sourceUrl}) → 대상: ${destination.key}`);
-	console.log("  - 순서: 원본 /_export → 대상에 만들기(같은 AUTH_TOKEN 유지) → 대상 /_import → 헬스·세션 확인 → 원본 삭제");
-	console.log("  - 토큰: 원본과 같은 토큰을 대상에 그대로 쓴다 — 북마크와 클라이언트가 그대로 이어진다");
+	console.log("\nMove plan");
+	console.log(`  - Agent: ${name}`);
+	console.log(`  - From: ${origin.key} (${sourceUrl}) → to: ${destination.key}`);
+	console.log("  - Order: source /_export → create destination (same AUTH_TOKEN) → destination /_import → health and sessions check → delete source");
+	console.log("  - Token: the destination uses the same token as the source — bookmarks and clients carry over");
 
 	if (dryRun) {
-		console.log("\n드라이런입니다. 내보내지도, 만들지도, 지우지도 않았습니다.");
+		console.log("\nDry run. Nothing was exported, created or deleted.");
 		return { code: 0, url: sourceUrl };
 	}
 
-	console.log(`\n원본에서 기억을 내보냅니다: ${sourceUrl}/_export`);
+	console.log(`\nExporting memory from the source: ${sourceUrl}/_export`);
 	const snapshot = await calls.export(sourceUrl, sourceToken);
 	console.log(
-		`  대화 ${snapshot.conversations.length} · 기록 ${snapshot.entries.length} · 문서 ${snapshot.documents.length} · MCP ${snapshot.mcp.length}`
+		`  conversations ${snapshot.conversations.length} · entries ${snapshot.entries.length} · documents ${snapshot.documents.length} · MCP ${snapshot.mcp.length}`
 	);
 
 	// The destination is created with the source's token, so the agent the owner
@@ -432,34 +432,34 @@ async function move(
 	const geminiKey = destination.needsKey ? await geminiKeyFor(valuesForTarget, false) : "";
 	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, geminiKey));
 
-	console.log(`\n대상에 기억을 넣습니다: ${created.url}/_import`);
+	console.log(`\nImporting memory into the destination: ${created.url}/_import`);
 	const imported = await calls.import(created.url, sourceToken, snapshot);
 	console.log(
-		`  대화 ${imported.conversations} · 기록 ${imported.entries} · 문서 ${imported.documents} · MCP ${imported.mcp} (이미 있던 ${imported.skipped}개는 그대로)`
+		`  conversations ${imported.conversations} · entries ${imported.entries} · documents ${imported.documents} · MCP ${imported.mcp} (${imported.skipped} already present, untouched)`
 	);
 
 	const healthy = await calls.health(created.url);
 	const sessions = await calls.sessions(created.url, sourceToken);
 	const verified = healthy && (sessions < 0 || sessions >= snapshot.conversations.length);
 	console.log(
-		`\n확인: /health ${healthy ? "응답함" : "응답 없음"} · /sessions ${sessions < 0 ? "읽지 못함" : `${sessions}개`} (원본 대화 ${snapshot.conversations.length}개) — ${verified ? "이사 완료" : "확인 실패"}`
+		`\nCheck: /health ${healthy ? "responded" : "no response"} · /sessions ${sessions < 0 ? "unreadable" : `${sessions}`} (source had ${snapshot.conversations.length} conversations) — ${verified ? "move complete" : "verification failed"}`
 	);
 	if (!verified) {
 		fail(
-			"이사한 에이전트가 원본만큼 답하지 않습니다. 원본은 그대로 두었습니다.\n" +
-				`  확인: ${created.url}/health · ${created.url}/sessions\n` +
-				`  원본을 지우려면: ownagent delete ${name} --target ${origin.key}`
+			"The moved agent does not answer as much as the source. The source was left in place.\n" +
+				`  Check: ${created.url}/health · ${created.url}/sessions\n` +
+				`  To delete the source: ownagent delete ${name} --target ${origin.key}`
 		);
 	}
 
 	announce(name, destination, { url: created.url, token: sourceToken });
 
-	console.log("\n원본을 지울까요?");
+	console.log("\nDelete the source?");
 	const answer =
 		values.yes === true ||
-		(process.stdin.isTTY && (await confirmNo(`원본 ${origin.key} (${sourceUrl}) 을 지울까요?`)));
+		(process.stdin.isTTY && (await confirmNo(`Delete the source ${origin.key} (${sourceUrl})?`)));
 	if (!answer) {
-		console.log(`  원본은 그대로 두었습니다. 나중에 지우려면: ownagent delete ${name} --target ${origin.key}`);
+		console.log(`  The source was left in place. To delete it later: ownagent delete ${name} --target ${origin.key}`);
 		return { code: 0, url: created.url, token: sourceToken };
 	}
 	const originValues: Values = { ...values, yes: true };
@@ -501,7 +501,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 	if (command === "upgrade") return upgrade(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
 	if (command === "move") return move(rest, values, targets, calls);
-	console.error(`\n알 수 없는 명령입니다: ${command}`);
+	console.error(`\nUnknown command: ${command}`);
 	console.log(usage(targets));
 	return { code: 1 };
 }

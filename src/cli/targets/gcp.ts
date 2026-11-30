@@ -36,7 +36,7 @@ import {
 const MODELS = GEMINI_MODELS.map((model) => model.id);
 
 /** Cloud Build reads this to decide what not to upload. */
-const GCLOUDIGNORE = `# Cloud Build 업로드에서 뺄 것 — 이미지에는 Dockerfile 이 복사하는 dist/node-server.mjs 만 필요하다.
+const GCLOUDIGNORE = `# Left out of the Cloud Build upload — the image needs only dist/node-server.mjs, which the Dockerfile copies.
 node_modules
 .git
 .gitignore
@@ -51,10 +51,10 @@ function databaseOf(ctx: TargetContext): string {
 	const problem = databaseIdError(database);
 	if (problem !== null) {
 		ctx.fail(
-			`에이전트 이름 ${JSON.stringify(ctx.name)} 의 전용 Firestore 데이터베이스 ${JSON.stringify(database)} 를 쓸 수 없습니다.\n` +
-				`  이유: ${problem}\n` +
-				"  이 구성은 에이전트마다 자기 데이터베이스(<이름>-db)를 만듭니다.\n" +
-				"  이름을 바꾸거나 --target cf · --target server 를 쓰세요."
+			`Cannot use the Firestore database ${JSON.stringify(database)} for agent name ${JSON.stringify(ctx.name)}.\n` +
+				`  Reason: ${problem}\n` +
+				"  This target gives each agent its own database (<name>-db).\n" +
+				"  Rename the agent, or use --target cf or --target server."
 		);
 	}
 	return database;
@@ -87,12 +87,12 @@ function envFileText(input: {
 /** The commands a create plans, in the order it runs them. */
 function plannedSteps(input: { name: string; project: string; region: string; database: string }): string[] {
 	const flag = ` --project=${input.project}`;
-	const indexes = `https://firestore.googleapis.com/v1/projects/${input.project}/databases/${input.database}/collectionGroups/<컬렉션>/indexes`;
+	const indexes = `https://firestore.googleapis.com/v1/projects/${input.project}/databases/${input.database}/collectionGroups/<collection>/indexes`;
 	return [
 		`gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com${flag}`,
-		`gcloud firestore databases create --database=${input.database} --location=${input.region} --type=firestore-native${flag}  (없을 때만)`,
-		`GET/POST ${indexes}  (__name__ DESCENDING ${FIRESTORE_INDEXES.length}개 · READY 까지 대기)`,
-		`gcloud run deploy ${input.name} --source . --region=${input.region}${flag} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi --env-vars-file=<임시 파일>`,
+		`gcloud firestore databases create --database=${input.database} --location=${input.region} --type=firestore-native${flag}  (only when missing)`,
+		`GET/POST ${indexes}  (${FIRESTORE_INDEXES.length} × __name__ DESCENDING · wait until READY)`,
+		`gcloud run deploy ${input.name} --source . --region=${input.region}${flag} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi --env-vars-file=<temp file>`,
 		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)`
 	];
 }
@@ -132,17 +132,17 @@ async function prepareProject(
 	);
 	if (services.code !== 0) {
 		gcpHint(services.output);
-		ctx.fail("API 사용 설정이 실패했습니다.");
+		ctx.fail("Failed to enable the APIs.");
 	}
 
-	console.log(`\nFirestore 데이터베이스 ${input.database} 를 확인합니다…`);
+	console.log(`\nChecking the Firestore database ${input.database}…`);
 	const described = await ctx.capture(
 		"gcloud",
 		["firestore", "databases", "describe", `--database=${input.database}`, `--project=${input.project}`],
 		`gcloud firestore databases describe --database=${input.database} --project=${input.project}`
 	);
 	if (described.code === 0) {
-		console.log(`이미 있는 ${input.database} 데이터베이스를 씁니다.`);
+		console.log(`Using the existing ${input.database} database.`);
 	} else {
 		const created = await gcloud(
 			"gcloud",
@@ -159,32 +159,32 @@ async function prepareProject(
 		);
 		if (created.code !== 0) {
 			gcpHint(created.output);
-			ctx.fail(`Firestore 데이터베이스 ${input.database} 를 만들지 못했습니다.`);
+			ctx.fail(`Could not create the Firestore database ${input.database}.`);
 		}
-		console.log(`${input.database} 데이터베이스를 만들었습니다 (${input.region}, FIRESTORE_NATIVE).`);
+		console.log(`Created the ${input.database} database (${input.region}, FIRESTORE_NATIVE).`);
 	}
 
-	console.log(`\nFirestore 인덱스를 확인합니다… (${input.database} 의 __name__ 내림차순)`);
+	console.log(`\nChecking the Firestore indexes… (__name__ descending in ${input.database})`);
 	const indexes = await ensureIndexes({
 		project: input.project,
 		database: input.database,
 		token: await accessToken(ctx),
 		log: (line) => console.log(line)
 	});
-	if (indexes.created.length > 0) console.log(`  새로 만든 인덱스 ${indexes.created.length}개`);
-	if (indexes.kept.length > 0) console.log(`  이미 있던 인덱스 ${indexes.kept.length}개 — 건너뜀`);
+	if (indexes.created.length > 0) console.log(`  ${indexes.created.length} new indexes`);
+	if (indexes.kept.length > 0) console.log(`  ${indexes.kept.length} indexes already present — skipped`);
 	if (indexes.pending.length > 0) {
 		console.log(
-			`  아직 만드는 중: ${indexes.pending.join(", ")} — 보통 몇 분 걸립니다.\n` +
-				"  만드는 중이어도 배포는 계속합니다. 다 되기 전에는 최신 순(내림차순) 읽기가 400 으로 실패할 수 있습니다."
+			`  Still building: ${indexes.pending.join(", ")} — usually a few minutes.\n` +
+				"  The deploy continues while they build. Until then, newest-first reads can fail with 400."
 		);
 	}
 	if (indexes.failed.length > 0) {
-		console.log("  만들지 못한 인덱스:");
+		console.log("  Indexes that could not be created:");
 		for (const { collection, reason } of indexes.failed) console.log(`    - ${collection}: ${reason}`);
-		console.log("  인덱스가 없으면 최신 순 읽기가 400 으로 실패합니다. 콘솔에서 만들 수 있습니다:");
+		console.log("  Without them, newest-first reads fail with 400. You can create them in the console:");
 		console.log(`    https://console.cloud.google.com/firestore/databases/${input.database}/indexes?project=${input.project}`);
-		console.log("  (필요한 역할: Cloud Datastore 색인 관리자 roles/datastore.indexAdmin 또는 편집자)");
+		console.log("  (Needed role: Cloud Datastore Index Admin roles/datastore.indexAdmin, or Editor)");
 	}
 	return indexes;
 }
@@ -243,13 +243,13 @@ async function runDeploy(
 		const deployed = await ctx.run(
 			"gcloud",
 			args,
-			`gcloud run deploy ${ctx.name} --source . --region=${input.region} --project=${input.project} --allow-unauthenticated --max-instances=1${input.withEnv ? " --env-vars-file <임시 파일>" : ""}`,
+			`gcloud run deploy ${ctx.name} --source . --region=${input.region} --project=${input.project} --allow-unauthenticated --max-instances=1${input.withEnv ? " --env-vars-file <temp file>" : ""}`,
 			undefined,
 			dir
 		);
 		if (deployed.code !== 0) {
 			gcpHint(deployed.output);
-			ctx.fail("Cloud Run 배포가 실패했습니다.");
+			ctx.fail("Cloud Run deployment failed.");
 		}
 	} finally {
 		if (envDir !== undefined) rmSync(envDir, { recursive: true, force: true });
@@ -266,7 +266,7 @@ async function runDeploy(
 		.split("\n")
 		.pop()
 		?.trim();
-	if (url === undefined || url === "") fail("서비스는 올라갔지만 주소를 읽지 못했습니다. `gcloud run services describe` 로 확인하세요.");
+	if (url === undefined || url === "") fail("The service is up but its URL could not be read. Check with `gcloud run services describe`.");
 	return url;
 }
 
@@ -279,51 +279,51 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	await ensureGcloud(ctx);
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
-	const shownProject = project === "" ? "<gcloud 기본 프로젝트>" : project;
+	const shownProject = project === "" ? "<gcloud default project>" : project;
 
 	// An empty key means "make one in this project": `ensureGeminiKey` does that
 	// after the plan, so the key itself is never printed.
 	let geminiKey = ctx.geminiKey;
 
-	console.log("\nCloud Run + Firestore 배포 계획");
-	console.log(`  - 서비스: ${ctx.name} (${region}, 프로젝트 ${shownProject})`);
-	console.log("  - 실행: Cloud Run 1 인스턴스 (max-instances=1) · 요청 제한시간 3600초 · 메모리 512Mi");
-	console.log(`  - 저장: Firestore 데이터베이스 ${database} (${region}, FIRESTORE_NATIVE) — 문서는 DB 루트`);
-	console.log("  - 분리: 이 에이전트만의 DB — (default) 와 다른 에이전트의 <이름>-db 를 쓰지 않는다");
-	console.log(`  - 인덱스: ${database} 에 __name__ 내림차순 ${FIRESTORE_INDEXES.length}개 (없는 것만 생성 · READY 까지 대기)`);
-	console.log("  - 인증: Cloud Run 은 공개, API 는 AUTH_TOKEN Bearer 로 잠금");
-	console.log(`  - 기본 모델: ${model}`);
+	console.log("\nCloud Run + Firestore deploy plan");
+	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
+	console.log("  - Runtime: 1 Cloud Run instance (max-instances=1) · 3600 s request timeout · 512Mi memory");
+	console.log(`  - Storage: Firestore database ${database} (${region}, FIRESTORE_NATIVE) — documents at the database root`);
+	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's <name>-db");
+	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · wait until READY)`);
+	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
+	console.log(`  - Default model: ${model}`);
 	console.log(
-		`  - 시스템 프롬프트: ${prompt === "" ? "없음 (pi 기본 프롬프트)" : `${prompt.split("\n").length}줄 · ${prompt.length}자`}`
+		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
-	console.log(`  - 인증 토큰: ${generated ? "새로 생성" : `지정됨 (…${token.slice(-4)})`}`);
-	console.log(`  - Gemini 키: ${geminiKey === "" ? "같은 프로젝트에 새로 발급 (서비스계정 바인딩)" : "지정됨 (--gemini-key 또는 GEMINI_API_KEY)"}`);
-	console.log("  - 비용: Cloud Run·Firestore 월간 무료 사용량 안이면 0원, 넘은 만큼만 과금");
-	console.log("\n실행할 gcloud 명령");
+	console.log(`  - Auth token: ${generated ? "generated" : `given (…${token.slice(-4)})`}`);
+	console.log(`  - Gemini key: ${geminiKey === "" ? "issue a new one in the same project (bound to a service account)" : "given (--gemini-key or GEMINI_API_KEY)"}`);
+	console.log("  - Cost: free within Cloud Run and Firestore monthly free tiers, billed only for what exceeds them");
+	console.log("\ngcloud commands to run");
 	for (const line of plannedSteps({ name: ctx.name, project: shownProject, region, database })) console.log(`  ${line}`);
-	console.log("\n환경변수 파일 (--env-vars-file)");
+	console.log("\nEnvironment file (--env-vars-file)");
 	for (const line of envFileText({ project: shownProject, database, model, prompt, token, geminiKey, name: ctx.name, mask: true }).split("\n")) {
 		if (line !== "") console.log(`  ${line}`);
 	}
 
 	if (ctx.dryRun) {
-		console.log("\n드라이런입니다. API 도 켜지 않고, Firestore 도 만들지 않고, 배포도 하지 않았습니다.");
-		return { url: `https://${ctx.name}-<해시>.${region}.run.app`, token, generated };
+		console.log("\nDry run. No API was enabled, no Firestore database was created, nothing was deployed.");
+		return { url: `https://${ctx.name}-<hash>.${region}.run.app`, token, generated };
 	}
 
 	if (geminiKey === "") {
 		geminiKey = await ensureGeminiKey(ctx, project);
-		console.log("Gemini 키를 같은 프로젝트에 발급해 넣었습니다 (화면에 남기지 않는다).");
+		console.log("Issued a Gemini key in the same project and injected it (never printed).");
 	}
 
 	await prepareProject(ctx, { project, region, database });
 	const url = await runDeploy(ctx, { project, region, model, prompt, token, geminiKey, withEnv: true });
 
-	console.log(`\n배포 완료: ${ctx.name}`);
-	console.log(`  - 주소: ${url}`);
-	console.log(`  - 확인: ${(await waitForHealth(url)) ? "GET /health 응답함" : "아직 응답하지 않음 — 1~2분 뒤 다시 확인하세요"}`);
-	console.log(`  - 대화: Firestore ${project} · 데이터베이스 ${database}`);
-	console.log(`  - 로그: gcloud run services logs read ${ctx.name} --region=${region} --project=${project}`);
+	console.log(`\nDeployed: ${ctx.name}`);
+	console.log(`  - URL: ${url}`);
+	console.log(`  - Check: ${(await waitForHealth(url)) ? "GET /health responded" : "no response yet — check again in 1-2 minutes"}`);
+	console.log(`  - Conversations: Firestore ${project} · database ${database}`);
+	console.log(`  - Logs: gcloud run services logs read ${ctx.name} --region=${region} --project=${project}`);
 	return { url, token, generated };
 }
 
@@ -335,22 +335,22 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	await ensureGcloud(ctx);
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
-	const shownProject = project === "" ? "<gcloud 기본 프로젝트>" : project;
+	const shownProject = project === "" ? "<gcloud default project>" : project;
 
-	console.log("\n업그레이드 계획");
-	console.log("  - 구성: gcp (Cloud Run + Firestore)");
-	console.log(`  - 서비스: ${ctx.name} (${region}, 프로젝트 ${shownProject})`);
-	console.log(`  - 유지: Firestore 데이터베이스 ${database} 의 대화·기억, 서비스의 환경변수(AUTH_TOKEN·Gemini 키·프롬프트)`);
-	console.log("  - 교체: 컨테이너 이미지 (dist/node-server.mjs)");
-	console.log(`  - 기본 모델: ${model ?? "그대로"}`);
-	console.log("\n실행할 명령");
+	console.log("\nUpgrade plan");
+	console.log("  - Target: gcp (Cloud Run + Firestore)");
+	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
+	console.log(`  - Kept: conversations and memory in Firestore database ${database}, the service's environment (AUTH_TOKEN, Gemini key, prompt)`);
+	console.log("  - Replaced: the container image (dist/node-server.mjs)");
+	console.log(`  - Default model: ${model ?? "unchanged"}`);
+	console.log("\nCommands to run");
 	console.log(
 		`  gcloud run deploy ${ctx.name} --source . --region=${region} --project=${shownProject} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi`
 	);
 
 	if (ctx.dryRun) {
-		console.log("\n드라이런입니다. 배포하지 않았습니다.");
-		return { url: `https://${ctx.name}-<해시>.${region}.run.app` };
+		console.log("\nDry run. Nothing was deployed.");
+		return { url: `https://${ctx.name}-<hash>.${region}.run.app` };
 	}
 
 	// No env file: Cloud Run keeps the environment the service already has, so
@@ -364,9 +364,9 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		geminiKey: "",
 		withEnv: false
 	});
-	console.log(`\n업그레이드 완료: ${ctx.name}`);
-	console.log(`  - 주소: ${url}`);
-	console.log(`  - 확인: ${(await waitForHealth(url)) ? "GET /health 응답함" : "아직 응답하지 않음 — 1~2분 뒤 다시 확인하세요"}`);
+	console.log(`\nUpgraded: ${ctx.name}`);
+	console.log(`  - URL: ${url}`);
+	console.log(`  - Check: ${(await waitForHealth(url)) ? "GET /health responded" : "no response yet — check again in 1-2 minutes"}`);
 	return { url };
 }
 
@@ -375,7 +375,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	await ensureGcloud(ctx);
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
-	const shownProject = project === "" ? "<gcloud 기본 프로젝트>" : project;
+	const shownProject = project === "" ? "<gcloud default project>" : project;
 	const projectArgs = project === "" ? [] : [`--project=${project}`];
 	const database = databaseIdFor(ctx.name);
 	const databaseProblem = databaseIdError(database);
@@ -383,36 +383,36 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	let deleteData = ctx.values["delete-data"] === true;
 	if (deleteData && databaseProblem !== null) {
 		ctx.fail(
-			`에이전트 이름 ${JSON.stringify(ctx.name)} 의 전용 Firestore 데이터베이스 ${JSON.stringify(database)} 를 쓸 수 없습니다.\n` +
-				`  이유: ${databaseProblem}\n` +
-				"  이 이름으로는 전용 데이터베이스가 만들어지지 않았으니 지울 데이터도 없습니다.\n" +
-				"  서비스만 지우려면 --delete-data 를 빼고 다시 실행하세요."
+			`Cannot use the Firestore database ${JSON.stringify(database)} for agent name ${JSON.stringify(ctx.name)}.\n` +
+				`  Reason: ${databaseProblem}\n` +
+				"  No dedicated database was created under this name, so there is nothing to delete.\n" +
+				"  To delete only the service, run again without --delete-data."
 		);
 	}
 	if (!deleteData && !ctx.dryRun && databaseProblem === null && process.stdin.isTTY) {
 		deleteData = await ctx.confirmNo(
-			`전용 Firestore 데이터베이스 ${database} 도 지울까요? (대화·인덱스가 함께 사라지고, (default)·다른 에이전트 DB 는 그대로)`
+			`Also delete the dedicated Firestore database ${database}? (Conversations and indexes go with it; (default) and other agents' databases stay.)`
 		);
 	}
 
-	console.log("\n삭제 계획");
-	console.log("  - 구성: gcp (Cloud Run + Firestore)");
-	console.log(`  - 서비스: ${ctx.name} (${region}, 프로젝트 ${shownProject})`);
+	console.log("\nDelete plan");
+	console.log("  - Target: gcp (Cloud Run + Firestore)");
+	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
 	console.log(
-		`  - Firestore 데이터베이스: ${
+		`  - Firestore database: ${
 			databaseProblem !== null
-				? `지울 전용 데이터베이스가 없다 (${databaseProblem})`
+				? `no dedicated database to delete (${databaseProblem})`
 				: deleteData
-					? `지운다 — ${database} 를 통째로 (문서·인덱스 함께, 되돌릴 수 없다)`
-					: `그대로 둔다 — ${database} (다시 배포하면 그대로 이어진다)`
+					? `delete — ${database} whole (documents and indexes; cannot be undone)`
+					: `keep — ${database} (a later deploy continues from it)`
 		}`
 	);
-	console.log("    (default) 데이터베이스와 다른 에이전트의 <다른 이름>-db 는 건드리지 않는다");
-	console.log("\n실행할 gcloud 명령");
+	console.log("    (The (default) database and other agents' <name>-db are not touched)");
+	console.log("\ngcloud commands to run");
 	console.log(`  gcloud run services delete ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --quiet`);
 
 	if (!(await ctx.approveDestroy(ctx.name, ctx.values))) {
-		console.log("\n드라이런입니다. 서비스도 데이터베이스도 지우지 않았습니다.");
+		console.log("\nDry run. Neither the service nor the database was deleted.");
 		return;
 	}
 
@@ -424,20 +424,20 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	const missing = /could not be found|not found|NOT_FOUND/.test(deleted.output);
 	if (deleted.code !== 0 && !missing) {
 		gcpHint(deleted.output);
-		ctx.fail("Cloud Run 서비스를 지우지 못했습니다.");
+		ctx.fail("Failed to delete the Cloud Run service.");
 	}
-	console.log(deleted.code === 0 ? `\n서비스를 지웠습니다: ${ctx.name}` : `\n서비스가 이미 없습니다: ${ctx.name}`);
+	console.log(deleted.code === 0 ? `\nDeleted the service: ${ctx.name}` : `\nThe service is already gone: ${ctx.name}`);
 
 	if (!deleteData) {
 		console.log(
 			databaseProblem === null
-				? `  - Firestore 데이터베이스는 그대로 둡니다: ${database}`
-				: "  - Firestore: 이 이름의 전용 데이터베이스가 없다 — 지울 것도 없다"
+				? `  - Keeping the Firestore database: ${database}`
+				: "  - Firestore: no dedicated database under this name — nothing to delete"
 		);
 		return;
 	}
 
-	console.log(`\nFirestore 데이터베이스 ${database} 를 지웁니다…`);
+	console.log(`\nDeleting the Firestore database ${database}…`);
 	try {
 		const result = await deleteDatabase({
 			project,
@@ -445,20 +445,20 @@ async function destroy(ctx: TargetContext): Promise<void> {
 			token: await accessToken(ctx),
 			log: (line) => console.log(line)
 		});
-		console.log(`\n삭제 완료: ${ctx.name}`);
-		console.log("  - 서비스: 지움");
+		console.log(`\nDeleted: ${ctx.name}`);
+		console.log("  - Service: deleted");
 		console.log(
 			result.missing
-				? `  - Firestore: 데이터베이스 ${database} 가 이미 없습니다 (건너뜀)`
-				: `  - Firestore: 데이터베이스 ${database} 지움 — 문서와 인덱스가 함께 사라졌다`
+				? `  - Firestore: database ${database} was already gone (skipped)`
+				: `  - Firestore: deleted database ${database} — documents and indexes went with it`
 		);
-		if (!result.missing) console.log(`  - 참고: 지운 DB 이름 ${database} 는 약 5분 뒤 다시 쓸 수 있다`);
+		if (!result.missing) console.log(`  - Note: the deleted database name ${database} can be reused in about 5 minutes`);
 	} catch (error) {
 		console.error(`\n${error instanceof Error ? error.message : String(error)}`);
 		fail(
-			`Firestore 데이터베이스 ${database} 를 지우지 못했습니다. 서비스는 이미 지워졌습니다.\n` +
-				`  남은 곳: 프로젝트 ${project} 의 데이터베이스 ${database} (문서·인덱스)\n` +
-				`  다시 실행: ownagent delete ${ctx.name} --target gcp --project ${project} --delete-data`
+			`Could not delete the Firestore database ${database}. The service is already deleted.\n` +
+				`  Remaining: database ${database} in project ${project} (documents and indexes)\n` +
+				`  Retry: ownagent delete ${ctx.name} --target gcp --project ${project} --delete-data`
 		);
 	}
 }
@@ -467,7 +467,7 @@ export const gcp: Target = {
 	key: "gcp",
 	title: "GCP Cloud Run + Firestore",
 	detail:
-		"결제 수단 등록이 필요하고, 월간 무료 사용량 안에서 서버리스로 돌린다. 대화는 이 에이전트만의 Firestore 데이터베이스(<이름>-db)에 남는다.",
+		"Needs a billing account, and runs serverless within the monthly free tier. Conversations stay in this agent's own Firestore database (<name>-db).",
 	models: MODELS,
 	needsKey: true,
 	deploy,

@@ -170,14 +170,14 @@ export async function ensureBundle(packageRoot: string, name: string): Promise<s
 	const script = resolve(packageRoot, "scripts/build.mjs");
 	if (!existsSync(script)) {
 		fail(
-			`패키지에 번들이 없습니다: dist/${name}\n` +
+			`The package has no bundle: dist/${name}\n` +
 				`  ${packageRoot}\n` +
-				"  패키지를 다시 설치하거나 그 패키지에서 `npm run build` 를 실행하세요."
+				"  Reinstall the package, or run `npm run build` in it."
 		);
 	}
-	console.log(`\n번들을 만듭니다: dist/${name}`);
+	console.log(`\nBuilding the bundle: dist/${name}`);
 	const built = await run(process.execPath, [script], "npm run build", undefined, packageRoot);
-	if (built.code !== 0 || !existsSync(bundle)) fail("번들 빌드가 실패했습니다. `npm run build` 의 출력을 확인하세요.");
+	if (built.code !== 0 || !existsSync(bundle)) fail("The bundle build failed. Check the output of `npm run build`.");
 	return bundle;
 }
 
@@ -196,7 +196,7 @@ export function findBinary(dir: string, name: string): string | null {
 
 /** One line from standard input; a non-interactive shell cannot answer, so it stops. */
 export async function askText(question: string): Promise<string> {
-	if (!process.stdin.isTTY) fail(`입력이 필요합니다: ${question}`);
+	if (!process.stdin.isTTY) fail(`Input is required: ${question}`);
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	try {
 		return (await rl.question(question)).trim();
@@ -227,31 +227,31 @@ export async function approveDestroy(name: string, values: Values): Promise<bool
 	if (values.yes === true) return true;
 	if (!process.stdin.isTTY) {
 		fail(
-			"비대화형 셸에서는 --yes 없이 지우지 않습니다.\n" +
-				"  확인할 사람이 없으니 아무것도 지우지 않고 멈췄습니다. 지우려면 --yes 를 붙여 다시 실행하세요."
+			"Refusing to delete in a non-interactive shell without --yes.\n" +
+				"  Nobody can confirm, so nothing was deleted. Add --yes to delete."
 		);
 	}
-	console.log("\n되돌릴 수 없습니다.");
-	const answer = await askText(`계속하려면 에이전트 이름을 그대로 입력하세요 (${name}): `);
-	if (answer !== name) fail(`이름이 일치하지 않습니다: ${JSON.stringify(answer)}\n아무것도 지우지 않았습니다.`);
+	console.log("\nThis cannot be undone.");
+	const answer = await askText(`Type the agent name to continue (${name}): `);
+	if (answer !== name) fail(`The name does not match: ${JSON.stringify(answer)}\nNothing was deleted.`);
 	return true;
 }
 
 /** `--prompt` or `--prompt-file`: the agent's own instructions, or `""`. */
 export function promptText(values: Values): string {
 	if (values.prompt !== undefined && values["prompt-file"] !== undefined) {
-		fail("--prompt 와 --prompt-file 은 함께 쓸 수 없습니다.");
+		fail("--prompt and --prompt-file cannot be used together.");
 	}
 	if (values["prompt-file"] !== undefined) {
-		if (typeof values["prompt-file"] !== "string") fail("--prompt-file 에는 경로를 넣으세요.");
+		if (typeof values["prompt-file"] !== "string") fail("--prompt-file needs a path.");
 		const path = resolve(process.cwd(), values["prompt-file"]);
-		if (!existsSync(path)) fail(`프롬프트 파일이 없습니다: ${path}`);
+		if (!existsSync(path)) fail(`Prompt file not found: ${path}`);
 		const text = readFileSync(path, "utf8").trim();
-		if (text === "") fail(`프롬프트 파일이 비어 있습니다: ${path}`);
+		if (text === "") fail(`Prompt file is empty: ${path}`);
 		return text;
 	}
 	if (values.prompt === undefined) return "";
-	if (typeof values.prompt !== "string") fail("--prompt 에는 지시문을 넣으세요.");
+	if (typeof values.prompt !== "string") fail("--prompt needs instructions.");
 	return values.prompt.trim();
 }
 
@@ -265,12 +265,12 @@ export function tokenText(
 	fallback: "generate" | "none" = "generate"
 ): { token: string; generated: boolean } {
 	if (values.token !== undefined && values["generate-token"] === true) {
-		fail("--token 과 --generate-token 은 함께 쓸 수 없습니다.");
+		fail("--token and --generate-token cannot be used together.");
 	}
 	const given = values.token;
 	if (given !== undefined) {
 		if (typeof given !== "string" || given.trim() === "" || /\s/.test(given)) {
-			fail("--token 에는 공백·줄바꿈 없는 값을 넣으세요.");
+			fail("--token needs a value with no spaces or line breaks.");
 		}
 		return { token: given.trim(), generated: false };
 	}
@@ -287,7 +287,7 @@ export function modelText(
 	const model = values.model;
 	if (model === undefined) return undefined;
 	if (typeof model !== "string" || !models.includes(model)) {
-		fail(`지원하지 않는 모델입니다: ${String(model)}\n쓸 수 있는 모델:\n  ${models.join("\n  ")}`);
+		fail(`Unsupported model: ${String(model)}\nAvailable models:\n  ${models.join("\n  ")}`);
 	}
 	return model;
 }
@@ -299,9 +299,9 @@ export function portOf(
 ): number {
 	const raw = values.port;
 	if (raw === undefined) return fallback;
-	if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) fail(`--port 가 올바르지 않습니다: ${String(raw)}`);
+	if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) fail(`Invalid --port: ${String(raw)}`);
 	const port = Number(raw.trim());
-	if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`--port 가 올바르지 않습니다: ${raw}`);
+	if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`Invalid --port: ${raw}`);
 	return port;
 }
 
@@ -313,7 +313,7 @@ export function textOf(
 ): string {
 	const value = values[key];
 	if (value === undefined) return "";
-	if (typeof value !== "string") fail(`${label} 에는 값을 넣으세요.`);
+	if (typeof value !== "string") fail(`${label} needs a value.`);
 	return value.trim();
 }
 
@@ -393,13 +393,13 @@ export async function geminiKeyFor(
 	if (dryRun) return "";
 	if (!process.stdin.isTTY) {
 		fail(
-			"Gemini API 키가 없습니다.\n" +
-				"  --gemini-key <키> 로 주거나 GEMINI_API_KEY 환경변수를 설정하세요.\n" +
-				"  키는 https://aistudio.google.com/apikey 에서 무료로 만든다 (cf 구성은 키가 필요 없다)."
+			"No Gemini API key.\n" +
+				"  Pass --gemini-key <key> or set the GEMINI_API_KEY environment variable.\n" +
+				"  A key is free at https://aistudio.google.com/apikey (the cf target needs none)."
 		);
 	}
 	const answer = await askText(
-		"Gemini API 키 — 엔터면 같은 프로젝트에 새로 발급 (https://aistudio.google.com/apikey): "
+		"Gemini API key — press enter to issue a new one in the same project (https://aistudio.google.com/apikey): "
 	);
 	return answer;
 }

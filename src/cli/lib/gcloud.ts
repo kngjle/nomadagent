@@ -23,27 +23,27 @@ export function gcpHint(output: string): void {
 	const text = output.toLowerCase();
 	if (/apikeys|serviceaccount|serviceaccountapikeybindings|iam\.serviceaccounts/.test(text)) {
 		console.log(
-			"\n힌트: Gemini 키 발급 권한이 필요합니다. API Keys Admin, Service Usage Viewer,\n" +
-				"      Service Account User, Service Account API Key Binding Admin 역할을 확인하세요."
+			"\nHint: issuing a Gemini key needs permission. Check the API Keys Admin, Service Usage Viewer,\n" +
+				"      Service Account User and Service Account API Key Binding Admin roles."
 		);
 	} else if (/verify|verification|free tier/.test(text)) {
 		console.log(
-			"\n힌트: 이 프로젝트는 Gemini API 무료 티어를 아직 쓸 수 없습니다. AI Studio 에서\n" +
-				"      프로젝트를 검증하거나 결제 계정을 연결하세요 (https://aistudio.google.com/apikey)."
+			"\nHint: this project cannot use the Gemini API free tier yet. Verify the project in AI Studio\n" +
+				"      or link a billing account (https://aistudio.google.com/apikey)."
 		);
 	} else if (/command not found|enoent|spawn gcloud/.test(text)) {
 		console.log(
-			"\n힌트: gcloud 를 찾지 못했습니다. https://cloud.google.com/sdk/docs/install 에서 설치한 뒤\n" +
-				"      `gcloud auth login` 과 `gcloud config set project <프로젝트>` 를 한 번 실행하세요."
+			"\nHint: gcloud was not found. Install it from https://cloud.google.com/sdk/docs/install, then run\n" +
+				"      `gcloud auth login` and `gcloud config set project <project>` once."
 		);
 	} else if (/permission|forbidden|required.*api|has not been used|serviceusage/.test(text)) {
 		console.log(
-			"\n힌트: 프로젝트 권한이나 API 사용 설정이 필요합니다. 필요한 API 를 켜고\n" +
-				"      (https://console.cloud.google.com/apis/library) 결제 계정이 연결된 프로젝트인지 확인하세요\n" +
-				"      (무료 티어도 결제 계정 연결이 필요합니다)."
+			"\nHint: project permission or API enablement is needed. Enable the required APIs\n" +
+				"      (https://console.cloud.google.com/apis/library) and check that a billing account is linked\n" +
+				"      (even the free tier needs one)."
 		);
 	} else if (/quota|resource_exhausted/.test(text)) {
-		console.log("\n힌트: 무료 한도를 넘었습니다. 다른 리전(--region)을 쓰거나 한도를 확인하세요.");
+		console.log("\nHint: the free quota is exhausted. Use another region (--region) or check the quota.");
 	}
 }
 
@@ -52,24 +52,24 @@ export async function ensureGcloud(ctx: TargetContext): Promise<void> {
 	const found = await ctx.capture("gcloud", ["--version"], "gcloud --version");
 	if (found.code === 0) return;
 	if (ctx.dryRun) {
-		console.log("\n참고: gcloud 가 없습니다. 실제 실행할 때 설치 여부를 묻습니다.");
+		console.log("\nNote: gcloud is not installed. A real run would ask whether to install it.");
 		return;
 	}
 	if (process.platform === "win32") {
 		gcpHint(found.output);
-		ctx.fail("gcloud 가 없습니다. Windows 설치 프로그램을 받아 설치한 뒤 다시 실행하세요.");
+		ctx.fail("gcloud is not installed. Install it with the Windows installer, then run again.");
 	}
 	if (!process.stdin.isTTY) {
 		gcpHint(found.output);
 		ctx.fail(
-			"gcloud 가 없습니다. 비대화형 셸에서는 자동 설치하지 않습니다.\n" +
-				"  curl https://sdk.cloud.google.com | bash  (또는 brew install --cask gcloud-cli) 로 설치하세요."
+			"gcloud is not installed. It is not installed automatically in a non-interactive shell.\n" +
+				"  Install it with: curl https://sdk.cloud.google.com | bash  (or brew install --cask gcloud-cli)."
 		);
 	}
 
-	console.log("\ngcloud CLI 가 없습니다.");
-	console.log("  공식 설치 스크립트(https://sdk.cloud.google.com)로 ~/google-cloud-sdk 에 설치합니다.");
-	if (!(await ctx.confirm("설치할까요?"))) ctx.fail("gcloud 설치가 취소되었습니다. 설치 후 다시 실행하세요.");
+	console.log("\ngcloud CLI is not installed.");
+	console.log("  This installs it into ~/google-cloud-sdk with the official script (https://sdk.cloud.google.com).");
+	if (!(await ctx.confirm("Install it?"))) ctx.fail("gcloud installation was cancelled. Install it and run again.");
 
 	const temp = mkdtempSync(join(tmpdir(), "ownagent-gcloud-"));
 	let downloaded;
@@ -81,19 +81,19 @@ export async function ensureGcloud(ctx: TargetContext): Promise<void> {
 	} finally {
 		rmSync(temp, { recursive: true, force: true });
 	}
-	if (downloaded === undefined || downloaded.code !== 0) ctx.fail("gcloud 설치 스크립트를 받지 못했습니다.");
-	if (installed === undefined || installed.code !== 0) ctx.fail("gcloud 설치가 실패했습니다. 수동으로 설치한 뒤 다시 실행하세요.");
+	if (downloaded === undefined || downloaded.code !== 0) ctx.fail("Could not download the gcloud install script.");
+	if (installed === undefined || installed.code !== 0) ctx.fail("gcloud installation failed. Install it manually and run again.");
 
 	const bin = join(homedir(), "google-cloud-sdk", "bin");
-	if (!existsSync(join(bin, "gcloud"))) ctx.fail("gcloud 를 설치했지만 실행 파일을 찾지 못했습니다.");
+	if (!existsSync(join(bin, "gcloud"))) ctx.fail("gcloud was installed but its executable was not found.");
 	process.env.PATH = `${bin}${delimiter}${process.env.PATH ?? ""}`;
 
 	const verified = await ctx.capture("gcloud", ["--version"], "gcloud --version");
 	if (verified.code !== 0) {
 		gcpHint(verified.output);
-		ctx.fail("gcloud 설치 후에도 실행할 수 없습니다.");
+		ctx.fail("gcloud still cannot run after installation.");
 	}
-	console.log(`gcloud 설치 완료: ${verified.output.trim().split("\n")[0]}`);
+	console.log(`gcloud installed: ${verified.output.trim().split("\n")[0]}`);
 }
 
 /** The accounts `gcloud` has signed in. */
@@ -115,14 +115,14 @@ async function activeAccounts(ctx: TargetContext): Promise<string[]> {
 /** Sign in through the browser when no account is active. */
 export async function ensureGcloudAuth(ctx: TargetContext): Promise<void> {
 	if ((await activeAccounts(ctx)).length > 0) return;
-	if (!process.stdin.isTTY) ctx.fail("활성 gcloud 계정이 없습니다. `gcloud auth login` 후 다시 실행하세요.");
-	console.log("\n활성 gcloud 계정이 없습니다. 브라우저에서 Google 계정으로 로그인하세요.");
+	if (!process.stdin.isTTY) ctx.fail("No active gcloud account. Run `gcloud auth login` and try again.");
+	console.log("\nNo active gcloud account. Sign in with your Google account in the browser.");
 	const login = await ctx.run("gcloud", ["auth", "login"], "gcloud auth login");
 	if (login.code !== 0) {
 		gcpHint(login.output);
-		ctx.fail("gcloud 로그인이 실패했습니다.");
+		ctx.fail("gcloud login failed.");
 	}
-	if ((await activeAccounts(ctx)).length === 0) ctx.fail("gcloud 로그인 후에도 활성 계정이 없습니다.");
+	if ((await activeAccounts(ctx)).length === 0) ctx.fail("There is still no active account after logging in to gcloud.");
 }
 
 /** The project to deploy into: `--project`, else gcloud's default, else a question. */
@@ -135,8 +135,8 @@ export async function resolveProject(ctx: TargetContext, given: string): Promise
 	if (!process.stdin.isTTY) {
 		gcpHint(configured.output);
 		ctx.fail(
-			"Google Cloud 프로젝트를 정하지 못했습니다.\n" +
-				"  --project <프로젝트> 로 주거나 `gcloud config set project <프로젝트>` 를 먼저 실행하세요."
+			"Could not determine a Google Cloud project.\n" +
+				"  Pass --project <project>, or run `gcloud config set project <project>` first."
 		);
 	}
 	const listed = await ctx.capture("gcloud", ["projects", "list", "--format=value(projectId)"], "gcloud projects list");
@@ -147,19 +147,19 @@ export async function resolveProject(ctx: TargetContext, given: string): Promise
 		.filter((line) => line !== "");
 	if (listed.code !== 0 || ids.length === 0) {
 		gcpHint(listed.output);
-		ctx.fail("사용할 수 있는 Google Cloud 프로젝트를 찾지 못했습니다.");
+		ctx.fail("No usable Google Cloud project was found.");
 	}
-	console.log("\n사용할 수 있는 Google Cloud 프로젝트:");
+	console.log("\nAvailable Google Cloud projects:");
 	for (const id of ids) console.log(`  - ${id}`);
-	const chosen = await ctx.askText("프로젝트 ID: ");
-	if (chosen === "") ctx.fail("프로젝트를 선택하지 않았습니다.");
-	if (!ids.includes(chosen) && !(await ctx.confirm(`목록에 없는 프로젝트입니다. ${chosen} 를 사용할까요?`))) {
-		ctx.fail("프로젝트 선택이 취소되었습니다.");
+	const chosen = await ctx.askText("Project ID: ");
+	if (chosen === "") ctx.fail("No project was chosen.");
+	if (!ids.includes(chosen) && !(await ctx.confirm(`That project is not in the list. Use ${chosen} anyway?`))) {
+		ctx.fail("Project selection was cancelled.");
 	}
 	const set = await ctx.run("gcloud", ["config", "set", "project", chosen], `gcloud config set project ${chosen}`);
 	if (set.code !== 0) {
 		gcpHint(set.output);
-		ctx.fail("기본 프로젝트를 설정하지 못했습니다.");
+		ctx.fail("Could not set the default project.");
 	}
 	return chosen;
 }
@@ -193,7 +193,7 @@ export async function ensureGeminiKey(ctx: TargetContext, project: string): Prom
 	);
 	if (enable.code !== 0) {
 		gcpHint(enable.output);
-		ctx.fail("Gemini 키 발급에 필요한 API 를 켜지 못했습니다.");
+		ctx.fail("Could not enable the APIs needed to issue a Gemini key.");
 	}
 
 	const email = `${GEMINI_KEY_NAME}@${project}.iam.gserviceaccount.com`;
@@ -210,7 +210,7 @@ export async function ensureGeminiKey(ctx: TargetContext, project: string): Prom
 		);
 		if (made.code !== 0) {
 			gcpHint(made.output);
-			ctx.fail("Gemini 키에 쓸 서비스계정을 만들지 못했습니다.");
+			ctx.fail("Could not create the service account for the Gemini key.");
 		}
 	}
 
@@ -221,7 +221,7 @@ export async function ensureGeminiKey(ctx: TargetContext, project: string): Prom
 	);
 	if (listed.code !== 0) {
 		gcpHint(listed.output);
-		ctx.fail("기존 Gemini 키를 조회하지 못했습니다.");
+		ctx.fail("Could not list the existing Gemini keys.");
 	}
 	const oldUid = jsonField(listed.output, "uid");
 	if (oldUid !== "") {
@@ -246,12 +246,12 @@ export async function ensureGeminiKey(ctx: TargetContext, project: string): Prom
 	);
 	if (created.code !== 0) {
 		gcpHint(created.output);
-		ctx.fail("Gemini API 키를 만들지 못했습니다.");
+		ctx.fail("Could not create the Gemini API key.");
 	}
 	const key = jsonField(created.output, "keyString");
 	if (key !== "") return key;
 	const uid = jsonField(created.output, "uid");
-	if (uid === "") ctx.fail("Gemini API 키 문자열을 읽지 못했습니다. 키가 만들어졌는지 확인하세요.");
+	if (uid === "") ctx.fail("Could not read the Gemini API key string. Check whether the key was created.");
 	return keyString(ctx, uid, flag);
 }
 
@@ -261,7 +261,7 @@ export async function accessToken(ctx: TargetContext): Promise<string> {
 	const token = got.output.trim().split("\n").pop()?.trim() ?? "";
 	if (got.code !== 0 || token === "") {
 		gcpHint(got.output);
-		ctx.fail("gcloud 접근 토큰을 얻지 못했습니다. `gcloud auth login` 상태를 확인하세요.");
+		ctx.fail("Could not get a gcloud access token. Check the `gcloud auth login` state.");
 	}
 	return token;
 }
