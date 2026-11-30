@@ -1,7 +1,7 @@
 # ownagent
 
 **내 소유로 돌아가는 AI 에이전트.** 내 클라우드·내 서버에 만들고, 코드만 바꾸고, 통째로 옮기고, 완전히 지운다.
-CLI 이름은 `own` 이다.
+CLI 이름은 `ownagent` 이다.
 
 - **자기 소유** — 내 계정·내 API 키로 돌고, 대화와 기억은 내 저장소에 남으며, `AUTH_TOKEN` 하나로 잠근다.
 - **AG-UI** — 표준 AG-UI(`POST /agent`, HTTP + SSE)를 말한다. 내장된 한 장짜리 웹 채팅으로 바로 쓰고, 다른 AG-UI 클라이언트로도 붙는다.
@@ -25,34 +25,34 @@ npx ownagent create mybot
 
 | 명령 | 하는 일 |
 |---|---|
-| `own create <이름>` | 타깃을 고르고 배포한다. 끝나면 **접속 URL 과 `AUTH_TOKEN`** 을 출력한다 |
-| `own upgrade <이름>` | 대화·기억·`AUTH_TOKEN` 은 두고 코드/이미지만 최신으로 바꾼다 |
-| `own move <이름> --from cf --to gcp` | 원본 `/_export` → 새 곳에 만들기(같은 토큰) → `/_import` → 헬스·세션 확인 → 원본 삭제 |
-| `own delete <이름>` | 그 구성의 에이전트와 데이터를 완전히 지운다 (`--delete-data` 로 GCP 의 Firestore DB 까지) |
-| `own dev` | 이 기기에서 **메모리 저장소**로만 띄운다. 끄면 디스크에 아무것도 남지 않는다 |
+| `ownagent create <이름>` | 타깃을 고르고 배포한다. 끝나면 **접속 URL 과 `AUTH_TOKEN`** 을 출력한다 |
+| `ownagent upgrade <이름>` | 대화·기억·`AUTH_TOKEN` 은 두고 코드/이미지만 최신으로 바꾼다 |
+| `ownagent move <이름> --from cf --to gcp` | 원본 `/_export` → 새 곳에 만들기(같은 토큰) → `/_import` → 헬스·세션 확인 → 원본 삭제 |
+| `ownagent delete <이름>` | 그 구성의 에이전트와 데이터를 완전히 지운다 (`--delete-data` 로 GCP 의 Firestore DB 까지) |
+| `ownagent dev` | 이 기기에서 **메모리 저장소**로만 띄운다. 끄면 디스크에 아무것도 남지 않는다 |
 
 모든 명령이 `--dry-run` 을 받는다. 아무것도 만들지·지우지 않고 계획만 보여 준다.
 
 ```bash
 # Cloudflare (Workers AI 무료 모델, 카드 등록 없이)
-own create mybot --target cf
+ownagent create mybot --target cf
 
 # GCP (Cloud Run + 이 에이전트만의 Firestore 데이터베이스 mybot-db)
-own create mybot --target gcp --project my-project --region us-central1
+ownagent create mybot --target gcp --project my-project --region us-central1
 #   Gemini 키를 주지 않으면 같은 프로젝트에 서비스계정 바인딩 키를 만들어 넣는다
 
 # 내 서버 (이 기기 또는 SSH 원격)
-own create mybot --target server --gemini-key "$GEMINI_API_KEY"
-own create mybot --target server --host ubuntu@10.0.0.5 --port 9000
+ownagent create mybot --target server --gemini-key "$GEMINI_API_KEY"
+ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
 
 # 이사
-own move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <원본 토큰>
+ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <원본 토큰>
 
 # 기억은 두고 코드만
-own upgrade mybot --target cf
+ownagent upgrade mybot --target cf
 
 # 완전히 지우기
-own delete mybot --target gcp --delete-data
+ownagent delete mybot --target gcp --delete-data
 ```
 
 ### 옵션 (요약)
@@ -100,10 +100,10 @@ curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/ask
 받는 쪽은 그 JSON 을 자기 `Storage.commit()` 으로 다시 쓴다. 그래서 런타임이 달라도
 (Durable Object SQLite ↔ SQLite 파일 ↔ Firestore) 옮길 수 있다.
 
-`own move` 는 그 두 엔드포인트만 쓴다:
+`ownagent move` 는 그 두 엔드포인트만 쓴다:
 
 ```
-원본 GET /_export  →  대상 own create (같은 AUTH_TOKEN 유지)  →  대상 POST /_import
+원본 GET /_export  →  대상 ownagent create (같은 AUTH_TOKEN 유지)  →  대상 POST /_import
                    →  /health · /sessions 로 확인  →  확인을 받으면 원본 delete
 ```
 
@@ -125,7 +125,7 @@ npm install
 npm run check     # tsc (Node 쪽) + tsc (Worker 쪽)
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
 npm test          # 상태 이사·AG-UI·라우트·서버(SQLite/memory)·CLI
-own dev           # 메모리 모드로 로컬 실행 (디스크에 흔적 없음)
+ownagent dev      # 메모리 모드로 로컬 실행 (디스크에 흔적 없음)
 ```
 
 ### 구조
@@ -160,7 +160,7 @@ src/
   보관하고, `move` 는 `--url`·`--token` 으로 원본을 지정한다.
 - 무료 한도(Cloudflare Workers AI, Cloud Run·Firestore 월간 무료량) 안이면 요금은 0원이고, 넘은 만큼만 과금된다.
 - `/_export` 스냅샷에는 대화 전부와 **MCP 서버의 헤더 값(자격 증명일 수 있다)** 이 들어간다. `AUTH_TOKEN` 뒤에 있고,
-  `own move` 는 메모리에서 주고받지만, 파일로 떠 두었다면 그 파일도 비밀처럼 다뤄야 한다.
+  `ownagent move` 는 메모리에서 주고받지만, 파일로 떠 두었다면 그 파일도 비밀처럼 다뤄야 한다.
 
 ## 라이선스
 

@@ -1,5 +1,5 @@
 /**
- * The Node.js runtime, and the entry both `own dev` and a plain server run:
+ * The Node.js runtime, and the entry both `ownagent dev` and a plain server run:
  * the same agent as the Worker, in one process, with no `cloudflare:workers`
  * and no `agents` package. pi-durable runs on Node's own SQLite
  * (`node:sqlite`) or, for `dev`, in memory, and `node:http` serves the routes
@@ -7,7 +7,7 @@
  *
  * The split. What the platform gives (a disk, a database, an object store) is
  * a `Runtime`: pi's `Storage`, the MCP table and the AG-UI thread table. Three
- * of them live here — memory (nothing on disk: `own dev`), SQLite (a laptop, a
+ * of them live here — memory (nothing on disk: `ownagent dev`), SQLite (a laptop, a
  * server), and Firestore (Cloud Run, opened by `./gcp-cloudrun.ts`). Everything
  * above storage — the agent, the routes, the HTTP server — knows nothing about
  * the platform.
@@ -64,7 +64,7 @@ export interface Runtime extends OwnedState {
 }
 
 /**
- * The memory runtime: nothing is written anywhere. `own dev` uses it, so a
+ * The memory runtime: nothing is written anywhere. `ownagent dev` uses it, so a
  * development run leaves no file, no directory and no row behind when it
  * stops.
  */
@@ -604,7 +604,7 @@ async function main(): Promise<void> {
 		console.error(
 			"\nGEMINI_API_KEY 가 없습니다.\n" +
 				"  Google AI Studio(https://aistudio.google.com/apikey)에서 무료 키를 만들고,\n" +
-				"  GEMINI_API_KEY=... 로 실행하거나 `own create` 가 넣어 주게 하세요."
+				"  GEMINI_API_KEY=... 로 실행하거나 `ownagent create` 가 넣어 주게 하세요."
 		);
 		process.exit(1);
 	}

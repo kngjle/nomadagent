@@ -458,7 +458,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 		fail(
 			`Firestore 데이터베이스 ${database} 를 지우지 못했습니다. 서비스는 이미 지워졌습니다.\n` +
 				`  남은 곳: 프로젝트 ${project} 의 데이터베이스 ${database} (문서·인덱스)\n` +
-				`  다시 실행: own delete ${ctx.name} --target gcp --project ${project} --delete-data`
+				`  다시 실행: ownagent delete ${ctx.name} --target gcp --project ${project} --delete-data`
 		);
 	}
 }

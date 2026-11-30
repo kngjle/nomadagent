@@ -3,7 +3,7 @@
  * snapshot, and the same snapshot put back into any runtime.
  *
  * `GET /_export` hands out this document and `POST /_import` takes it in, both
- * behind `AUTH_TOKEN`. Moving an agent to another cloud (`own move`) is an
+ * behind `AUTH_TOKEN`. Moving an agent to another cloud (`ownagent move`) is an
  * export here, a create there, and an import there — the CLI never touches a
  * platform's database, so Cloudflare's Durable Object SQLite, a server's
  * SQLite file and Cloud Run's Firestore all speak the same snapshot.

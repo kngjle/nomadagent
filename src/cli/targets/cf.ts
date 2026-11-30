@@ -69,7 +69,7 @@ function hint(output: string): void {
 	} else if (/does not exist|no worker found|worker .* not found|not found \(10090\)/.test(text)) {
 		console.log("\n힌트: 그 이름의 Worker 가 없습니다. `wrangler deployments list` 로 실제 이름을 확인하세요.");
 	} else if (/code: 10007|already exists|duplicate/.test(text)) {
-		console.log("\n힌트: 같은 이름의 Worker 가 이미 있습니다. `own upgrade` 로 코드만 바꾸거나 다른 이름을 쓰세요.");
+		console.log("\n힌트: 같은 이름의 Worker 가 이미 있습니다. `ownagent upgrade` 로 코드만 바꾸거나 다른 이름을 쓰세요.");
 	} else if (/compatibility|bundle|esbuild/.test(text)) {
 		console.log("\n힌트: 번들 단계에서 실패했습니다. `npm run build` 와 `wrangler deploy --dry-run` 으로 먼저 확인하세요.");
 	}
@@ -198,7 +198,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	if (deployed.code !== 0) {
 		hint(deployed.output);
 		if (/does not exist|not found|10090/.test(deployed.output)) {
-			fail(`그 이름의 Worker 가 없습니다: ${ctx.name}\n  새로 만들려면: own create ${ctx.name} --target cf`);
+			fail(`그 이름의 Worker 가 없습니다: ${ctx.name}\n  새로 만들려면: ownagent create ${ctx.name} --target cf`);
 		}
 		ctx.fail("업그레이드가 실패했습니다.");
 	}

@@ -1,5 +1,5 @@
 # Cloud Run·일반 서버 공용 이미지: `gcloud run deploy --source .` 가 이 파일을 쓰고,
-# `own` 의 server 구성도 같은 번들을 그대로 올린다.
+# `ownagent` 의 server 구성도 같은 번들을 그대로 올린다.
 #
 # 빌드 단계도 `npm ci` 도 없다 — 저장소에서 `npm run build` 가 만든 fat 번들
 # `dist/node-server.mjs` 하나가 서버의 전부이고, 런타임 의존성은 그 안에 들어 있다.

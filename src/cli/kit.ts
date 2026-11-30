@@ -2,7 +2,7 @@
  * The pieces every command and every target shares, and the shape a target
  * has: the CLI knows what an agent is, a target knows where it runs.
  *
- * Node's own modules only — `own` is run through `npx` out of someone else's
+ * Node's own modules only — `ownagent` is run through `npx` out of someone else's
  * `node_modules`, so it installs nothing and writes nothing there.
  */
 import { spawn } from "node:child_process";
@@ -45,7 +45,7 @@ export interface RunResult {
 }
 
 /**
- * Run `command` in `cwd` (the directory the user ran `own` in by default) and
+ * Run `command` in `cwd` (the directory the user ran `ownagent` in by default) and
  * pass its output through. `input` goes to standard input, so a secret value
  * stays out of the command line and the shell history.
  */
@@ -323,7 +323,7 @@ export interface TargetContext {
 	name: string;
 	values: Values;
 	dryRun: boolean;
-	/** The directory `own` was run in. */
+	/** The directory `ownagent` was run in. */
 	cwd: string;
 	/** This package's root: the bundles in `dist/` are what a target uploads. */
 	packageRoot: string;

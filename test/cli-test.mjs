@@ -30,7 +30,7 @@ check("모르는 옵션은 오류", parse(["create", "--nope"]).error === undefi
 check("같은 플래그 두 번은 배열", Array.isArray(parse(["--project", "a", "--project", "b"]).values.project));
 
 const help = usage();
-check("도움말에 다섯 명령이 있다", ["create", "upgrade", "move", "delete", "dev"].every((word) => help.includes(`own ${word}`)), "");
+check("도움말에 다섯 명령이 있다", ["create", "upgrade", "move", "delete", "dev"].every((word) => help.includes(`ownagent ${word}`)), "");
 check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
 
 // ── 가짜 타깃 ───────────────────────────────────────────────────────────

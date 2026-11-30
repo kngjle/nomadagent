@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * `own` — the agent's own command line, and the only thing its owner touches:
+ * `ownagent` — the agent's own command line, and the only thing its owner touches:
  *
- *   own create <name>    where it runs, the key, the token — then the URL and token
- *   own upgrade <name>   replace the code, keep the conversations and the token
- *   own move <name>      export there, create here, import here, delete there
- *   own delete <name>    remove the agent and its data completely
- *   own dev              run it here, in memory, leaving nothing behind
+ *   ownagent create <name>   where it runs, the key, the token — then the URL and token
+ *   ownagent upgrade <name>  replace the code, keep the conversations and the token
+ *   ownagent move <name>     export there, create here, import here, delete there
+ *   ownagent delete <name>   remove the agent and its data completely
+ *   ownagent dev             run it here, in memory, leaving nothing behind
  *
  * The agent itself is `src/agent/` and the three runtimes are `src/runtimes/`;
  * a target (`src/cli/targets/`) is the only place that knows a platform. A
@@ -157,14 +157,14 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"내 클라우드·내 서버에 에이전트를 만들고, 코드만 바꾸고, 통째로 옮기고, 완전히 지운다.",
 		"에이전트는 AG-UI 를 말하고, 대화·기억은 내 계정 안에 남으며, AUTH_TOKEN 으로 잠근다.",
 		"",
-		"사용법 (own 과 ownagent 는 같은 명령이다. 설치하지 않았다면 'npx ownagent …')",
-		"  own create <이름> [옵션]            에이전트를 만들고 접속 URL 과 AUTH_TOKEN 을 출력한다",
-		"  own upgrade <이름> [옵션]           기억·대화·AUTH_TOKEN 은 두고 코드만 최신으로 바꾼다",
-		"  own move <이름> --from a --to b     통째로 옮긴다 (원본 /_export → 새로 만들기 → /_import → 확인 → 원본 삭제)",
-		"  own delete <이름> [옵션]            에이전트와 그 데이터를 완전히 지운다",
-		"  own dev [옵션]                      이 기기에서 메모리 모드로 띄운다 (디스크에 흔적을 남기지 않는다)",
-		"  own help                            이 도움말 (-h, --help)",
-		"  own --version                       버전 (-v)",
+		"사용법 (설치하지 않았다면 'npx ownagent …')",
+		"  ownagent create <이름> [옵션]            에이전트를 만들고 접속 URL 과 AUTH_TOKEN 을 출력한다",
+		"  ownagent upgrade <이름> [옵션]           기억·대화·AUTH_TOKEN 은 두고 코드만 최신으로 바꾼다",
+		"  ownagent move <이름> --from a --to b     통째로 옮긴다 (원본 /_export → 새로 만들기 → /_import → 확인 → 원본 삭제)",
+		"  ownagent delete <이름> [옵션]            에이전트와 그 데이터를 완전히 지운다",
+		"  ownagent dev [옵션]                      이 기기에서 메모리 모드로 띄운다 (디스크에 흔적을 남기지 않는다)",
+		"  ownagent help                            이 도움말 (-h, --help)",
+		"  ownagent --version                       버전 (-v)",
 		"",
 		"구성 (--target)",
 		...targets.flatMap((target) => [
@@ -191,7 +191,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  server   --port <포트> --host <user@host> --dir <에이전트 폴더 뿌리>",
 		"",
 		"이사 (move)",
-		"  own move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <원본 토큰>",
+		"  ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <원본 토큰>",
 		"  원본은 자기 /_export 로 기억을 내주고, 새 곳은 같은 토큰으로 만들어 /_import 로 받는다.",
 		"  옮긴 뒤 헬스·세션을 확인하고, --yes 가 있거나 확인을 받으면 원본을 지운다.",
 		"  로컬 캐시 파일은 두지 않는다 — 원본 URL 과 토큰은 --url·--token 으로 받는다.",
@@ -201,7 +201,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  --delete-data       Firestore 데이터베이스까지 지운다 (--target gcp)",
 		"",
 		"개발 (dev)",
-		"  own dev --gemini-key <키> --port 8787",
+		"  ownagent dev --gemini-key <키> --port 8787",
 		"  메모리 저장소로만 돈다 — 대화도 파일도 끝나면 사라진다."
 	];
 	return `${lines.join("\n")}\n`;
@@ -252,7 +252,7 @@ async function nameOf(command: string, positionals: readonly string[]): Promise<
 		}
 		return name;
 	}
-	if (!process.stdin.isTTY) fail(`에이전트 이름이 필요합니다.\n예: own ${command} my-agent`);
+	if (!process.stdin.isTTY) fail(`에이전트 이름이 필요합니다.\n예: ownagent ${command} my-agent`);
 	return askText("에이전트 이름 (예: my-agent): ");
 }
 
@@ -273,7 +273,7 @@ async function chooseTarget(
 	if (!process.stdin.isTTY) {
 		fail(
 			`${purpose === "deploy" ? "배포" : "삭제"}할 구성을 고르려면 --target 이 필요합니다.\n` +
-				`  예: own ${purpose === "deploy" ? "create" : "delete"} my-agent --target ${targets[0].key}\n` +
+				`  예: ownagent ${purpose === "deploy" ? "create" : "delete"} my-agent --target ${targets[0].key}\n` +
 				`  고를 수 있는 것: ${targets.map((target) => target.key).join(", ")}`
 		);
 	}
@@ -394,7 +394,7 @@ async function move(
 	const fromKey = values.from;
 	const toKey = values.to;
 	if (typeof fromKey !== "string" || typeof toKey !== "string") {
-		fail("--from 과 --to 가 필요합니다.\n  예: own move mybot --from cf --to gcp --url https://… --token <원본 토큰>");
+		fail("--from 과 --to 가 필요합니다.\n  예: ownagent move mybot --from cf --to gcp --url https://… --token <원본 토큰>");
 	}
 	const origin = targets.find((target) => target.key === fromKey);
 	const destination = targets.find((target) => target.key === toKey);
@@ -406,7 +406,7 @@ async function move(
 	if (sourceUrl === "") {
 		fail(
 			"원본 에이전트의 주소가 필요합니다: --url https://<이름>.xxx.workers.dev\n" +
-				"  (own 은 로컬 캐시를 두지 않습니다 — 주소와 토큰은 배포할 때 출력한 값을 그대로 넣으세요.)"
+				"  (ownagent 는 로컬 캐시를 두지 않습니다 — 주소와 토큰은 배포할 때 출력한 값을 그대로 넣으세요.)"
 		);
 	}
 	if (sourceToken === "" && values["dry-run"] !== true) {
@@ -456,7 +456,7 @@ async function move(
 		fail(
 			"이사한 에이전트가 원본만큼 답하지 않습니다. 원본은 그대로 두었습니다.\n" +
 				`  확인: ${created.url}/health · ${created.url}/sessions\n` +
-				`  원본을 지우려면: own delete ${name} --target ${origin.key}`
+				`  원본을 지우려면: ownagent delete ${name} --target ${origin.key}`
 		);
 	}
 
@@ -467,7 +467,7 @@ async function move(
 		values.yes === true ||
 		(process.stdin.isTTY && (await confirmNo(`원본 ${origin.key} (${sourceUrl}) 을 지울까요?`)));
 	if (!answer) {
-		console.log(`  원본은 그대로 두었습니다. 나중에 지우려면: own delete ${name} --target ${origin.key}`);
+		console.log(`  원본은 그대로 두었습니다. 나중에 지우려면: ownagent delete ${name} --target ${origin.key}`);
 		return { code: 0, url: created.url, token: sourceToken };
 	}
 	const originValues: Values = { ...values, yes: true };
@@ -478,7 +478,7 @@ async function move(
 	return { code: 0, url: created.url, token: sourceToken };
 }
 
-/** `own dev`: the server in memory mode, in this terminal, gone when it stops. */
+/** `ownagent dev`: the server in memory mode, in this terminal, gone when it stops. */
 async function dev(values: Values): Promise<CommandResult> {
 	if (values["dry-run"] === true) {
 		console.log("\n개발 실행 계획");
@@ -494,7 +494,7 @@ async function dev(values: Values): Promise<CommandResult> {
 	const port = portOf(values);
 	const model = typeof values.model === "string" ? values.model : "";
 	const prompt = promptText(values);
-	console.log(`\nown dev — 메모리 모드 (디스크에 아무것도 남기지 않는다)`);
+	console.log(`\nownagent dev — 메모리 모드 (디스크에 아무것도 남기지 않는다)`);
 	console.log(`  주소: http://127.0.0.1:${port}/`);
 	console.log("  Ctrl+C 로 끝냅니다.\n");
 	const child = spawn(process.execPath, [bundle], {
@@ -569,7 +569,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 
 /**
  * Whether this file is what was run. The two paths are compared after
- * `realpath`, because npm installs a `bin` as a symlink: `node_modules/.bin/own`
+ * `realpath`, because npm installs a `bin` as a symlink: `node_modules/.bin/ownagent`
  * and the bundle it points at are the same program.
  */
 function isEntry(): boolean {

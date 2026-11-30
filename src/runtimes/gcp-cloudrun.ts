@@ -37,7 +37,7 @@ export async function openFirestoreRuntime(): Promise<Runtime> {
 
 /**
  * The database this deployment writes to, as the start-up log and a snapshot
- * name it. Firestore's default database is `(default)`; every agent `own`
+ * name it. Firestore's default database is `(default)`; every agent `ownagent`
  * creates has its own.
  */
 export function firestoreDatabaseName(): string {
