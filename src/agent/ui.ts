@@ -5,7 +5,7 @@
  * `localStorage`.
  *
  * Layout: a collapsible left sidebar of conversations with `New chat`, `MCP`
- * and `Token` at its foot, a slim header with the agent's name and the model
+ * and `Log out` at its foot, a slim header with the agent's name and the model
  * picker, a centered 760px conversation column, and a centered composer. Below
  * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
  * insets of a notched phone. Light and dark follow the system.
@@ -250,7 +250,7 @@ details[open]>summary{margin-bottom:8px}
   <nav id="thread-list" class="threads" aria-label="Chats"></nav>
   <div class="sb-foot">
    <button id="mcp-open" type="button" class="sb-btn">MCP</button>
-   <button id="lock" type="button" class="sb-btn" title="Clear the token and enter it again">Token</button>
+   <button id="lock" type="button" class="sb-btn" title="Log out and clear the saved token">Log out</button>
   </div>
  </aside>
  <div id="scrim" aria-hidden="true"></div>
