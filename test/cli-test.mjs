@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // CLI 시험 (`src/cli/index.ts` 를 직접 import 하고, 타깃·HTTP 만 가짜로 바꾼다):
-//   node --experimental-strip-types test/cli-test.mjs
+//   node test/cli-test.mjs
 //  - 인자 파싱: --이름 값 · --이름=값 · 불리언 · 위치 인자 · 모르는 옵션.
 //  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
 //  - move 가 원본 /_export → 대상 create(같은 토큰) → /_import → 확인 → 원본 delete 순서로 움직인다.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // AG-UI 와 라우트 시험:
-//   node --experimental-strip-types test/routes-test.mjs
+//   node test/routes-test.mjs
 //  - `runAgentInput` 이 받아들이는 것과 거부하는 것 (threadId·runId·messages·model).
 //  - `AgUiStream` 이 내는 이벤트의 순서 (RUN_STARTED → 추론 → 답 → RUN_FINISHED).
 //  - `/ask`·`/agent`·`/health` 의 응답 코드.

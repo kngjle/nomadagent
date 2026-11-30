@@ -19,10 +19,10 @@
 	},
 	"scripts": {
 		"build": "node scripts/build.mjs",
-		"dev": "STORAGE=memory node --watch --experimental-strip-types src/runtimes/node-server.ts",
+		"dev": "STORAGE=memory node --watch src/runtimes/node-server.ts",
 		"prepack": "npm run build",
 		"check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
-		"test": "node --experimental-strip-types test/ownership-test.mjs && node --experimental-strip-types test/routes-test.mjs && node test/server-test.mjs && node --experimental-strip-types test/cli-test.mjs"
+		"test": "node test/ownership-test.mjs && node test/routes-test.mjs && node test/server-test.mjs && node test/cli-test.mjs"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^5.20261123.1",

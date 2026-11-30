@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 자기 소유 상태의 내보내기·복원 시험:
-//   node --experimental-strip-types test/ownership-test.mjs
+//   node test/ownership-test.mjs
 //  - MemoryStorage 에 대화·기록·태스크·제출·문서를 넣고 /_export 로 스냅샷을 만든다.
 //  - 그 스냅샷을 빈 저장소에 /_import 하면 같은 기록이 그대로 들어온다 (런타임이 달라도 같은 JSON).
 //  - 두 번째 import 는 이미 있는 것을 건너뛴다 (같은 스냅샷을 두 번 넣어도 대화가 겹치지 않는다).
