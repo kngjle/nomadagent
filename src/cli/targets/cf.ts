@@ -39,7 +39,7 @@ function wranglerVersion(): string {
 function wranglerConfig(name: string): string {
 	return `{
 	"name": "${name}",
-	"main": "cf-worker.mjs",
+	"main": "dist/cf-worker.mjs",
 	"compatibility_date": "2026-11-20",
 	"compatibility_flags": ["nodejs_compat"],
 	"ai": { "binding": "AI" },
@@ -79,7 +79,7 @@ function hint(output: string): void {
 async function prepare(ctx: TargetContext): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf> }> {
 	await ctx.ensureBundle(ctx.packageRoot, "cf-worker.mjs");
 	const dir = ctx.stage(ctx.packageRoot, ["dist/cf-worker.mjs"], { "wrangler.jsonc": wranglerConfig(ctx.name) });
-	// wrangler reads `main` from this copy, so the staged bundle keeps its name.
+	// wrangler reads `main` from this copy, so the staged bundle keeps its path (`dist/cf-worker.mjs`).
 	return { dir, wrangler: wranglerOf(ctx) };
 }
 
@@ -131,9 +131,9 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	const { token, generated } = ctx.tokenText(ctx.values);
 	const { dir, wrangler } = await prepare(ctx);
 
-	const args = [...wrangler.prefix, "deploy", "cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
+	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
 	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
-	const shown = `${wrangler.shown} deploy cf-worker.mjs --name ${ctx.name}`;
+	const shown = `${wrangler.shown} deploy dist/cf-worker.mjs --name ${ctx.name}`;
 
 	console.log("\nDeploy plan");
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
@@ -176,9 +176,9 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const { dir, wrangler } = await prepare(ctx);
 
 	// Secrets stay on the Worker: they are not part of a deploy and are not touched here.
-	const args = [...wrangler.prefix, "deploy", "cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
+	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
 	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
-	const shown = `${wrangler.shown} deploy cf-worker.mjs --name ${ctx.name}`;
+	const shown = `${wrangler.shown} deploy dist/cf-worker.mjs --name ${ctx.name}`;
 
 	console.log("\nUpgrade plan");
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");

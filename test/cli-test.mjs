@@ -5,7 +5,15 @@
 //  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
 //  - move 가 원본 /_export → 대상 create(같은 토큰) → /_import → 확인 → 원본 delete 순서로 움직인다.
 //  - --dry-run 이면 아무것도 부르지 않는다.
+//  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse, runCli, usage } from "../src/cli/index.ts";
+import { cf as realCf } from "../src/cli/targets/cf.ts";
+import { cleanStages, ensureBundle, stage } from "../src/cli/kit.ts";
+
+const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
 let passed = 0;
 const failures = [];
@@ -162,6 +170,56 @@ await runCli(
 	{ targets: [cf, gcp, server], move: moveTransport }
 );
 check("move --dry-run 은 아무것도 부르지 않는다", calls.length === 0 && seen.length === 0, `${calls.length}/${seen.length}`);
+
+// ── cf 스테이징 (회귀: 놓인 번들과 wrangler 설정·인자가 같은 파일을 가리켜야 한다) ──
+// 실제 cf 타깃의 stage()·명령 구성를 그대로 쓰고 실행만 가짜로 바꿔, 스테이징 폴더 안에서
+// wrangler.jsonc 의 "main" 과 `wrangler deploy <entry>` 의 인자가 실제 있는 파일을 가리키는지 본다.
+const stageRuns = [];
+const stageCtx = {
+	name: "stagetest",
+	values: {},
+	dryRun: false,
+	cwd: packageRoot,
+	packageRoot,
+	geminiKey: "",
+	run: async (command, args, shown, input, dir) => {
+		stageRuns.push({ command, args, shown, dir });
+		return { code: 0, output: "" };
+	},
+	capture: () => "",
+	fail: (message) => {
+		throw new Error(message);
+	},
+	askText: async () => "",
+	confirm: async () => true,
+	confirmNo: async () => false,
+	approveDestroy: async () => false,
+	findBinary: () => null,
+	promptText: () => "",
+	tokenText: () => ({ token: "test-token", generated: false }),
+	modelText: () => undefined,
+	portOf: () => 8787,
+	textOf: () => "",
+	stage,
+	ensureBundle
+};
+
+for (const command of ["deploy", "upgrade"]) {
+	const before = stageRuns.length;
+	await realCf[command](stageCtx);
+	const deployRun = stageRuns.slice(before).find((entry) => entry.args.includes("deploy"));
+	check(`${command}: wrangler deploy 를 부른다`, deployRun !== undefined, JSON.stringify(stageRuns.slice(before)));
+	if (deployRun === undefined) continue;
+	const entry = deployRun.args[deployRun.args.indexOf("deploy") + 1];
+	check(`${command}: deploy 인자가 dist/cf-worker.mjs 다`, entry === "dist/cf-worker.mjs", String(entry));
+	check(`${command}: 스테이징 폴더에 그 번들이 있다`, existsSync(join(deployRun.dir, "dist/cf-worker.mjs")), deployRun.dir);
+	const configPath = join(deployRun.dir, "wrangler.jsonc");
+	const config = existsSync(configPath) ? JSON.parse(readFileSync(configPath, "utf8")) : {};
+	check(`${command}: wrangler.jsonc 의 main 이 deploy 인자와 같다`, config.main === entry, `main=${String(config.main)} entry=${String(entry)}`);
+	check(`${command}: main 이 스테이징 폴더의 실제 파일을 가리킨다`, existsSync(resolve(deployRun.dir, config.main ?? "")), String(config.main));
+	check(`${command}: Worker 이름을 그대로 싣는다`, config.name === "stagetest", String(config.name));
+}
+cleanStages();
 
 // ── 도움말 ──────────────────────────────────────────────────────────
 const helped = await runCli(["--help"], { targets: [cf] });
