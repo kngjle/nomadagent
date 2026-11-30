@@ -14,6 +14,14 @@ import { build } from "esbuild";
 const REMOTE = ["node:*"];
 const common = { bundle: true, format: "esm", legalComments: "none", logLevel: "warning" };
 
+// Node 번들은 ESM 이라 `require` 가 없는데, 안에 들어간 의존성 중에는 CJS 코드가 남아
+// `require("child_process")` 처럼 동적 require 를 부른다. esbuild 의 `__require` 쉼은
+// 그때마다 `Dynamic require of "..." is not supported` 를 던지므로, 번들 맨 앞에서
+// 이 파일 기준의 require 를 만들어 준다. (Worker 번들은 이 배너를 쓰지 않는다 — workerd
+// 에는 `node:module` 이 없다.)
+const NODE_REQUIRE_BANNER =
+	'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);';
+
 // 이전 빌드를 지우고 세 파일만 남긴다 — 패키지에 쓰지 않는 산출물이 섞이지 않게 한다.
 rmSync("dist", { recursive: true, force: true });
 mkdirSync("dist", { recursive: true });
@@ -36,7 +44,8 @@ await Promise.all([
 		outfile: "dist/node-server.mjs",
 		platform: "node",
 		target: "node22",
-		external: REMOTE
+		external: REMOTE,
+		banner: { js: NODE_REQUIRE_BANNER }
 	}),
 	// CLI: Node 내장 모듈만 쓴다.
 	build({
@@ -45,7 +54,8 @@ await Promise.all([
 		outfile: "dist/cli.mjs",
 		platform: "node",
 		target: "node22",
-		external: REMOTE
+		external: REMOTE,
+		banner: { js: NODE_REQUIRE_BANNER }
 	})
 ]);
 

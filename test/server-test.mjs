@@ -4,7 +4,8 @@
 //  - SQLite 모드: 대화 파일이 디스크에 생기고, 복원한 대화가 재시작 뒤에도 남는다.
 //  - HTTP 로 옮기기: A 에서 /_export → B 에 /_import → B 의 /threads 에 그 대화가 보인다.
 //  - 메모리 모드(npm run dev): 디스크에 아무것도 남기지 않고, 다시 띄우면 비어 있다.
-// 모델은 부르지 않는다 — 대화는 /_import 로 넣는다.
+//  - 번들 회귀: /run 이 모델을 부르는 자리에서 `Dynamic require of ...` 로 죽지 않는다.
+// 대화는 /_import 로 넣고, 모델을 부르는 것은 마지막 회귀 한 번뿐이다(가짜 열쇠라 400 으로 끝난다).
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -176,6 +177,47 @@ try {
 	const empty = await (await fetch(`${c.url}/threads`, { headers: auth })).json();
 	check("메모리 모드는 끄면 사라진다 (흔적 없음)", empty.threads.length === 0, JSON.stringify(empty));
 	await c.stop();
+
+	// ── 번들 회귀: 동적 require ─────────────────────────────────────────────
+	// dist/node-server.mjs 는 ESM 이라 `require` 가 없고, 번들 안의 CJS 의존성
+	// (google-auth-library)이 첫 모델 호출에서 `require("child_process")` 를 부른다.
+	// scripts/build.mjs 의 createRequire 배너가 빠지면 그 자리에서
+	// `Dynamic require of "child_process" is not supported` 가 RUN_ERROR 로 온다.
+	// 열쇠는 가짜라 모델 호출 자체는 실패한다 — 실패의 종류만 본다.
+	const dataD = join(base, "d");
+	const d = start(dataD, "memory");
+	check("번들 회귀용 서버가 뜬다", await d.ready(), d.output().slice(0, 400));
+	let runStream = "";
+	let runCut = "";
+	try {
+		const runResponse = await fetch(`${d.url}/run`, {
+			method: "POST",
+			headers: json,
+			body: JSON.stringify({
+				threadId: "bundle-regression",
+				runId: "bundle-regression-1",
+				messages: [{ id: "bundle-regression-1", role: "user", content: "안녕" }]
+			}),
+			signal: AbortSignal.timeout(30000)
+		});
+		const reader = runResponse.body.getReader();
+		const decoder = new TextDecoder();
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			runStream += decoder.decode(value, { stream: true });
+		}
+	} catch (error) {
+		// 스트림을 끝까지 못 읽어도(모델 응답이 늦거나 망이 없어도) 지금까지 온 줄로 판단한다.
+		runCut = error instanceof Error ? error.name : String(error);
+	}
+	check("POST /run 이 스트림을 연다", runStream.includes("RUN_STARTED"), runCut === "" ? runStream.slice(0, 300) : `${runCut} — ${runStream.slice(0, 300)}`);
+	check(
+		"POST /run 이 동적 require 로 죽지 않는다",
+		!runStream.includes("Dynamic require of"),
+		`Dynamic require of ${runStream.match(/Dynamic require of \\?"([^"\\]*)/)?.[1] ?? "?"}`
+	);
+	await d.stop();
 } catch (error) {
 	console.error("예외:", error);
 	failures.push(`예외: ${error instanceof Error ? error.message : String(error)}`);
