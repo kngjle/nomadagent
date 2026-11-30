@@ -23,7 +23,7 @@ import { PiHarness, type PiSession } from "agents/harness/pi";
 import { Lifecycle } from "agents/lifecycle";
 import { createAI } from "agents/models/pi-ai";
 import {
-	Agent,
+	Agent as CoreAgent,
 	type AgentSession,
 	type AgentSessions,
 	type AgentThreads,
@@ -41,7 +41,7 @@ export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
 	AI: Ai;
 	/** The one Durable Object that hosts the agent: every conversation lives in it. */
-	ASSISTANT: DurableObjectNamespace<Assistant>;
+	AGENT: DurableObjectNamespace<Agent>;
 	/**
 	 * The bearer token the agent's routes require, set as a Worker secret so the
 	 * deployment is the owner's alone. Left unset (local dev, a preview) the
@@ -64,14 +64,14 @@ const MODELS: readonly ModelInfo[] = WORKERS_AI_MODELS;
  * to it, whatever its `sessionId`: the object keeps all of the agent's
  * conversations in its own SQLite.
  */
-const AGENT = "assistant";
+const INSTANCE = "agent";
 
 /**
  * What this Worker calls on the object, as RPC. Spelled out rather than taken
- * from `Assistant` itself: a stub expands every member of the class, and a
+ * from `Agent` itself: a stub expands every member of the class, and a
  * snapshot's records nest deeply enough to exhaust the compiler there.
  */
-interface AssistantRpc {
+interface AgentRpc {
 	ask(prompt: string, sessionId: string | null, model: string | null): Promise<AskResult | AskRefusal>;
 	listSessions(): Promise<SessionInfo[]>;
 	mcpState(): Promise<McpState>;
@@ -85,8 +85,8 @@ interface AssistantRpc {
 }
 
 /** The one Durable Object that hosts the agent, for a route that needs its RPC. */
-function agentFor(env: Env): AssistantRpc {
-	return env.ASSISTANT.get(env.ASSISTANT.idFromName(AGENT)) as unknown as AssistantRpc;
+function agentFor(env: Env): AgentRpc {
+	return env.AGENT.get(env.AGENT.idFromName(INSTANCE)) as unknown as AgentRpc;
 }
 
 export default {
@@ -141,7 +141,7 @@ function workerApi(env: Env): AgentApi {
  * transcript, inbox, tasks and documents in this object's SQLite, and the
  * Lifecycle wakes it when work is due after an eviction.
  */
-export class Assistant extends DurableObject<Env> {
+export class Agent extends DurableObject<Env> {
 	ai = createAI({ binding: this.env.AI });
 	// One registry per object: pi keeps every Harness subscribed to it until close.
 	registry = createRegistry();
@@ -178,7 +178,7 @@ export class Assistant extends DurableObject<Env> {
 	mcp = new Mcp(new SqlMcpStore(this.ctx.storage.sql), this.registry);
 
 	/** The runtime-independent agent: sessions, model choice, AG-UI runs. */
-	agent = new Agent({
+	agent = new CoreAgent({
 		sessions: new HarnessSessions(this.harness),
 		threads: this.threads,
 		models: MODELS,
@@ -301,7 +301,7 @@ class HarnessSessions implements AgentSessions {
 	}
 }
 
-/** One pi conversation in the object, as `Agent` uses it. */
+/** One pi conversation in the object, as the core `Agent` uses it. */
 class HarnessSession implements AgentSession {
 	readonly id: string;
 	private readonly harness: PiHarness;

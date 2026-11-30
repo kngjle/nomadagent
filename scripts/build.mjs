@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 세 개의 fat 번들 — 설치본은 이 파일들만으로 돈다.
 //
-//   dist/cf-worker.mjs    `src/runtimes/cf-worker.ts` — Cloudflare Worker 와 `Assistant` Durable Object
+//   dist/cf-worker.mjs    `src/runtimes/cf-worker.ts` — Cloudflare Worker 와 `Agent` Durable Object
 //   dist/node-server.mjs  `src/runtimes/node-server.ts` — 일반 서버·Cloud Run 이 실행하는 에이전트 (SQLite·Firestore·memory)
 //   dist/cli.mjs          `src/cli/index.ts` — `ownagent`(npx ownagent) CLI
 //

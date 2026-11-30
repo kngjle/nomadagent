@@ -2,7 +2,7 @@
  * `cf`: Cloudflare Workers + Durable Objects.
  *
  * What goes up is one prebuilt bundle (`dist/cf-worker.mjs` — the Worker and
- * the `Assistant` Durable Object, no install on the target) beside a generated
+ * the `Agent` Durable Object, no install on the target) beside a generated
  * `wrangler.jsonc` that binds Workers AI and the object's SQLite. The agent's
  * conversations live in that object's SQLite, so upgrading the bundle keeps
  * them and deleting the Worker deletes them.
@@ -44,9 +44,9 @@ function wranglerConfig(name: string): string {
 	"compatibility_flags": ["nodejs_compat"],
 	"ai": { "binding": "AI" },
 	"durable_objects": {
-		"bindings": [{ "name": "ASSISTANT", "class_name": "Assistant" }]
+		"bindings": [{ "name": "AGENT", "class_name": "Agent" }]
 	},
-	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Assistant"] }],
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Agent"] }],
 	"observability": { "enabled": true }
 }
 `;

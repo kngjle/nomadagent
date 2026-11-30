@@ -161,7 +161,7 @@ retry or remove either side by hand.
 
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
-| `cf` | Cloudflare Worker + `Assistant` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
+| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
 | `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service, and the database with `--delete-data` |
 | `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | A SQLite file under that folder | Stops the process and removes the folder |
 
