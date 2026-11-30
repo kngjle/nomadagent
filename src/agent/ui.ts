@@ -1,12 +1,26 @@
 /**
- * The mobile web chat at `GET /`: one HTML page, no build step, no CDN. The
- * owner opens the agent's URL, enters `AUTH_TOKEN` once, and talks to it; the
- * page keeps the token in this browser's `localStorage`.
+ * The web chat at `GET /`: one HTML page, no build step, no CDN, styled like a
+ * ChatGPT conversation. The owner opens the agent's URL, enters `AUTH_TOKEN`
+ * once, and talks to it; the page keeps the token in this browser's
+ * `localStorage`.
+ *
+ * Layout: a collapsible left sidebar of conversations with `New chat`, `MCP`
+ * and `Token` at its foot, a slim header with the agent's name and the model
+ * picker, a centered 760px conversation column, and a centered composer. Below
+ * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
+ * insets of a notched phone. Light and dark follow the system.
+ *
+ * Answers are rendered as escaped markdown — headings, emphasis, inline and
+ * fenced code (with a copy button per block), lists, quotes, tables and
+ * http(s) links — so nothing a model writes can inject markup. While a run
+ * streams the send button becomes Stop and aborts the stream; Enter sends,
+ * Shift+Enter breaks the line, and a composing IME (Korean, Japanese, Chinese)
+ * never sends on the Enter that commits its composition.
  *
  * It speaks the same AG-UI 1.0 `POST /run` the API does, and reads the whole
  * event set: a run's `data:` lines are parsed off the response stream and each
  * family is applied as it arrives — the thinking process into a collapsible
- * `Thinking` block, the answer into the bubble, tool calls and results into
+ * `Thinking` block, the answer into the transcript, tool calls and results into
  * their own blocks, and snapshots, state deltas, activity, subagent and custom
  * events without breaking the stream. Kept to plain HTML/CSS/JS so the page
  * stays small and the worker bundle barely moves.
@@ -22,121 +36,278 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#212121" media="(prefers-color-scheme: dark)">
 <title>__NAME__</title>
 <style>
-:root{--bg:#fff;--fg:#111;--dim:#6b7280;--line:#e5e7eb;--me:#2563eb;--ai:#f3f4f6;--err:#dc2626}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e5e7eb;--dim:#9ca3af;--line:#262b33;--me:#2563eb;--ai:#1b1f26;--err:#f87171}}
+:root{
+ --bg:#ffffff;--panel:#f9f9f9;--fg:#0d0d0d;--dim:#6b6b6b;--line:#e6e6e6;--hover:#ececec;
+ --bubble:#f4f4f4;--accent:#0d0d0d;--accent-fg:#ffffff;--code:#f7f7f7;--inline:#f0f0f0;
+ --link:#2563eb;--err:#b91c1c;--shadow:0 2px 12px rgba(0,0,0,.07);
+ --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+ --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+}
+@media (prefers-color-scheme:dark){
+:root{
+ --bg:#212121;--panel:#171717;--fg:#ececec;--dim:#a8a8a8;--line:#333333;--hover:#2a2a2a;
+ --bubble:#2f2f2f;--accent:#ffffff;--accent-fg:#0d0d0d;--code:#171717;--inline:#2f2f2f;
+ --link:#7aa7ff;--err:#f87171;--shadow:0 2px 12px rgba(0,0,0,.4);
+}
+}
 *{box-sizing:border-box}
-html,body{margin:0;height:100%}
-body{display:flex;flex-direction:column;height:100dvh;background:var(--bg);color:var(--fg);
- font:15px/1.5 -apple-system,system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif}
-header,form{flex:none;display:flex;gap:8px;align-items:center;border-color:var(--line)}
-header{padding:8px 12px;padding-top:calc(8px + env(safe-area-inset-top));border-bottom:1px solid var(--line);flex-wrap:wrap}
-h1{margin:0;font-size:16px;font-weight:700}
-select,input,button{font-size:16px;font-family:inherit;color:inherit;background:var(--bg);
- border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-width:0}
-select{flex:1;text-overflow:ellipsis}
-/* The model picker is a small chip: it rides the header row when there is room
-   and drops to a line of its own, right-aligned, on a narrow phone. */
-#model{flex:0 0 auto;max-width:60%;margin-left:auto;font-size:13px;padding:6px 8px}
-button{cursor:pointer}
-button:disabled{opacity:.5;cursor:default}
-#lock{flex:none;padding:8px 9px;line-height:1}
-#mcp-open{flex:none;padding:8px 9px;line-height:1}
-/* The MCP drawer: switch registered servers on and off, add, reconnect, delete. */
-#mcp-sheet{position:fixed;inset:0;display:none;align-items:flex-end;justify-content:center;
- padding:16px;background:rgba(0,0,0,.45);z-index:8}
-#mcp-sheet.on{display:flex}
-#mcp-sheet .sheet{width:100%;max-width:560px;max-height:86dvh;overflow:auto;padding:12px 14px;
- padding-bottom:calc(14px + env(safe-area-inset-bottom));background:var(--bg);border:1px solid var(--line);
- border-radius:14px;display:flex;flex-direction:column;gap:10px}
-#mcp-sheet .sheet>header{display:flex;align-items:center;gap:8px}
-#mcp-sheet .sheet>header strong{flex:1;font-size:16px}
-#mcp-sheet .row{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line)}
-#mcp-sheet .row:first-child{border-top:0}
-#mcp-sheet .row .grow{flex:1;min-width:0}
-#mcp-sheet .row b{font-size:14px}
-#mcp-sheet .row p{margin:2px 0 0;font-size:12px;color:var(--dim);word-break:break-word;white-space:pre-wrap}
-#mcp-sheet .row input[type=checkbox]{flex:none;width:20px;height:20px;margin:2px 0 0}
-#mcp-sheet .row button{flex:none;padding:6px 8px;font-size:13px;border-radius:8px}
-#mcp-sheet form{display:flex;flex-direction:column;gap:6px;border:0;padding:0}
-#log{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px;
- overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
-.msg{max-width:86%;padding:8px 12px;border-radius:14px;white-space:pre-wrap;word-break:break-word}
-.me{align-self:flex-end;background:var(--me);color:#fff;border-bottom-right-radius:4px}
-.ai{align-self:flex-start;background:var(--ai);border-bottom-left-radius:4px}
-.run{display:flex;flex-direction:column;gap:6px;max-width:88%}
-.note{align-self:center;margin:4px 0;color:var(--dim);font-size:13px;text-align:center}
-.err{color:var(--err)}
-.status{font-size:12px;color:var(--dim)}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 var(--sans);
+ -webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent}
+#app{display:flex;height:100dvh;overflow:hidden}
+button{font:inherit;color:inherit}
+
+/* ── Sidebar ─────────────────────────────────────────────────────────── */
+#sidebar{flex:none;width:260px;background:var(--panel);border-right:1px solid var(--line);
+ display:flex;flex-direction:column;gap:6px;padding:10px 8px;z-index:30;
+ padding-top:calc(10px + env(safe-area-inset-top));
+ padding-bottom:calc(10px + env(safe-area-inset-bottom))}
+.sb-top{display:flex;gap:6px;align-items:center}
+.new-chat{flex:1;display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;
+ border:0;background:transparent;cursor:pointer;font-size:14px;font-weight:500;text-align:left}
+.new-chat:hover{background:var(--hover)}
+.new-chat .plus{font-size:16px;line-height:1;color:var(--dim)}
+.icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;
+ border:0;border-radius:8px;background:transparent;cursor:pointer;font-size:16px;color:var(--dim)}
+.icon:hover{background:var(--hover);color:var(--fg)}
+#sb-close{display:none}
+.sb-label{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;
+ color:var(--dim);padding:10px 10px 2px}
+.threads{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:2px;
+ overscroll-behavior:contain;margin:0 -2px;padding:0 2px}
+.thread-item{display:block;width:100%;text-align:left;border:0;background:transparent;cursor:pointer;
+ border-radius:10px;padding:8px 10px;overflow:hidden}
+.thread-item:hover{background:var(--hover)}
+.thread-item.active{background:var(--hover)}
+.thread-item .t-label{display:block;font-size:13.5px;line-height:1.4;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis;color:var(--fg)}
+.thread-item .t-meta{display:block;font-size:11px;color:var(--dim);margin-top:2px}
+.sb-empty{color:var(--dim);font-size:13px;padding:8px 10px;margin:0}
+.sb-foot{flex:none;display:flex;gap:6px;border-top:1px solid var(--line);padding-top:8px}
+.sb-btn{flex:1;padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:transparent;
+ cursor:pointer;font-size:12.5px;color:var(--dim)}
+.sb-btn:hover{background:var(--hover);color:var(--fg)}
+#scrim{position:fixed;inset:0;background:rgba(0,0,0,.45);opacity:0;pointer-events:none;
+ transition:opacity .2s ease;z-index:25}
+
+/* ── Main column ─────────────────────────────────────────────────────── */
+#main{flex:1;min-width:0;display:flex;flex-direction:column;height:100dvh}
+#topbar{flex:none;display:flex;align-items:center;gap:10px;padding:0 12px;
+ height:calc(52px + env(safe-area-inset-top));padding-top:env(safe-area-inset-top)}
+#topbar h1{flex:1;min-width:0;margin:0;font-size:15px;font-weight:600;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis}
+#model{flex:none;max-width:46vw;font-size:13px;color:var(--dim);background:transparent;
+ border:1px solid var(--line);border-radius:8px;padding:5px 7px;cursor:pointer}
+#model:hover{color:var(--fg)}
+#log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+.column{max-width:760px;margin:0 auto;padding:16px 16px 28px;display:flex;flex-direction:column;
+ gap:22px;min-height:100%}
+#welcome{margin:auto;text-align:center;padding:32px 8px 48px;max-width:520px}
+#welcome .mark{font-size:28px;color:var(--dim);margin-bottom:14px}
+#welcome h2{margin:0 0 8px;font-size:26px;font-weight:600;letter-spacing:-.01em}
+#welcome p{margin:0;color:var(--dim);font-size:14.5px}
+
+/* ── Turns ───────────────────────────────────────────────────────────── */
+.turn{display:flex;flex-direction:column;min-width:0}
+.turn.user{align-items:flex-end}
+.bubble{max-width:82%;background:var(--bubble);padding:10px 16px;border-radius:20px;
+ white-space:pre-wrap;word-break:break-word;font-size:15px}
+.turn.ai{align-items:stretch}
+.content{min-width:0;display:flex;flex-direction:column;gap:10px}
+.status{font-size:13px;color:var(--dim);display:flex;align-items:center;gap:7px}
 .status:empty{display:none}
-.answer{white-space:pre-wrap;word-break:break-word}
-.meta{font-size:12px;color:var(--dim)}
-/* Collapsible detail blocks: the thinking process, tool calls, activities and
-   the session history have the same shape, so one rule styles them all. */
-.reason,.tool,.act,.hist{border:1px solid var(--line);border-radius:10px;padding:4px 8px;
- font-size:13px;color:var(--dim);max-width:100%}
-.reason summary,.tool summary,.act summary,.hist summary{cursor:pointer;color:var(--dim)}
-.reason-body,.tool-args,.tool-result,.act-body,.hist-body{margin-top:4px;color:var(--fg);
- white-space:pre-wrap;word-break:break-word}
-.tool-result{color:var(--dim)}
-.hist-row{color:var(--fg);white-space:pre-wrap;word-break:break-word}
-form{padding:8px 12px;padding-bottom:calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
-#text{flex:1;border-radius:20px;padding:10px 14px}
-#send{flex:none;border-radius:20px;padding:10px 14px;font-weight:600}
-#auth{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
- padding:16px;background:rgba(0,0,0,.45);z-index:9}
-#auth.on{display:flex}
-#auth form{flex-direction:column;align-items:stretch;width:100%;max-width:320px;padding:16px;
- background:var(--bg);border:1px solid var(--line);border-radius:14px}
-#auth strong{font-size:15px}
-#auth p{margin:0;font-size:13px;color:var(--dim)}
+.status.busy::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;
+ animation:pulse 1.1s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
+.note{font-size:13px;color:var(--dim);margin:0}
+.meta{font-size:12px;color:var(--dim);margin:0}
+.err{color:var(--err)}
+.msg-actions{display:flex;gap:6px;margin-top:-2px}
+.ghost-btn{border:0;background:transparent;color:var(--dim);font-size:12px;padding:3px 7px;
+ border-radius:7px;cursor:pointer}
+.ghost-btn:hover{background:var(--hover);color:var(--fg)}
+.ghost-btn:disabled{opacity:.6;cursor:default}
+
+/* ── Markdown ────────────────────────────────────────────────────────── */
+.answer{word-break:break-word;overflow-wrap:anywhere;font-size:15px;line-height:1.7}
+.answer>:first-child{margin-top:0}
+.answer>:last-child{margin-bottom:0}
+.answer p{margin:0 0 13px}
+.answer h1,.answer h2,.answer h3{margin:22px 0 9px;line-height:1.3;font-weight:650;letter-spacing:-.01em}
+.answer h1{font-size:1.35em}
+.answer h2{font-size:1.18em}
+.answer h3{font-size:1.04em}
+.answer ul,.answer ol{margin:0 0 13px;padding-left:23px}
+.answer li{margin:3px 0}
+.answer li>ul,.answer li>ol{margin:4px 0}
+.answer blockquote{margin:0 0 13px;padding:2px 0 2px 14px;border-left:3px solid var(--line);color:var(--dim)}
+.answer hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+.answer a{color:var(--link);text-decoration:none}
+.answer a:hover{text-decoration:underline}
+.answer code{background:var(--inline);padding:2px 5px;border-radius:5px;font-family:var(--mono);font-size:.86em}
+.answer .code{margin:2px 0 14px;background:var(--code);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.code-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px 5px 12px;
+ border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+.code-lang{font-family:var(--mono);letter-spacing:.02em}
+.code pre{margin:0;padding:12px 14px;overflow-x:auto}
+.answer .code code{display:block;background:none;padding:0;border-radius:0;font-size:12.5px;line-height:1.55;white-space:pre;min-width:0}
+.table-wrap{overflow-x:auto;margin:0 0 14px}
+.answer table{border-collapse:collapse;font-size:14px}
+.answer th,.answer td{border:1px solid var(--line);padding:6px 11px;text-align:left;vertical-align:top}
+.answer th{background:var(--panel);font-weight:600}
+
+/* Collapsible detail blocks: thinking, tool calls, activities and history
+   share one shape and one rule set — a quiet line that opens in place. */
+details.reason,details.tool,details.act,details.hist{border:0;border-radius:10px;
+ padding:5px 8px;margin:0 -8px;font-size:13px;color:var(--dim)}
+details.reason:hover,details.tool:hover,details.act:hover,details.hist:hover{background:var(--hover)}
+details[open]{background:transparent}
+details.reason>summary,details.tool>summary,details.act>summary,details.hist>summary{
+ cursor:pointer;list-style:none;display:flex;align-items:center;gap:7px;color:var(--dim);
+ font-size:13px;user-select:none;min-width:0}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"\\25B8";font-size:10px;flex:none;transition:transform .15s ease}
+details[open]>summary::before{transform:rotate(90deg)}
+details[open]>summary{margin-bottom:8px}
+.reason-body,.act-body,.tool-args,.tool-result,.hist-body{color:var(--fg);white-space:pre-wrap;
+ word-break:break-word;font-size:13px}
+.reason-body{color:var(--dim);line-height:1.65;padding-right:4px}
+.tool-args,.tool-result{font-family:var(--mono);font-size:12px;color:var(--dim);max-height:260px;
+ overflow:auto;background:var(--code);border:1px solid var(--line);border-radius:8px;
+ padding:8px 10px;margin-top:6px}
+.hist-row{padding:4px 0;border-top:1px solid var(--line)}
+.hist-row:first-child{border-top:0}
+.hist-row .role{color:var(--dim);font-size:12px}
+
+/* ── Composer ────────────────────────────────────────────────────────── */
+.composer-wrap{flex:none;padding:6px 12px calc(8px + env(safe-area-inset-bottom))}
+.composer{max-width:760px;margin:0 auto;display:flex;align-items:flex-end;gap:8px;
+ border:1px solid var(--line);border-radius:26px;background:var(--bg);box-shadow:var(--shadow);
+ padding:6px 6px 6px 16px}
+#text{flex:1;min-width:0;border:0;outline:0;background:transparent;color:inherit;font:inherit;
+ resize:none;padding:8px 0;max-height:200px;line-height:1.5;overflow-y:auto;display:block}
+#send{flex:none;width:36px;height:36px;border-radius:50%;border:0;background:var(--accent);
+ color:var(--accent-fg);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;
+ transition:opacity .15s ease}
+#send:disabled{opacity:.35;cursor:default}
+.hint{max-width:760px;margin:6px auto 0;text-align:center;font-size:11px;color:var(--dim)}
+
+/* ── Sheets and dialogs ──────────────────────────────────────────────── */
+.sheet{position:fixed;inset:0;display:none;align-items:flex-end;justify-content:center;padding:16px;
+ background:rgba(0,0,0,.5);z-index:40}
+.sheet.on{display:flex}
+.card{width:100%;max-width:560px;max-height:86dvh;overflow:auto;background:var(--bg);
+ border:1px solid var(--line);border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.card-head{display:flex;align-items:center;gap:8px}
+.card-head strong{flex:1;font-size:16px}
+.stack{display:flex;flex-direction:column;gap:8px;margin:0}
+.stack input{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:transparent;
+ font:inherit;font-size:14px;min-width:0}
+.stack input:focus{outline:2px solid var(--line)}
+.primary{border:0;border-radius:10px;padding:10px 12px;background:var(--accent);color:var(--accent-fg);
+ font-weight:600;cursor:pointer}
+.mcp-list{display:flex;flex-direction:column}
+.mcp-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line)}
+.mcp-row:first-child{border-top:0}
+.mcp-row .grow{flex:1;min-width:0}
+.mcp-row b{font-size:14px}
+.mcp-row p{margin:2px 0 0;font-size:12px;color:var(--dim);word-break:break-word;white-space:pre-wrap}
+.mcp-row input[type=checkbox]{flex:none;width:18px;height:18px;margin:3px 0 0;accent-color:var(--fg)}
+.mcp-row .actions{flex:none;display:flex;gap:6px}
+#auth .card{max-width:340px}
+#auth strong{font-size:16px}
+
+/* ── Responsive ──────────────────────────────────────────────────────── */
+@media (max-width:767px){
+ #sidebar{position:fixed;top:0;bottom:0;left:0;width:280px;max-width:86vw;
+  transform:translateX(-100%);transition:transform .22s ease;box-shadow:0 0 24px rgba(0,0,0,.28)}
+ body.sb-open #sidebar{transform:none}
+ body.sb-open #scrim{opacity:1;pointer-events:auto}
+ #sb-close{display:inline-flex}
+ .column{padding:12px 14px 24px}
+ #welcome h2{font-size:23px}
+ .hint{display:none}
+}
+@media (min-width:768px){
+ #scrim{display:none}
+ body.sb-collapsed #sidebar{display:none}
+ .sheet{align-items:center}
+}
 </style>
 </head>
 <body>
-<header>
- <h1>__NAME__</h1>
- <select id="threads" aria-label="Select thread"><option value="">New conversation</option></select>
- <button id="new" type="button" title="New conversation">+ New</button>
- <button id="lock" type="button" title="Clear the token and enter it again" aria-label="Token">🔒</button>
- <button id="mcp-open" type="button" title="MCP servers" aria-label="MCP">⚙</button>
- <select id="model" aria-label="Select model"></select>
-</header>
-<div id="log" role="log" aria-live="polite"></div>
-<form id="form">
- <input id="text" autocomplete="off" autocapitalize="sentences" enterkeyhint="send" placeholder="Message">
- <button id="send" type="submit">Send</button>
-</form>
-<div id="mcp-sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
- <div class="sheet">
-  <header><strong id="mcp-title">MCP servers</strong><button id="mcp-close" type="button">Close</button></header>
-  <section>
-   <div id="mcp-list"></div>
-   <form id="mcp-form">
-    <input id="mcp-name" placeholder="Name (optional)" autocomplete="off">
-    <input id="mcp-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url">
-    <input id="mcp-headers" placeholder='Headers JSON (optional), e.g. {"Authorization":"Bearer ..."}' autocapitalize="off" autocomplete="off">
-    <button type="submit">Add MCP</button>
+<div id="app">
+ <aside id="sidebar" aria-label="Conversations">
+  <div class="sb-top">
+   <button id="new" type="button" class="new-chat"><span class="plus">+</span> New chat</button>
+   <button id="sb-close" type="button" class="icon" aria-label="Close sidebar">&#10005;</button>
+  </div>
+  <div class="sb-label">Chats</div>
+  <nav id="thread-list" class="threads" aria-label="Chats"></nav>
+  <div class="sb-foot">
+   <button id="mcp-open" type="button" class="sb-btn">MCP</button>
+   <button id="lock" type="button" class="sb-btn" title="Clear the token and enter it again">Token</button>
+  </div>
+ </aside>
+ <div id="scrim" aria-hidden="true"></div>
+ <main id="main">
+  <header id="topbar">
+   <button id="sb-toggle" type="button" class="icon" aria-label="Toggle sidebar" title="Toggle sidebar">&#9776;</button>
+   <h1>__NAME__</h1>
+   <select id="model" aria-label="Select model"></select>
+  </header>
+  <div id="log" role="log" aria-live="polite">
+   <div class="column" id="column">
+    <div id="welcome">
+     <div class="mark">&#10022;</div>
+     <h2>What can I help with?</h2>
+     <p>Ask anything. Your agent keeps every conversation, and you can pick one up from the sidebar.</p>
+    </div>
+   </div>
+  </div>
+  <div class="composer-wrap">
+   <form id="form" class="composer">
+    <textarea id="text" rows="1" autocomplete="off" enterkeyhint="send" aria-label="Message" placeholder="Message __NAME__"></textarea>
+    <button id="send" type="button" aria-label="Send" title="Send"></button>
    </form>
-   <p class="meta">A server that needs auth takes an Authorization header in the headers JSON.</p>
-   <p id="mcp-msg" class="status"></p>
-  </section>
+   <p class="hint">Enter to send &#183; Shift+Enter for a new line</p>
+  </div>
+ </main>
+</div>
+<div id="mcp-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+ <div class="card">
+  <header class="card-head"><strong id="mcp-title">MCP servers</strong><button id="mcp-close" type="button" class="ghost-btn">Close</button></header>
+  <div id="mcp-list" class="mcp-list"></div>
+  <form id="mcp-form" class="stack">
+   <input id="mcp-name" placeholder="Name (optional)" autocomplete="off">
+   <input id="mcp-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url">
+   <input id="mcp-headers" placeholder='Headers JSON (optional), e.g. {"Authorization":"Bearer ..."}' autocapitalize="off" autocomplete="off">
+   <button type="submit" class="primary">Add MCP</button>
+  </form>
+  <p class="meta">A server that needs auth takes an Authorization header in the headers JSON.</p>
+  <p id="mcp-msg" class="status"></p>
   <p id="mcp-tools" class="meta"></p>
  </div>
 </div>
-<div id="auth" role="dialog" aria-modal="true" aria-labelledby="auth-title">
- <form id="auth-form">
-  <strong id="auth-title">Token</strong>
-  <p id="auth-note">This agent needs a token.</p>
+<div id="auth" class="sheet" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+ <form id="auth-form" class="card">
+  <strong id="auth-title">Connect</strong>
+  <p id="auth-note" class="meta">This agent needs a token.</p>
   <input id="token" type="password" autocomplete="current-password" placeholder="AUTH_TOKEN" enterkeyhint="go">
-  <button type="submit">Connect</button>
+  <button type="submit" class="primary">Connect</button>
  </form>
 </div>
 <script>
-var log=document.getElementById("log"),form=document.getElementById("form"),
+var column=document.getElementById("column"),logEl=document.getElementById("log"),
+    welcome=document.getElementById("welcome"),form=document.getElementById("form"),
     input=document.getElementById("text"),sendButton=document.getElementById("send"),
-    select=document.getElementById("threads"),newButton=document.getElementById("new"),
-    modelSelect=document.getElementById("model"),
+    modelSelect=document.getElementById("model"),threadList=document.getElementById("thread-list"),
+    newButton=document.getElementById("new"),sbToggle=document.getElementById("sb-toggle"),
+    sbClose=document.getElementById("sb-close"),scrim=document.getElementById("scrim"),
     lockButton=document.getElementById("lock"),authBox=document.getElementById("auth"),
     authForm=document.getElementById("auth-form"),tokenInput=document.getElementById("token"),
     authNote=document.getElementById("auth-note"),
@@ -145,10 +316,11 @@ var log=document.getElementById("log"),form=document.getElementById("form"),
     mcpForm=document.getElementById("mcp-form"),mcpName=document.getElementById("mcp-name"),
     mcpUrl=document.getElementById("mcp-url"),mcpHeaders=document.getElementById("mcp-headers"),
     mcpMessage=document.getElementById("mcp-msg"),mcpTools=document.getElementById("mcp-tools");
-var threadId=uuid(),messages=[],threads=[],busy=false,hint=null,pending=null;
-/* The AG-UI state document of this page: STATE_SNAPSHOT replaces it and each
-   STATE_DELTA applies RFC 6902 operations to it. */
-var state={};
+var threadId=uuid(),messages=[],threads=[],busy=false,pending=null,state={},controller=null,stick=true;
+var TICK=String.fromCharCode(96);
+var wide=window.matchMedia("(min-width: 768px)");
+var ARROW='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M12 5l-6 6M12 5l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+var SQUARE='<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>';
 
 /* The token lives in localStorage under "own_token" and rides on /threads and
    /run only; the page, the health check and the preflight need none. */
@@ -166,34 +338,259 @@ function headers(extra){
 }
 
 function uuid(){return crypto.randomUUID?crypto.randomUUID():"thr-"+Date.now()+"-"+Math.random().toString(36).slice(2)}
-function bottom(){log.scrollTop=log.scrollHeight}
-function bubble(role,text){var el=document.createElement("div");el.className="msg "+role;el.textContent=text;log.appendChild(el);bottom();return el}
-function note(text){var el=document.createElement("p");el.className="note";el.textContent=text;log.appendChild(el);bottom();return el}
-function busyNow(on){busy=on;sendButton.disabled=on;input.disabled=on;input.placeholder=on?"Answering…":"Message"}
+function nearBottom(){return logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight<120}
+function bottom(force){if(force||stick)logEl.scrollTop=logEl.scrollHeight}
+logEl.addEventListener("scroll",function(){stick=nearBottom()});
 
-/* One run's bubble: a column of blocks (status line, history, thinking, tools,
-   the answer, notes) that each event family fills in. */
-function panel(){
-  var el=document.createElement("div");el.className="msg ai run";log.appendChild(el);
-  var status=document.createElement("div");status.className="status";el.appendChild(status);
-  bottom();
-  return {el:el,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false};
+/* ── Copy ────────────────────────────────────────────────────────────── */
+function flash(button,label){
+  var original=button.getAttribute("data-label")||button.textContent;
+  button.setAttribute("data-label",original);
+  button.textContent=label;button.disabled=true;
+  setTimeout(function(){button.textContent=original;button.disabled=false},1400);
+}
+function fallbackCopy(text){
+  var area=document.createElement("textarea");
+  area.value=text;area.setAttribute("readonly","");
+  area.style.position="fixed";area.style.top="-1000px";area.style.opacity="0";
+  document.body.appendChild(area);area.select();
+  try{document.execCommand("copy")}catch(e){}
+  document.body.removeChild(area);
+}
+function copyText(text,button){
+  function done(){if(button)flash(button,"Copied")}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done,function(){fallbackCopy(text);done()});
+  }else{fallbackCopy(text);done()}
 }
 
+/* ── Markdown: escape first, then build only known tags ──────────────── */
+function esc(value){
+  return String(value==null?"":value).replace(/&/g,"&amp;").replace(/</g,"&lt;")
+    .replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+/* Emphasis, links and strikethrough over an already escaped segment. */
+function emph(text){
+  var s=text;
+  s=s.replace(/\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g,function(_,label,url){
+    return '<a href="'+url+'" target="_blank" rel="noopener noreferrer">'+label+"</a>";
+  });
+  s=s.replace(/(^|[\\s(])(https?:\\/\\/[^\\s<)]*[^\\s<).,;:!?])/g,function(_,pre,url){
+    return pre+'<a href="'+url+'" target="_blank" rel="noopener noreferrer">'+url+"</a>";
+  });
+  s=s.replace(/\\*\\*([^*\\n]+)\\*\\*/g,"<strong>$1</strong>");
+  s=s.replace(/(^|[^*])\\*([^*\\n]+)\\*/g,"$1<em>$2</em>");
+  s=s.replace(/\\b_([^_\\n]+)_\\b/g,"<em>$1</em>");
+  s=s.replace(/~~([^~\\n]+)~~/g,"<del>$1</del>");
+  return s;
+}
+function inlineMd(raw){
+  var text=String(raw==null?"":raw),html="",i=0;
+  while(i<text.length){
+    if(text.charAt(i)===TICK){
+      var closeAt=text.indexOf(TICK,i+1);
+      var lineEnd=text.indexOf("\\n",i+1);
+      if(closeAt>i+1&&(lineEnd<0||closeAt<lineEnd)){
+        html+="<code>"+esc(text.slice(i+1,closeAt))+"</code>";
+        i=closeAt+1;continue;
+      }
+    }
+    var next=text.indexOf(TICK,i);
+    var chunk=next<0?text.slice(i):text.slice(i,next);
+    if(!chunk){html+=emph(esc(text.charAt(i)));i+=1;continue}
+    html+=emph(esc(chunk));i+=chunk.length;
+  }
+  return html;
+}
+function codeBlock(lang,code){
+  return '<div class="code"><div class="code-head"><span class="code-lang">'+esc(lang||"code")+
+    '</span><button type="button" class="ghost-btn" data-copy>Copy</button></div>'+
+    "<pre><code>"+esc(code)+"</code></pre></div>";
+}
+/* A fence's opening line: its language for a run of three or more TICKs, and
+   null for a line that is not one. A bare fence opens or closes a block. */
+function fenceOf(line){
+  var t=String(line).replace(/^\\s+/,""),n=0;
+  while(t.charAt(n)===TICK)n++;
+  if(n<3)return null;
+  var rest=t.slice(n).trim();
+  if(rest&&!/^[A-Za-z0-9_+#.-]+$/.test(rest))return null;
+  return {lang:rest,closed:rest===""};
+}
+function cells(row){
+  var t=String(row).trim();
+  if(t.charAt(0)==="|")t=t.slice(1);
+  if(t.charAt(t.length-1)==="|")t=t.slice(0,-1);
+  return t.split("|").map(function(cell){return cell.trim()});
+}
+function isTableSep(row){
+  if(String(row).indexOf("|")<0)return false;
+  var parts=cells(row);
+  if(!parts.length)return false;
+  for(var i=0;i<parts.length;i++){if(!/^:?-{2,}:?$/.test(parts[i]))return false}
+  return true;
+}
+function blockStart(line){
+  if(fenceOf(line))return true;
+  return /^\\s{0,3}#{1,3}\\s+/.test(line)||/^\\s{0,3}>/.test(line)||
+    /^\\s*[-*+]\\s+/.test(line)||/^\\s*\\d+[.)]\\s+/.test(line)||
+    /^\\s{0,3}(-{3,}|\\*{3,}|_{3,})\\s*$/.test(line);
+}
+function md(raw){
+  var lines=String(raw==null?"":raw).replace(/\\r\\n?/g,"\\n").split("\\n");
+  var out="",i=0;
+  while(i<lines.length){
+    var line=lines[i];
+    if(/^\\s*$/.test(line)){i++;continue}
+    var fence=fenceOf(line);
+    if(fence){
+      var code=[];
+      i++;
+      while(i<lines.length){
+        var probe=fenceOf(lines[i]);
+        if(probe&&probe.closed)break;
+        code.push(lines[i]);i++;
+      }
+      if(i<lines.length)i++;
+      out+=codeBlock(fence.lang,code.join("\\n"));
+      continue;
+    }
+    var heading=/^\\s{0,3}(#{1,3})\\s+(.*)$/.exec(line);
+    if(heading){
+      var level=heading[1].length;
+      var title=heading[2].replace(/\\s+#+\\s*$/,"").trim();
+      out+="<h"+level+">"+inlineMd(title)+"</h"+level+">";
+      i++;continue;
+    }
+    if(/^\\s{0,3}(-{3,}|\\*{3,}|_{3,})\\s*$/.test(line)){out+="<hr>";i++;continue}
+    if(/^\\s{0,3}>/.test(line)){
+      var quote=[];
+      while(i<lines.length&&/^\\s{0,3}>/.test(lines[i])){
+        quote.push(lines[i].replace(/^\\s{0,3}>\\s?/,""));i++;
+      }
+      out+="<blockquote>"+md(quote.join("\\n"))+"</blockquote>";
+      continue;
+    }
+    if(line.indexOf("|")>=0&&i+1<lines.length&&isTableSep(lines[i+1])){
+      var head=cells(line);i+=2;
+      var rows="";
+      while(i<lines.length&&lines[i].indexOf("|")>=0&&!/^\\s*$/.test(lines[i])&&!blockStart(lines[i])){
+        rows+="<tr>"+cells(lines[i]).map(function(cell){return "<td>"+inlineMd(cell)+"</td>"}).join("")+"</tr>";
+        i++;
+      }
+      out+='<div class="table-wrap"><table><thead><tr>'+
+        head.map(function(cell){return "<th>"+inlineMd(cell)+"</th>"}).join("")+
+        "</tr></thead><tbody>"+rows+"</tbody></table></div>";
+      continue;
+    }
+    if(/^\\s*[-*+]\\s+/.test(line)){
+      var items=[];
+      while(i<lines.length&&/^\\s*[-*+]\\s+/.test(lines[i])){
+        items.push(lines[i].replace(/^\\s*[-*+]\\s+/,""));i++;
+      }
+      out+="<ul>"+items.map(function(item){return "<li>"+inlineMd(item)+"</li>"}).join("")+"</ul>";
+      continue;
+    }
+    if(/^\\s*\\d+[.)]\\s+/.test(line)){
+      var numbered=[];
+      while(i<lines.length&&/^\\s*\\d+[.)]\\s+/.test(lines[i])){
+        numbered.push(lines[i].replace(/^\\s*\\d+[.)]\\s+/,""));i++;
+      }
+      out+="<ol>"+numbered.map(function(item){return "<li>"+inlineMd(item)+"</li>"}).join("")+"</ol>";
+      continue;
+    }
+    var para=[];
+    while(i<lines.length&&!/^\\s*$/.test(lines[i])&&!blockStart(lines[i])&&
+      !(lines[i].indexOf("|")>=0&&i+1<lines.length&&isTableSep(lines[i+1]))){
+      para.push(lines[i]);i++;
+    }
+    out+="<p>"+inlineMd(para.join("\\n")).replace(/\\n/g,"<br>")+"</p>";
+  }
+  return out;
+}
+/* Copy buttons inside rendered markdown are delegated: the answer is redrawn
+   on every stream delta, so per-button listeners would be rebuilt each time. */
+column.addEventListener("click",function(e){
+  var target=e.target;
+  var button=target&&target.closest?target.closest("[data-copy]"):null;
+  if(!button)return;
+  var scope=button.closest?button.closest(".code"):null;
+  var code=scope?scope.querySelector("code"):null;
+  copyText(code?code.textContent:"",button);
+});
+
+/* ── Turns ───────────────────────────────────────────────────────────── */
+function userTurn(text){
+  welcome.hidden=true;
+  var turn=document.createElement("div");turn.className="turn user";
+  var bubble=document.createElement("div");bubble.className="bubble";bubble.textContent=text;
+  turn.appendChild(bubble);column.appendChild(turn);bottom(true);
+}
+function aiText(text){
+  welcome.hidden=true;
+  var turn=document.createElement("div");turn.className="turn ai";
+  var content=document.createElement("div");content.className="content";
+  var answer=document.createElement("div");answer.className="answer";answer.innerHTML=md(text);
+  content.appendChild(answer);turn.appendChild(content);column.appendChild(turn);bottom(true);
+}
+function columnNote(text){
+  var p=document.createElement("p");p.className="note";p.textContent=text;
+  column.appendChild(p);bottom(true);return p;
+}
+function setStatus(out,text){
+  out.status.textContent=text;
+  if(text)out.status.classList.add("busy");else out.status.classList.remove("busy");
+}
+
+/* One run's turn: a column of blocks (status line, history, thinking, tools,
+   the answers, notes) that each event family fills in. */
+function panel(){
+  welcome.hidden=true;
+  var turn=document.createElement("div");turn.className="turn ai";
+  var content=document.createElement("div");content.className="content";
+  turn.appendChild(content);column.appendChild(turn);
+  var status=document.createElement("div");status.className="status";content.appendChild(status);
+  bottom(true);
+  return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false};
+}
+function resetPanel(out){
+  out.content.textContent="";
+  out.status=document.createElement("div");out.status.className="status";out.content.appendChild(out.status);
+  out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;
+}
 function line(out,cls,text){
-  var el=document.createElement("div");el.className=cls;el.textContent=text;
-  out.el.appendChild(el);bottom();return el;
+  var el=document.createElement("div");el.className=cls;el.textContent=text||"";
+  out.content.appendChild(el);bottom();return el;
 }
 
 function answerBlock(out,id){
   id=id||"answer";
   var block=out.answers[id];
   if(!block){
-    var el=document.createElement("div");el.className="answer";
-    out.el.appendChild(el);bottom();
-    block=out.answers[id]={el:el,text:""};
+    var el=document.createElement("div");el.className="answer";el.setAttribute("data-message",id);
+    var actions=document.createElement("div");actions.className="msg-actions";actions.hidden=true;
+    var copy=document.createElement("button");copy.type="button";copy.className="ghost-btn";
+    copy.textContent="Copy";copy.setAttribute("aria-label","Copy answer");
+    actions.appendChild(copy);
+    out.content.appendChild(el);out.content.appendChild(actions);
+    block=out.answers[id]={el:el,actions:actions,copy:copy,text:"",raf:0};
+    copy.addEventListener("click",function(){copyText(block.text,copy)});
+    bottom();
   }
   return block;
+}
+/* Redraw a streaming answer at most once per frame. */
+function paint(block){
+  if(block.raf)return;
+  block.raf=requestAnimationFrame(function(){
+    block.raf=0;block.el.innerHTML=md(block.text);bottom();
+  });
+}
+function finishBlock(block){
+  if(block.raf){cancelAnimationFrame(block.raf);block.raf=0}
+  block.el.innerHTML=md(block.text);
+  block.actions.hidden=!block.text;
+  bottom();
 }
 
 function reasonBlock(out,id){
@@ -201,37 +598,37 @@ function reasonBlock(out,id){
   var block=out.reasons[id];
   if(!block){
     var box=document.createElement("details");box.className="reason";
-    var summary=document.createElement("summary");summary.textContent="Thinking…";box.appendChild(summary);
+    var summary=document.createElement("summary");summary.textContent="Thinking\\u2026";
+    box.appendChild(summary);
     var body=document.createElement("div");body.className="reason-body";box.appendChild(body);
-    out.el.appendChild(box);bottom();
-    block=out.reasons[id]={box:box,summary:summary,body:body,text:""};
+    out.content.appendChild(box);bottom();
+    block=out.reasons[id]={box:box,summary:summary,body:body,text:"",started:Date.now()};
   }
   return block;
 }
-
 function toolBlock(out,id,name){
   id=id||"tool";
   var block=out.tools[id];
   if(!block){
     var box=document.createElement("details");box.className="tool";
-    var summary=document.createElement("summary");
-    summary.textContent="🔧 "+(name||id);box.appendChild(summary);
-    var args=document.createElement("div");args.className="tool-args";box.appendChild(args);
-    var result=document.createElement("div");result.className="tool-result";box.appendChild(result);
-    out.el.appendChild(box);bottom();
+    var summary=document.createElement("summary");summary.textContent="Tool \\u00b7 "+(name||id);
+    box.appendChild(summary);
+    var args=document.createElement("div");args.className="tool-args";args.hidden=true;box.appendChild(args);
+    var result=document.createElement("div");result.className="tool-result";result.hidden=true;box.appendChild(result);
+    out.content.appendChild(box);bottom();
     block=out.tools[id]={box:box,summary:summary,args:args,result:result,text:"",name:name||id};
   }
   return block;
 }
-
 function activityBlock(out,id,type,content,replace){
   id=id||"activity";
   var block=out.acts[id];
   if(!block){
     var box=document.createElement("details");box.className="act";
-    var summary=document.createElement("summary");summary.textContent="Activity "+(type||"");box.appendChild(summary);
+    var summary=document.createElement("summary");summary.textContent="Activity"+(type?" \\u00b7 "+type:"");
+    box.appendChild(summary);
     var body=document.createElement("div");body.className="act-body";box.appendChild(body);
-    out.el.appendChild(box);bottom();
+    out.content.appendChild(box);bottom();
     block=out.acts[id]={box:box,summary:summary,body:body,type:type||"",content:undefined};
   }
   if(content!==undefined&&(replace!==false||block.content===undefined))block.content=content;
@@ -246,7 +643,7 @@ function history(out,list){
     var box=document.createElement("details");box.className="hist";
     var summary=document.createElement("summary");summary.textContent="History";box.appendChild(summary);
     var body=document.createElement("div");body.className="hist-body";box.appendChild(body);
-    out.el.appendChild(box);bottom();
+    out.content.appendChild(box);bottom();
     out.hist={box:box,summary:summary,body:body,rows:{}};
   }
   var rows=out.hist.rows;
@@ -255,25 +652,27 @@ function history(out,list){
     var id=String(m.id||uuid());
     var text=m.content===undefined||m.content===null?"":String(m.content);
     if(m.toolCalls&&m.toolCalls.length){
-      text+=(text?" ":"")+"🔧 "+m.toolCalls.map(function(c){
-        return c&&c.function&&c.function.name?c.function.name:"tool";
+      text+=(text?" ":"")+"\\u00b7 "+m.toolCalls.map(function(call){
+        return call&&call.function&&call.function.name?call.function.name:"tool";
       }).join(", ");
     }
-    var prefix=m.role==="user"?"You: ":m.role==="assistant"?"":m.role==="tool"?"Tool: ":(m.role||"")+": ";
+    var role=m.role==="user"?"You":m.role==="tool"?"Tool":m.role||"message";
     var row=rows[id];
     if(!row){
-      row=document.createElement("div");row.className="hist-row "+(m.role||"");
-      out.hist.body.appendChild(row);rows[id]=row;
+      var rowEl=document.createElement("div");rowEl.className="hist-row "+(m.role||"");
+      var label=document.createElement("span");label.className="role";label.textContent=role+": ";
+      var value=document.createElement("span");rowEl.appendChild(label);rowEl.appendChild(value);
+      out.hist.body.appendChild(rowEl);row=rows[id]={box:rowEl,value:value};
     }
-    row.textContent=prefix+text;
+    row.value.textContent=text;
   });
   out.hist.summary.textContent="History ("+Object.keys(rows).length+")";
 }
 
 /* RFC 6902's add/replace/remove over the paths a state delta uses. */
 function pointer(path){
-  return String(path||"").split("/").slice(1).map(function(p){
-    return p.replace(/~1/g,"/").replace(/~0/g,"~");
+  return String(path||"").split("/").slice(1).map(function(part){
+    return part.replace(/~1/g,"/").replace(/~0/g,"~");
   });
 }
 function patch(doc,ops){
@@ -308,7 +707,7 @@ function tokens(usage){
   if(typeof usage.output==="number")parts.push("out "+usage.output);
   if(typeof usage.reasoning==="number")parts.push("reasoning "+usage.reasoning);
   if(!parts.length&&typeof usage.total==="number")parts.push("total "+usage.total);
-  return parts.join(" · ");
+  return parts.join(" \\u00b7 ");
 }
 
 /* Apply one AG-UI 1.0 event. Unknown families are ignored, and every known
@@ -316,30 +715,31 @@ function tokens(usage){
 function event(ev,out){
   var type=ev&&ev.type;
   if(type==="RUN_STARTED"){
-    out.status.textContent="Starting…";
+    setStatus(out,"Working\\u2026");
   }else if(type==="STEP_STARTED"){
-    out.status.textContent="Running "+(ev.stepName||"step")+"…";
+    setStatus(out,"Running "+(ev.stepName||"step")+"\\u2026");
   }else if(type==="STEP_FINISHED"){
-    out.status.textContent="";
+    setStatus(out,"");
   }else if(type==="REASONING_START"){
     reasonBlock(out,ev.messageId);
   }else if(type==="REASONING_MESSAGE_START"){
-    var start=reasonBlock(out,ev.messageId);start.summary.textContent="Thinking…";
+    var start=reasonBlock(out,ev.messageId);start.summary.textContent="Thinking\\u2026";
   }else if(type==="REASONING_MESSAGE_CONTENT"){
     var reason=reasonBlock(out,ev.messageId);
     reason.text+=ev.delta||"";reason.body.textContent=reason.text;
-    reason.summary.textContent="Thinking…";bottom();
+    reason.summary.textContent="Thinking\\u2026";bottom();
   }else if(type==="REASONING_MESSAGE_CHUNK"){
     if(ev.delta){
       var chunk=reasonBlock(out,ev.messageId);
-      chunk.text+=ev.delta;chunk.body.textContent=chunk.text;bottom();
+      chunk.text+=ev.delta;chunk.body.textContent=chunk.text;
+      chunk.summary.textContent="Thinking\\u2026";bottom();
     }
   }else if(type==="REASONING_MESSAGE_END"){
     var ended=out.reasons[ev.messageId];
-    if(ended)ended.summary.textContent="Thinking";
+    if(ended)ended.summary.textContent="Thought for "+thoughtFor(ended)+"s";
   }else if(type==="REASONING_END"){
     var done=out.reasons[ev.messageId];
-    if(done){done.summary.textContent="Thinking";done.box.open=false}
+    if(done){done.summary.textContent="Thought for "+thoughtFor(done)+"s";done.box.open=false}
   }else if(type==="REASONING_ENCRYPTED_VALUE"){
     /* Encrypted reasoning is forwarded to the agent, never shown. */
   }else if(type==="TEXT_MESSAGE_START"){
@@ -347,29 +747,36 @@ function event(ev,out){
   }else if(type==="TEXT_MESSAGE_CONTENT"){
     var answer=answerBlock(out,ev.messageId);
     var delta=ev.delta||"";
-    answer.text+=delta;answer.el.textContent=answer.text;out.text+=delta;bottom();
+    answer.text+=delta;out.text+=delta;paint(answer);
   }else if(type==="TEXT_MESSAGE_CHUNK"){
     if(ev.delta){
       var streamed=answerBlock(out,ev.messageId);
-      streamed.text+=ev.delta;streamed.el.textContent=streamed.text;out.text+=ev.delta;bottom();
+      streamed.text+=ev.delta;out.text+=ev.delta;paint(streamed);
     }
   }else if(type==="TEXT_MESSAGE_END"){
-    /* The block stays; the next message gets its own. */
+    var finished=out.answers[ev.messageId];
+    if(finished)finishBlock(finished);
   }else if(type==="TOOL_CALL_START"){
     toolBlock(out,ev.toolCallId,ev.toolCallName);
   }else if(type==="TOOL_CALL_ARGS"){
     var call=toolBlock(out,ev.toolCallId);
-    call.text+=ev.delta||"";call.args.textContent=call.text;bottom();
+    call.text+=ev.delta||"";call.args.textContent=call.text;
+    call.args.hidden=!call.text;bottom();
   }else if(type==="TOOL_CALL_CHUNK"){
     var part=toolBlock(out,ev.toolCallId,ev.toolCallName);
-    if(ev.delta){part.text+=ev.delta;part.args.textContent=part.text;bottom()}
+    if(ev.delta){
+      part.text+=ev.delta;part.args.textContent=part.text;
+      part.args.hidden=!part.text;bottom();
+    }
   }else if(type==="TOOL_CALL_END"){
     var endedCall=out.tools[ev.toolCallId];
-    if(endedCall)endedCall.summary.textContent="🔧 "+endedCall.name+" (call ended)";
+    if(endedCall)endedCall.summary.textContent="Tool \\u00b7 "+endedCall.name+" \\u00b7 done";
   }else if(type==="TOOL_CALL_RESULT"){
     var result=toolBlock(out,ev.toolCallId);
-    result.result.textContent="Result: "+(ev.content===undefined?"":String(ev.content));
-    result.summary.textContent="🔧 "+result.name+" (result)";bottom();
+    result.result.textContent=ev.content===undefined?"":String(ev.content);
+    result.result.hidden=!result.result.textContent;
+    result.summary.textContent="Tool \\u00b7 "+result.name+" \\u00b7 result";
+    bottom();
   }else if(type==="STATE_SNAPSHOT"){
     state=ev.snapshot===undefined?{}:ev.snapshot;
   }else if(type==="STATE_DELTA"){
@@ -383,30 +790,38 @@ function event(ev,out){
     activity.content=patch(activity.content,ev.patch);
     activity.body.textContent=typeof activity.content==="string"?activity.content:JSON.stringify(activity.content);
   }else if(type==="SUBAGENT_STARTED"){
-    line(out,"meta","↳ Subagent "+(ev.name||"")+" started");
+    line(out,"meta","\\u21b3 Subagent "+(ev.name||"")+" started");
   }else if(type==="SUBAGENT_FINISHED"){
-    line(out,"meta","↳ Subagent "+(ev.subagentRunId||"")+" done");
+    line(out,"meta","\\u21b3 Subagent "+(ev.subagentRunId||"")+" done");
   }else if(type==="SUBAGENT_ERROR"){
-    line(out,"meta err","↳ Subagent error: "+(ev.message||ev.code||""));
+    line(out,"meta err","\\u21b3 Subagent error: "+(ev.message||ev.code||""));
   }else if(type==="RAW"){
-    line(out,"meta","RAW"+(ev.source?" · "+ev.source:""));
+    line(out,"meta","RAW"+(ev.source?" \\u00b7 "+ev.source:""));
   }else if(type==="CUSTOM"){
     line(out,"meta","CUSTOM "+(ev.name||""));
   }else if(type==="RUN_FINISHED"){
-    out.status.textContent="";
-    if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"meta","Waiting for input (interrupt)");
+    setStatus(out,"");
+    if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"note","Waiting for input (interrupt)");
     var usage=tokens(ev.usage);
     if(usage)line(out,"meta",usage);
   }else if(type==="RUN_ERROR"){
     out.failed=true;
-    var error=line(out,"answer err","⚠ "+(ev.message||ev.code||"Error"));
+    var error=line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
     error.className="answer err";
-    out.status.textContent="";
+    setStatus(out,"");
   }
 }
+function thoughtFor(block){
+  var seconds=Math.round((Date.now()-block.started)/1000);
+  return seconds<1?1:seconds;
+}
+/* Draw every answer of a run one last time and reveal its Copy button. */
+function settle(out){
+  Object.keys(out.answers).forEach(function(id){finishBlock(out.answers[id])});
+  setStatus(out,"");
+}
 
-/* Ask for the token and wait for it. Every request that needs it joins the one
-   prompt, so one entry (and one retry round) serves them all. */
+/* ── Token prompt ────────────────────────────────────────────────────── */
 function askToken(text){
   if(text)authNote.textContent=text;
   authBox.classList.add("on");
@@ -414,11 +829,10 @@ function askToken(text){
   tokenInput.focus();
   if(pending)return pending.promise;
   var resolve;
-  var promise=new Promise(function(r){resolve=r});
+  var promise=new Promise(function(settle){resolve=settle});
   pending={promise:promise,resolve:resolve};
   return promise;
 }
-
 authForm.addEventListener("submit",function(e){
   e.preventDefault();
   var value=tokenInput.value.trim();
@@ -431,16 +845,74 @@ authForm.addEventListener("submit",function(e){
   if(wait)wait.resolve(true);
   loadAll();
 });
-
+authBox.addEventListener("click",function(e){if(e.target===authBox&&!pending)authBox.classList.remove("on")});
 lockButton.addEventListener("click",function(){
   store.clear();
+  document.body.classList.remove("sb-open");
   askToken("Token cleared. Enter it again.");
 });
 
-function reset(text){
-  if(hint){hint.remove();hint=null}
-  log.textContent="";messages=[];state={};threadId=uuid();select.value="";
-  hint=note(text||"New conversation");
+/* ── Conversations ───────────────────────────────────────────────────── */
+function reset(){
+  Array.prototype.slice.call(column.children).forEach(function(node){
+    if(node!==welcome)column.removeChild(node);
+  });
+  welcome.hidden=false;
+  messages=[];state={};threadId=uuid();stick=true;
+  renderThreads();
+}
+function renderThreads(){
+  threadList.textContent="";
+  if(!threads.length){
+    var empty=document.createElement("p");empty.className="sb-empty";
+    empty.textContent="No conversations yet.";threadList.appendChild(empty);
+    return;
+  }
+  threads.slice().sort(function(a,b){return Number(b.id)-Number(a.id)}).forEach(function(info){
+    var item=document.createElement("button");item.type="button";item.className="thread-item";
+    if(info.id===threadId)item.classList.add("active");
+    var label=document.createElement("span");label.className="t-label";
+    var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
+    label.textContent=title||("Conversation #"+info.id);
+    var meta=document.createElement("span");meta.className="t-meta";
+    meta.textContent="#"+info.id+(info.busy?" \\u00b7 busy":"");
+    item.appendChild(label);item.appendChild(meta);
+    item.addEventListener("click",function(){open(info.id)});
+    threadList.appendChild(item);
+  });
+}
+function loadThreads(){
+  return fetch("/threads",{headers:headers()}).then(function(r){
+    if(r.status===401){
+      store.clear();
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadThreads);
+    }
+    if(!r.ok)return;
+    return r.json().then(function(data){
+      threads=data.threads||[];
+      renderThreads();
+    });
+  }).catch(function(){});
+}
+/* Pick an existing conversation: its pi session id becomes the threadId, so
+   the next run continues it. /threads only carries the last answer, so the
+   page shows that as context and lets the model's own history do the rest. */
+function open(id){
+  var info=threads.filter(function(item){return item.id===id})[0];
+  if(busy)stop();
+  reset();
+  threadId=id;
+  renderThreads();
+  if(info&&info.lastAnswer)aiText(info.lastAnswer);
+  columnNote("Continuing conversation #"+id+" \\u2014 the agent keeps the earlier messages.");
+  if(!wide.matches)document.body.classList.remove("sb-open");
+  input.focus();
+}
+function showWelcome(){
+  if(busy)stop();
+  reset();
+  if(!wide.matches)document.body.classList.remove("sb-open");
+  input.focus();
 }
 
 /* The model picker: GET /models fills it and the default model is selected
@@ -451,27 +923,25 @@ function loadModels(){
       store.clear();
       return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadModels);
     }
+    if(!r.ok)return;
     return r.json().then(function(data){
       var keep=modelSelect.value,list=data.models||[];
       modelSelect.textContent="";
-      list.forEach(function(m){
-        var o=document.createElement("option");o.value=m.id;o.textContent=m.label||m.id;
-        modelSelect.appendChild(o);
+      list.forEach(function(model){
+        var option=document.createElement("option");option.value=model.id;
+        option.textContent=model.label||model.id;modelSelect.appendChild(option);
       });
       modelSelect.value=keep||data.default||"";
     });
   }).catch(function(){});
 }
-
 function loadAll(){loadModels();loadThreads()}
 
-/* ---- The MCP drawer ---- */
+/* ── The MCP drawer ──────────────────────────────────────────────────── */
 function mcpMsg(text,error){
   mcpMessage.textContent=text||"";
   mcpMessage.className=error?"status err":"status";
 }
-
-/* A request that opens the token prompt on 401 and repeats itself once the token is in. */
 function api(method,path,body){
   var options={method:method,headers:headers(body?{"content-type":"application/json"}:{})};
   if(body)options.body=JSON.stringify(body);
@@ -486,59 +956,60 @@ function api(method,path,body){
     return r.json();
   });
 }
-
 function mcpButton(text,title,onClick){
-  var button=document.createElement("button");button.type="button";button.textContent=text;
+  var button=document.createElement("button");button.type="button";
+  button.className="ghost-btn";button.textContent=text;
   if(title)button.title=title;
   button.addEventListener("click",onClick);
   return button;
 }
-
-/* Draw the switchboard: one row per MCP server, and the tools it put in the registry. */
 function renderMcp(data){
   var servers=(data&&data.servers)||[];
   mcpBox.textContent="";
   if(!servers.length){
-    var empty=document.createElement("p");empty.className="meta";empty.textContent="No MCP servers registered.";
-    mcpBox.appendChild(empty);
+    var empty=document.createElement("p");empty.className="meta";
+    empty.textContent="No MCP servers registered.";mcpBox.appendChild(empty);
   }
-  servers.forEach(function(s){
-    var row=document.createElement("div");row.className="row";
-    var box=document.createElement("input");box.type="checkbox";box.checked=!!s.enabled;
-    box.setAttribute("aria-label",s.name+" enabled");
+  servers.forEach(function(server){
+    var row=document.createElement("div");row.className="mcp-row";
+    var box=document.createElement("input");box.type="checkbox";box.checked=!!server.enabled;
+    box.setAttribute("aria-label",server.name+" enabled");
     box.addEventListener("change",function(){
       box.disabled=true;mcpMsg("",false);
-      api("POST","/mcp/"+encodeURIComponent(s.id)+"/toggle",{enabled:box.checked}).then(renderMcp).catch(function(err){
+      api("POST","/mcp/"+encodeURIComponent(server.id)+"/toggle",{enabled:box.checked}).then(renderMcp).catch(function(err){
         box.checked=!box.checked;mcpMsg(err.message,true);
       }).then(function(){box.disabled=false});
     });
     var grow=document.createElement("div");grow.className="grow";
-    var title=document.createElement("b");title.textContent=s.name+" · "+s.status;grow.appendChild(title);
+    var title=document.createElement("b");title.textContent=server.name+" \\u00b7 "+server.status;
+    grow.appendChild(title);
     var detail=document.createElement("p");
-    detail.textContent=s.url+(s.error?"\\nError: "+s.error:"")+"\\nTools: "+(s.tools.length?s.tools.join(", "):"none");
+    detail.textContent=server.url+(server.error?"\\nError: "+server.error:"")+
+      "\\nTools: "+(server.tools.length?server.tools.join(", "):"none");
     grow.appendChild(detail);
-    var controls=document.createElement("div");controls.style.display="flex";controls.style.gap="6px";
-    controls.appendChild(mcpButton("↻","Reconnect",function(){
-      mcpMsg("Reconnecting…",false);
-      api("POST","/mcp/"+encodeURIComponent(s.id)+"/refresh",{}).then(function(next){
+    var controls=document.createElement("div");controls.className="actions";
+    controls.appendChild(mcpButton("\\u21bb","Reconnect",function(){
+      mcpMsg("Reconnecting\\u2026",false);
+      api("POST","/mcp/"+encodeURIComponent(server.id)+"/refresh",{}).then(function(next){
         mcpMsg("",false);renderMcp(next);
       }).catch(function(err){mcpMsg(err.message,true)});
     }));
     controls.appendChild(mcpButton("Delete","Delete this MCP server",function(){
-      if(!confirm("Delete the MCP server "+s.name+"?"))return;
-      api("DELETE","/mcp/"+encodeURIComponent(s.id)).then(renderMcp).catch(function(err){mcpMsg(err.message,true)});
+      if(!confirm("Delete the MCP server "+server.name+"?"))return;
+      api("DELETE","/mcp/"+encodeURIComponent(server.id)).then(renderMcp).catch(function(err){mcpMsg(err.message,true)});
     }));
     row.appendChild(box);row.appendChild(grow);row.appendChild(controls);mcpBox.appendChild(row);
   });
   mcpTools.textContent="Tools: "+(((data&&data.tools)||[]).join(", ")||"none");
 }
-
 function loadMcp(){
   mcpMsg("",false);
   api("GET","/mcp").then(renderMcp).catch(function(err){mcpMsg(err.message,true)});
 }
-
-mcpOpenButton.addEventListener("click",function(){mcpSheet.classList.add("on");loadMcp()});
+mcpOpenButton.addEventListener("click",function(){
+  document.body.classList.remove("sb-open");
+  mcpSheet.classList.add("on");loadMcp();
+});
 mcpCloseButton.addEventListener("click",function(){mcpSheet.classList.remove("on")});
 mcpSheet.addEventListener("click",function(e){if(e.target===mcpSheet)mcpSheet.classList.remove("on")});
 mcpForm.addEventListener("submit",function(e){
@@ -549,62 +1020,37 @@ mcpForm.addEventListener("submit",function(e){
   if(mcpName.value.trim())body.name=mcpName.value.trim();
   var raw=mcpHeaders.value.trim();
   if(raw){
-    var parsed;try{parsed=JSON.parse(raw)}catch(err){mcpMsg("Headers must be a JSON object.",true);return}
+    var parsed;
+    try{parsed=JSON.parse(raw)}catch(err){mcpMsg("Headers must be a JSON object.",true);return}
     if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)){mcpMsg("Headers must be a JSON object.",true);return}
     body.headers=parsed;
   }
-  mcpMsg("Connecting…",false);
+  mcpMsg("Connecting\\u2026",false);
   api("POST","/mcp",body).then(function(data){
     mcpName.value="";mcpUrl.value="";mcpHeaders.value="";mcpMsg("",false);renderMcp(data);
   }).catch(function(err){mcpMsg(err.message,true)});
 });
 
-function loadThreads(){
-  fetch("/threads",{headers:headers()}).then(function(r){
-    if(r.status===401){
-      store.clear();
-      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadThreads);
-    }
-    return r.json().then(function(data){
-      threads=data.threads||[];
-      var keep=select.value;
-      select.textContent="";
-      var first=document.createElement("option");first.value="";first.textContent="New conversation";select.appendChild(first);
-      threads.forEach(function(s){
-        var o=document.createElement("option");o.value=s.id;
-        o.textContent="#"+s.id+(s.lastAnswer?" · "+s.lastAnswer.slice(0,24):"");
-        select.appendChild(o);
-      });
-      select.value=keep;
-    });
-  }).catch(function(){});
-}
-
-/* Pick an existing conversation: its pi session id becomes the threadId, so
-   the next run continues it. /threads only carries the last answer, so the
-   page shows that as context and lets the model's own history do the rest. */
-function open(id){
-  var s=threads.filter(function(x){return x.id===id})[0]||{id:id};
-  reset("Continuing thread #"+id);
-  threadId=id;select.value=id;
-  if(s.lastAnswer)bubble("ai",s.lastAnswer);
-}
-
+/* ── One run ─────────────────────────────────────────────────────────── */
 /* AG-UI has no model field, so the picker rides in forwardedProps: the server
    switches this thread's session to it before the turn, keeping the context. */
 function run(out){
-  var payload={threadId:threadId,runId:uuid(),messages:messages,state:state};
+  /* The thread and message list this run belongs to, fixed when it starts: a
+     run that is still streaming while another conversation is picked keeps
+     writing into its own turn, not into the one now on screen. */
+  var thread=threadId,list=messages;
+  var payload={threadId:thread,runId:uuid(),messages:list,state:state};
   if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
+  controller=new AbortController();
   return fetch("/run",{
     method:"POST",
     headers:headers({"content-type":"application/json","accept":"text/event-stream"}),
-    body:JSON.stringify(payload)
+    body:JSON.stringify(payload),
+    signal:controller.signal
   }).then(function(res){
     if(res.status===401){
       store.clear();
-      out.text="";out.failed=false;
-      if(out.status)out.status.textContent="";
-      Object.keys(out.answers).forEach(function(id){out.answers[id].text="";out.answers[id].el.textContent=""});
+      resetPanel(out);
       return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return run(out)});
     }
     if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
@@ -618,9 +1064,10 @@ function run(out){
         var cut;
         while((cut=buffer.indexOf("\\n\\n"))>=0){
           var frame=buffer.slice(0,cut);buffer=buffer.slice(cut+2);
-          frame.split("\\n").forEach(function(line){
-            if(line.indexOf("data:")!==0)return;
-            var ev;try{ev=JSON.parse(line.slice(5))}catch(_){return}
+          frame.split("\\n").forEach(function(row){
+            if(row.indexOf("data:")!==0)return;
+            var ev;
+            try{ev=JSON.parse(row.slice(5))}catch(_){return}
             event(ev,out);
           });
         }
@@ -630,34 +1077,83 @@ function run(out){
   });
 }
 
-form.addEventListener("submit",function(e){
-  e.preventDefault();
+function busyNow(on){
+  busy=on;
+  sendButton.innerHTML=on?SQUARE:ARROW;
+  sendButton.setAttribute("aria-label",on?"Stop":"Send");
+  sendButton.title=on?"Stop":"Send";
+  sendButton.classList.toggle("stop",on);
+}
+function submit(){
+  if(busy)return;
   var text=input.value.trim();
-  if(!text||busy)return;
-  if(hint){hint.remove();hint=null}
+  if(!text)return;
   input.value="";
-  bubble("me",text);
-  messages.push({id:uuid(),role:"user",content:text});
+  grow();
+  stick=true;
+  userTurn(text);
+  var list=messages;
+  list.push({id:uuid(),role:"user",content:text});
   var out=panel();
-  out.status.textContent="Connecting…";
+  setStatus(out,"Working\\u2026");
   busyNow(true);
   run(out).then(function(){
-    if(out.text)messages.push({id:uuid(),role:"assistant",content:out.text});
-    if(!out.text&&!out.failed)line(out,"answer","(empty answer)");
-    if(!out.failed)loadSessions();
+    settle(out);
+    if(out.text)list.push({id:uuid(),role:"assistant",content:out.text});
+    if(!out.text&&!out.failed)line(out,"note","(no answer)");
   }).catch(function(err){
-    out.failed=true;
-    var failed=line(out,"answer err","⚠ "+(err&&err.message?err.message:String(err)));
-    failed.className="answer err";
+    if(err&&err.name==="AbortError"){
+      settle(out);
+      line(out,"note","Stopped");
+      if(out.text)list.push({id:uuid(),role:"assistant",content:out.text});
+    }else{
+      out.failed=true;
+      line(out,"answer err","\\u26a0 "+(err&&err.message?err.message:String(err)));
+      settle(out);
+    }
   }).then(function(){
-    busyNow(false);input.focus();
+    controller=null;
+    busyNow(false);
+    loadThreads();
+    input.focus();
   });
+}
+function stop(){
+  if(controller){
+    try{controller.abort()}catch(e){}
+  }
+}
+
+/* Auto-growing composer: Enter sends, Shift+Enter breaks the line, and an
+   IME's composing Enter (Korean, Japanese, Chinese) never sends. */
+function grow(){
+  input.style.height="auto";
+  var height=input.scrollHeight;
+  input.style.height=Math.min(height,200)+"px";
+}
+input.addEventListener("input",grow);
+input.addEventListener("keydown",function(e){
+  if(e.key!=="Enter"||e.shiftKey)return;
+  if(e.isComposing||e.keyCode===229)return;
+  e.preventDefault();
+  submit();
 });
+form.addEventListener("submit",function(e){e.preventDefault();submit()});
+sendButton.addEventListener("click",function(){if(busy)stop();else submit()});
 
-newButton.addEventListener("click",function(){reset("New conversation");input.focus()});
-select.addEventListener("change",function(){if(select.value)open(select.value)});
+/* ── Sidebar ─────────────────────────────────────────────────────────── */
+function toggleSidebar(){
+  if(wide.matches)document.body.classList.toggle("sb-collapsed");
+  else document.body.classList.toggle("sb-open");
+}
+sbToggle.addEventListener("click",toggleSidebar);
+sbClose.addEventListener("click",function(){document.body.classList.remove("sb-open")});
+scrim.addEventListener("click",function(){document.body.classList.remove("sb-open")});
+newButton.addEventListener("click",showWelcome);
 
-reset("Send a message to start.");
+reset();
+busyNow(false);
+grow();
 loadAll();
 </script>
 </body>
