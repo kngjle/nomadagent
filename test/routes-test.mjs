@@ -3,7 +3,7 @@
 //   node test/routes-test.mjs
 //  - `runAgentInput` 이 받아들이는 것과 거부하는 것 (threadId·runId·messages·model).
 //  - `AgUiStream` 이 내는 이벤트의 순서 (RUN_STARTED → 추론 → 답 → RUN_FINISHED).
-//  - `/ask`·`/agent`·`/health` 의 응답 코드.
+//  - `/run`·`/threads`·`/health` 의 응답 코드.
 import {
 	AgUiStream,
 	agUiMessages,
@@ -121,14 +121,13 @@ check("세션 id 규칙은 숫자만", SESSION_ID.test("12") && !SESSION_ID.test
 // ── 라우트 ──────────────────────────────────────────────────────────────
 const agent = {
 	modelList: () => ({ default: GEMINI_MODELS[0].id, models: GEMINI_MODELS }),
-	ask: async () => ({ status: 400, error: "no session \"9\"" }),
-	listSessions: async () => [{ id: "1", busy: false }],
+	listThreads: async () => [{ id: "1", busy: false }],
 	mcpState: async () => ({ servers: [], tools: [] }),
 	addMcp: async () => ({ servers: [], tools: [] }),
 	toggleMcp: async () => ({ servers: [], tools: [] }),
 	refreshMcp: async () => ({ servers: [], tools: [] }),
 	removeMcp: async () => ({ servers: [], tools: [] }),
-	agentResponse: async () => new Response("data: {}\n\n", { headers: { "Content-Type": "text/event-stream" } })
+	runResponse: async () => new Response("data: {}\n\n", { headers: { "Content-Type": "text/event-stream" } })
 };
 const ownership = { export: async () => ({ format: "ownagent.state", version: 1 }), import: async () => ({}) };
 const env = { AUTH_TOKEN: "t" };
@@ -144,43 +143,27 @@ const models200 = await handle(new Request("https://a/models", { headers: auth }
 const modelBody = await models200.json();
 check("/models 는 기본 모델과 목록을 준다", models200.ok && modelBody.default === GEMINI_MODELS[0].id && modelBody.models.length === 3);
 
-const sessions = await handle(new Request("https://a/sessions", { headers: auth }), env, agent, ownership);
-check("/sessions 는 대화 목록을 준다", sessions.ok && (await sessions.json()).sessions.length === 1);
+const threads = await handle(new Request("https://a/threads", { headers: auth }), env, agent, ownership);
+check("/threads 는 대화 목록을 `threads` 로 준다", threads.ok && (await threads.json()).threads.length === 1);
 
-const askEmpty = await handle(
-	new Request("https://a/ask", { method: "POST", headers: auth, body: JSON.stringify({}) }),
+const removedAsk = await handle(
+	new Request("https://a/ask", { method: "POST", headers: auth, body: JSON.stringify({ prompt: "안녕" }) }),
 	env,
 	agent,
 	ownership
 );
-check("빈 프롬프트는 400", askEmpty.status === 400, String(askEmpty.status));
+check("없어진 /ask 는 404", removedAsk.status === 404, String(removedAsk.status));
 
-const askModel = await handle(
-	new Request("https://a/ask", { method: "POST", headers: auth, body: JSON.stringify({ prompt: "안녕", model: "nope" }) }),
+const runBad = await handle(
+	new Request("https://a/run", { method: "POST", headers: auth, body: JSON.stringify({ messages: [] }) }),
 	env,
 	agent,
 	ownership
 );
-check("모르는 모델은 400", askModel.status === 400, String(askModel.status));
+check("AG-UI 입력이 틀리면 400", runBad.status === 400, String(runBad.status));
 
-const askSession = await handle(
-	new Request("https://a/ask", { method: "POST", headers: auth, body: JSON.stringify({ prompt: "안녕", sessionId: "abc" }) }),
-	env,
-	agent,
-	ownership
-);
-check("세션 id 형식이 아니면 400", askSession.status === 400, String(askSession.status));
-
-const agentBad = await handle(
-	new Request("https://a/agent", { method: "POST", headers: auth, body: JSON.stringify({ messages: [] }) }),
-	env,
-	agent,
-	ownership
-);
-check("AG-UI 입력이 틀리면 400", agentBad.status === 400, String(agentBad.status));
-
-const agentOk = await handle(
-	new Request("https://a/agent", {
+const runOk = await handle(
+	new Request("https://a/run", {
 		method: "POST",
 		headers: auth,
 		body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
@@ -189,12 +172,12 @@ const agentOk = await handle(
 	agent,
 	ownership
 );
-check("AG-UI 실행은 SSE 로 답한다", agentOk.ok && (agentOk.headers.get("Content-Type") ?? "").startsWith("text/event-stream"));
+check("AG-UI 실행은 SSE 로 답한다", runOk.ok && (runOk.headers.get("Content-Type") ?? "").startsWith("text/event-stream"));
 
 const unknown = await handle(new Request("https://a/nope", { headers: auth }), env, agent, ownership);
 check("모르는 경로는 404", unknown.status === 404, String(unknown.status));
 
-const preflight = await handle(new Request("https://a/ask", { method: "OPTIONS" }), env, agent, ownership);
+const preflight = await handle(new Request("https://a/run", { method: "OPTIONS" }), env, agent, ownership);
 check("프리플라이트는 204", preflight.status === 204, String(preflight.status));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);

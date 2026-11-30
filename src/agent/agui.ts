@@ -71,7 +71,7 @@ interface AgUiUsage {
 }
 
 /**
- * What `/agent` keeps from an AG-UI `RunAgentInput`: the thread the client
+ * What `/run` keeps from an AG-UI `RunAgentInput`: the thread the client
  * names, the run it starts, the text of its last user message, and the fields
  * of AG-UI 1.0 this agent acts on.
  */

@@ -3,7 +3,7 @@
  * owner opens the agent's URL, enters `AUTH_TOKEN` once, and talks to it; the
  * page keeps the token in this browser's `localStorage`.
  *
- * It speaks the same AG-UI 1.0 `POST /agent` the API does, and reads the whole
+ * It speaks the same AG-UI 1.0 `POST /run` the API does, and reads the whole
  * event set: a run's `data:` lines are parsed off the response stream and each
  * family is applied as it arrives — the thinking process into a collapsible
  * `Thinking` block, the answer into the bubble, tool calls and results into
@@ -11,7 +11,7 @@
  * events without breaking the stream. Kept to plain HTML/CSS/JS so the page
  * stays small and the worker bundle barely moves.
  *
- * When the worker has `AUTH_TOKEN` set, `/models`, `/sessions` and `/agent` answer 401
+ * When the worker has `AUTH_TOKEN` set, `/models`, `/threads` and `/run` answer 401
  * until the page carries it: the token is kept in `localStorage` (`own_token`)
  * and sent as `Authorization: Bearer …`, and a 401 opens a one-field prompt for
  * it and repeats the request that got it.
@@ -96,7 +96,7 @@ form{padding:8px 12px;padding-bottom:calc(8px + env(safe-area-inset-bottom));bor
 <body>
 <header>
  <h1>__NAME__</h1>
- <select id="sessions" aria-label="Select conversation"><option value="">New conversation</option></select>
+ <select id="threads" aria-label="Select thread"><option value="">New conversation</option></select>
  <button id="new" type="button" title="New conversation">+ New</button>
  <button id="lock" type="button" title="Clear the token and enter it again" aria-label="Token">🔒</button>
  <button id="mcp-open" type="button" title="MCP servers" aria-label="MCP">⚙</button>
@@ -135,7 +135,7 @@ form{padding:8px 12px;padding-bottom:calc(8px + env(safe-area-inset-bottom));bor
 <script>
 var log=document.getElementById("log"),form=document.getElementById("form"),
     input=document.getElementById("text"),sendButton=document.getElementById("send"),
-    select=document.getElementById("sessions"),newButton=document.getElementById("new"),
+    select=document.getElementById("threads"),newButton=document.getElementById("new"),
     modelSelect=document.getElementById("model"),
     lockButton=document.getElementById("lock"),authBox=document.getElementById("auth"),
     authForm=document.getElementById("auth-form"),tokenInput=document.getElementById("token"),
@@ -145,13 +145,13 @@ var log=document.getElementById("log"),form=document.getElementById("form"),
     mcpForm=document.getElementById("mcp-form"),mcpName=document.getElementById("mcp-name"),
     mcpUrl=document.getElementById("mcp-url"),mcpHeaders=document.getElementById("mcp-headers"),
     mcpMessage=document.getElementById("mcp-msg"),mcpTools=document.getElementById("mcp-tools");
-var threadId=uuid(),messages=[],sessions=[],busy=false,hint=null,pending=null;
+var threadId=uuid(),messages=[],threads=[],busy=false,hint=null,pending=null;
 /* The AG-UI state document of this page: STATE_SNAPSHOT replaces it and each
    STATE_DELTA applies RFC 6902 operations to it. */
 var state={};
 
-/* The token lives in localStorage under "own_token" and rides on /sessions and
-   /agent only; the page, the health check and the preflight need none. */
+/* The token lives in localStorage under "own_token" and rides on /threads and
+   /run only; the page, the health check and the preflight need none. */
 var TOKEN_KEY="own_token";
 var store={
   get:function(){try{return localStorage.getItem(TOKEN_KEY)||""}catch(e){return ""}},
@@ -444,7 +444,7 @@ function reset(text){
 }
 
 /* The model picker: GET /models fills it and the default model is selected
-   first. A 401 opens the same token prompt /sessions does. */
+   first. A 401 opens the same token prompt /threads does. */
 function loadModels(){
   return fetch("/models",{headers:headers()}).then(function(r){
     if(r.status===401){
@@ -463,7 +463,7 @@ function loadModels(){
   }).catch(function(){});
 }
 
-function loadAll(){loadModels();loadSessions()}
+function loadAll(){loadModels();loadThreads()}
 
 /* ---- The MCP drawer ---- */
 function mcpMsg(text,error){
@@ -559,18 +559,18 @@ mcpForm.addEventListener("submit",function(e){
   }).catch(function(err){mcpMsg(err.message,true)});
 });
 
-function loadSessions(){
-  fetch("/sessions",{headers:headers()}).then(function(r){
+function loadThreads(){
+  fetch("/threads",{headers:headers()}).then(function(r){
     if(r.status===401){
       store.clear();
-      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadSessions);
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(loadThreads);
     }
     return r.json().then(function(data){
-      sessions=data.sessions||[];
+      threads=data.threads||[];
       var keep=select.value;
       select.textContent="";
       var first=document.createElement("option");first.value="";first.textContent="New conversation";select.appendChild(first);
-      sessions.forEach(function(s){
+      threads.forEach(function(s){
         var o=document.createElement("option");o.value=s.id;
         o.textContent="#"+s.id+(s.lastAnswer?" · "+s.lastAnswer.slice(0,24):"");
         select.appendChild(o);
@@ -581,11 +581,11 @@ function loadSessions(){
 }
 
 /* Pick an existing conversation: its pi session id becomes the threadId, so
-   the next run continues it. /sessions only carries the last answer, so the
+   the next run continues it. /threads only carries the last answer, so the
    page shows that as context and lets the model's own history do the rest. */
 function open(id){
-  var s=sessions.filter(function(x){return x.id===id})[0]||{id:id};
-  reset("Continuing session #"+id);
+  var s=threads.filter(function(x){return x.id===id})[0]||{id:id};
+  reset("Continuing thread #"+id);
   threadId=id;select.value=id;
   if(s.lastAnswer)bubble("ai",s.lastAnswer);
 }
@@ -595,7 +595,7 @@ function open(id){
 function run(out){
   var payload={threadId:threadId,runId:uuid(),messages:messages,state:state};
   if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
-  return fetch("/agent",{
+  return fetch("/run",{
     method:"POST",
     headers:headers({"content-type":"application/json","accept":"text/event-stream"}),
     body:JSON.stringify(payload)

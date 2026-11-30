@@ -78,7 +78,11 @@ export interface MoveTransport {
 	export(url: string, token: string): Promise<Snapshot>;
 	import(url: string, token: string, snapshot: Snapshot): Promise<ImportResult>;
 	health(url: string): Promise<boolean>;
-	sessions(url: string, token: string): Promise<number>;
+	/**
+	 * The count the move check compares with the source's conversations: the
+	 * destination's `GET /threads` list.
+	 */
+	threads(url: string, token: string): Promise<number>;
 }
 
 /** What `run` needs; everything not given is the real one. */
@@ -189,7 +193,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"Move",
 		"  ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <source token>",
 		"  The source hands over its memory through /_export; the destination is created with the same token and receives it through /_import.",
-		"  Health and sessions are then checked, and the source is deleted with --yes or after you confirm.",
+		"  Health and threads are then checked, and the source is deleted with --yes or after you confirm.",
 		"  No local cache file — the source URL and token come from --url and --token.",
 		"",
 		"Delete",
@@ -368,11 +372,11 @@ const transport: MoveTransport = {
 			return false;
 		}
 	},
-	async sessions(url, token) {
-		const response = await call(`${url}/sessions`, token);
+	async threads(url, token) {
+		const response = await call(`${url}/threads`, token);
 		if (!response.ok) return -1;
-		const body = (await response.json()) as { sessions?: unknown[] };
-		return Array.isArray(body.sessions) ? body.sessions.length : -1;
+		const body = (await response.json()) as { threads?: unknown[] };
+		return Array.isArray(body.threads) ? body.threads.length : -1;
 	}
 };
 
@@ -409,7 +413,7 @@ async function move(
 	console.log("\nMove plan");
 	console.log(`  - Agent: ${name}`);
 	console.log(`  - From: ${origin.key} (${sourceUrl}) → to: ${destination.key}`);
-	console.log("  - Order: source /_export → create destination (same AUTH_TOKEN) → destination /_import → health and sessions check → delete source");
+	console.log("  - Order: source /_export → create destination (same AUTH_TOKEN) → destination /_import → health and threads check → delete source");
 	console.log("  - Token: the destination uses the same token as the source — bookmarks and clients carry over");
 
 	if (dryRun) {
@@ -439,15 +443,15 @@ async function move(
 	);
 
 	const healthy = await calls.health(created.url);
-	const sessions = await calls.sessions(created.url, sourceToken);
-	const verified = healthy && (sessions < 0 || sessions >= snapshot.conversations.length);
+	const threads = await calls.threads(created.url, sourceToken);
+	const verified = healthy && (threads < 0 || threads >= snapshot.conversations.length);
 	console.log(
-		`\nCheck: /health ${healthy ? "responded" : "no response"} · /sessions ${sessions < 0 ? "unreadable" : `${sessions}`} (source had ${snapshot.conversations.length} conversations) — ${verified ? "move complete" : "verification failed"}`
+		`\nCheck: /health ${healthy ? "responded" : "no response"} · /threads ${threads < 0 ? "unreadable" : `${threads}`} (source had ${snapshot.conversations.length} conversations) — ${verified ? "move complete" : "verification failed"}`
 	);
 	if (!verified) {
 		fail(
 			"The moved agent does not answer as much as the source. The source was left in place.\n" +
-				`  Check: ${created.url}/health · ${created.url}/sessions\n` +
+				`  Check: ${created.url}/health · ${created.url}/threads\n` +
 				`  To delete the source: ownagent delete ${name} --target ${origin.key}`
 		);
 	}

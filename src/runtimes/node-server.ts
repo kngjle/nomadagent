@@ -239,14 +239,13 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultModel: string): AgentApi {
 	return {
 		modelList: () => ({ default: defaultModel, models }),
-		ask: (prompt, sessionId, model) => agent.ask(prompt, sessionId, model),
-		listSessions: () => agent.listSessions(),
+		listThreads: () => agent.listThreads(),
 		mcpState: () => Promise.resolve(mcp.state()),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),
 		refreshMcp: (id) => mcp.refresh(id),
 		removeMcp: (id) => mcp.remove(id),
-		agentResponse: async (run, signal) => agent.response(run, signal)
+		runResponse: async (run, signal) => agent.response(run, signal)
 	};
 }
 

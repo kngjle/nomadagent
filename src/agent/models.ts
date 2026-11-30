@@ -1,6 +1,6 @@
 /**
- * The models a deployment offers: what `GET /models` lists, what `/ask` and
- * `forwardedProps.model` accept, and what a session switches to.
+ * The models a deployment offers: what `GET /models` lists, what `forwardedProps.model`
+ * accepts, and what a session switches to.
  *
  * Each runtime has its own catalog — the Worker runs Workers AI, the Node
  * server and Cloud Run run Gemini — but the rules around them are the same,
@@ -9,7 +9,7 @@
 
 /** One model a session can switch to, as `GET /models` offers it. */
 export interface ModelInfo {
-	/** The id `model` in `/ask` and `forwardedProps` carry. */
+	/** The id `forwardedProps.model` carries. */
 	id: string;
 	/** The short name the model picker shows. */
 	label: string;

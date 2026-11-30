@@ -2,36 +2,18 @@
  * The HTTP surface of one agent, the same in both runtimes: the Worker's
  * fetch handler and the Node server (`src/server.ts`) answer every route here,
  * with `AgentApi` as the only difference between them.
+ *
+ * AG-UI names the resources, so the routes do too: a conversation is a
+ * thread (`GET /threads`), and a turn on it is a run (`POST /run`).
  */
-import { isRecord, runAgentInput, SESSION_ID, type AgentRun } from "./agui.ts";
-import { findModel, type ModelInfo } from "./models.ts";
+import { isRecord, runAgentInput, type AgentRun } from "./agui.ts";
+import type { ModelInfo } from "./models.ts";
 import type { McpState } from "./mcp.ts";
 import { isSnapshot, type ImportResult, type Snapshot } from "./ownership.ts";
 import { page } from "./ui.ts";
 
-export interface AskResult {
-	/** The session the run answered on: the `sessionId` the caller sent, or the new one it created. */
-	sessionId: string;
-	/** `done` when the model answered, `unanswered` when it failed or was aborted. */
-	status: "done" | "unanswered";
-	text: string;
-	/** pi's reason for an unanswered run, such as `model_error`. */
-	reason?: string;
-	/** The model the session runs on, as its own provider names it. */
-	model: string;
-	/** pi's own error text for an unanswered run, when pi kept one. */
-	detail?: string;
-}
-
-/** What `/ask` answers with instead of a result: the `sessionId` names no session. */
-export interface AskRefusal {
-	/** The HTTP status for the refusal. */
-	status: number;
-	error: string;
-}
-
-/** One conversation in the agent, as pi lists it. */
-export interface SessionInfo {
+/** One conversation in the agent — one thread, in AG-UI's words — as the thread list shows it. */
+export interface ThreadInfo {
 	/** pi's numeric conversation id, as a string. */
 	id: string;
 	/** The session this one was forked from, when there is one. */
@@ -45,17 +27,15 @@ export interface SessionInfo {
 export interface AgentApi {
 	/** The models `GET /models` lists, with this deployment's default. */
 	modelList(): { default: string; models: readonly ModelInfo[] };
-	/** `POST /ask`: one prompt, answered on `sessionId` or a new session. */
-	ask(prompt: string, sessionId: string | null, model: string | null): Promise<AskResult | AskRefusal>;
-	/** `GET /sessions`: the newest conversations. */
-	listSessions(): Promise<SessionInfo[]>;
+	/** `GET /threads`: the newest threads, each with the conversation behind it. */
+	listThreads(): Promise<ThreadInfo[]>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
 	refreshMcp(id?: string): Promise<McpState>;
 	removeMcp(id: string): Promise<McpState>;
-	/** `POST /agent`: one AG-UI run, streaming as the model writes. */
-	agentResponse(run: AgentRun, signal: AbortSignal): Promise<Response>;
+	/** `POST /run`: one AG-UI run, streaming as the model writes. */
+	runResponse(run: AgentRun, signal: AbortSignal): Promise<Response>;
 }
 
 /**
@@ -85,7 +65,7 @@ export const CORS = {
 
 /**
  * Whether `request` may reach the agent's own routes: `GET /models`,
- * `GET /sessions`, `POST /ask`, `POST /agent`, and the MCP switchboard.
+ * `GET /threads`, `POST /run`, and the MCP switchboard.
  * Without `AUTH_TOKEN` every caller may; with it, only a request
  * that carries it as `Authorization: Bearer <token>`.
  */
@@ -166,9 +146,8 @@ export async function handle(
 	// owner's: without the token they answer 401 instead of the agent's data.
 	const guarded =
 		(url.pathname === "/models" && request.method === "GET") ||
-		(url.pathname === "/sessions" && request.method === "GET") ||
-		(url.pathname === "/ask" && request.method === "POST") ||
-		(url.pathname === "/agent" && request.method === "POST") ||
+		(url.pathname === "/threads" && request.method === "GET") ||
+		(url.pathname === "/run" && request.method === "POST") ||
 		(url.pathname === "/_export" && request.method === "GET") ||
 		(url.pathname === "/_import" && request.method === "POST") ||
 		url.pathname === "/mcp" ||
@@ -262,11 +241,11 @@ export async function handle(
 		return new Response("Not found", { status: 404 });
 	}
 
-	if (url.pathname === "/sessions" && request.method === "GET") {
-		return Response.json({ sessions: await agent.listSessions() });
+	if (url.pathname === "/threads" && request.method === "GET") {
+		return Response.json({ threads: await agent.listThreads() });
 	}
 
-	if (url.pathname === "/agent" && request.method === "POST") {
+	if (url.pathname === "/run" && request.method === "POST") {
 		let body: unknown;
 		try {
 			body = await request.json();
@@ -282,58 +261,7 @@ export async function handle(
 
 		// The run streams as the model writes; the client hanging up aborts
 		// `request.signal`, which ends the stream's watch.
-		return agent.agentResponse(run, request.signal);
-	}
-
-	if (url.pathname === "/ask" && request.method === "POST") {
-		let body: unknown;
-		try {
-			body = await request.json();
-		} catch {
-			return Response.json({ error: "body must be JSON" }, { status: 400 });
-		}
-
-		if (!isRecord(body)) {
-			return Response.json({ error: "body must be a JSON object" }, { status: 400 });
-		}
-
-		if (typeof body.prompt !== "string" || body.prompt.trim() === "") {
-			return Response.json(
-				{ error: "prompt must be a non-empty string" },
-				{ status: 400 }
-			);
-		}
-
-		if (body.sessionId !== undefined && typeof body.sessionId !== "string") {
-			return Response.json({ error: "sessionId must be a string" }, { status: 400 });
-		}
-		// No id, or a blank one, starts a new session; the answer carries its id.
-		const sessionId = body.sessionId?.trim() ?? "";
-		if (sessionId !== "" && !SESSION_ID.test(sessionId)) {
-			return Response.json(
-				{ error: "sessionId must be an id from an earlier /ask" },
-				{ status: 400 }
-			);
-		}
-
-		// An unsupported model is refused before a session is opened or a turn runs.
-		if (body.model !== undefined && findModel(body.model, agent.modelList().models) === undefined) {
-			return Response.json({ error: "unsupported model" }, { status: 400 });
-		}
-
-		const answer = await agent.ask(
-			body.prompt,
-			sessionId === "" ? null : sessionId,
-			findModel(body.model, agent.modelList().models)?.id ?? null
-		);
-		if ("error" in answer) {
-			return Response.json({ error: answer.error }, { status: answer.status });
-		}
-		// `unanswered` carries pi's reason: model_error, no_model, interrupted…
-		if (answer.status !== "done") {
-			return Response.json(answer, { status: 502 });
-		}
-		return Response.json(answer);
+		return agent.runResponse(run, request.signal);
 	}
 
 	return new Response("Not found", { status: 404 });

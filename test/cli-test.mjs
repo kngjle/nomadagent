@@ -126,9 +126,9 @@ const moveTransport = {
 		timeline.push("health");
 		return true;
 	},
-	async sessions(url, token) {
-		seen.push({ kind: "sessions", url, token });
-		timeline.push("sessions");
+	async threads(url, token) {
+		seen.push({ kind: "threads", url, token });
+		timeline.push("threads");
 		return 1;
 	}
 };
@@ -142,7 +142,7 @@ const moved = await runCli(
 );
 check(
 	"move 순서: export → deploy → import → 확인 → 원본 정리",
-	JSON.stringify(timeline) === JSON.stringify(["export", "deploy:gcp", "import", "health", "sessions", "destroy:cf"]),
+	JSON.stringify(timeline) === JSON.stringify(["export", "deploy:gcp", "import", "health", "threads", "destroy:cf"]),
 	timeline.join(" → ")
 );
 check("원본 토큰으로 내보낸다", seen[0].token === "src-token" && seen[0].url === "https://cf.test/mybot", JSON.stringify(seen[0]));

@@ -180,14 +180,13 @@ check("건너뛴 수를 센다", twice.skipped === 2 + 3 + 1 + 1 + 1, JSON.strin
 // The routes: /_export and /_import behind the token.
 const fakeAgent = {
 	modelList: () => ({ default: "m", models: [] }),
-	ask: async () => ({ status: 400, error: "unused" }),
-	listSessions: async () => [],
+	listThreads: async () => [],
 	mcpState: async () => ({ servers: [], tools: [] }),
 	addMcp: async () => ({ servers: [], tools: [] }),
 	toggleMcp: async () => ({ servers: [], tools: [] }),
 	refreshMcp: async () => ({ servers: [], tools: [] }),
 	removeMcp: async () => ({ servers: [], tools: [] }),
-	agentResponse: async () => new Response("")
+	runResponse: async () => new Response("")
 };
 const ownership = {
 	export: async () => snapshot,

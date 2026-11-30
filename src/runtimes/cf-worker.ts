@@ -35,7 +35,7 @@ import type { AgentRun } from "../agent/agui.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type AskRefusal, type AskResult, type SessionInfo } from "../agent/routes.ts";
+import { CORS, handle, type AgentApi, type ThreadInfo } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -72,8 +72,7 @@ const INSTANCE = "agent";
  * snapshot's records nest deeply enough to exhaust the compiler there.
  */
 interface AgentRpc {
-	ask(prompt: string, sessionId: string | null, model: string | null): Promise<AskResult | AskRefusal>;
-	listSessions(): Promise<SessionInfo[]>;
+	listThreads(): Promise<ThreadInfo[]>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -108,7 +107,7 @@ export default {
 
 /**
  * The routes' view of the agent: every call is RPC to the one Durable Object,
- * except `POST /agent`, which goes through the object's `fetch()` so the
+ * except `POST /run`, which goes through the object's `fetch()` so the
  * answer streams as the model writes it (an RPC returns once, at the end).
  */
 function workerApi(env: Env): AgentApi {
@@ -117,16 +116,15 @@ function workerApi(env: Env): AgentApi {
 			const model = defaultModelFor(env.DEFAULT_MODEL, MODELS);
 			return { default: model.id, models: MODELS };
 		},
-		ask: (prompt, sessionId, model) => agentFor(env).ask(prompt, sessionId, model),
-		listSessions: () => agentFor(env).listSessions(),
+		listThreads: () => agentFor(env).listThreads(),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
 		toggleMcp: (id, enabled) => agentFor(env).toggleMcp(id, enabled),
 		refreshMcp: (id) => agentFor(env).refreshMcp(id),
 		removeMcp: (id) => agentFor(env).removeMcp(id),
-		agentResponse: (run, signal) =>
+		runResponse: (run, signal) =>
 			agentFor(env).fetch(
-				new Request("https://agent/agent", {
+				new Request("https://agent/run", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify(run),
@@ -254,24 +252,19 @@ export class Agent extends DurableObject<Env> {
 		return this.mcp.refresh(id);
 	}
 
-	/** `POST /ask`: one prompt, answered on `sessionId` or a new session. */
-	async ask(prompt: string, sessionId: string | null, model: string | null): Promise<AskResult | AskRefusal> {
-		return this.agent.ask(prompt, sessionId, model);
-	}
-
-	/** `GET /sessions`: the newest conversations. */
-	async listSessions(): Promise<SessionInfo[]> {
-		return this.agent.listSessions();
+	/** `GET /threads`: the newest conversations. */
+	async listThreads(): Promise<ThreadInfo[]> {
+		return this.agent.listThreads();
 	}
 
 	/**
-	 * AG-UI's `POST /agent`, over the object's own `fetch()` so the answer
+	 * AG-UI's `POST /run`, over the object's own `fetch()` so the answer
 	 * streams: RPC returns once, with the whole run. The worker validates the
 	 * input before it gets here, so this reads the normalized `AgentRun`.
 	 */
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
-		if (url.pathname === "/agent" && request.method === "POST") {
+		if (url.pathname === "/run" && request.method === "POST") {
 			// One AG-UI run as an SSE stream, as both runtimes hand it back.
 			return this.agent.response((await request.json()) as AgentRun, request.signal);
 		}

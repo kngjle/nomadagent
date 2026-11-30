@@ -26,7 +26,7 @@ import {
 	type AgUiEvent
 } from "./agui.ts";
 import type { ModelInfo } from "./models.ts";
-import { SSE_HEADERS, type AskRefusal, type AskResult, type SessionInfo } from "./routes.ts";
+import { SSE_HEADERS, type ThreadInfo } from "./routes.ts";
 
 /** The agent choices a session holds, as pi's `pi.agent` stores them. */
 export interface SessionSettings {
@@ -132,33 +132,10 @@ export class Agent {
 	}
 
 	/**
-	 * Submit a prompt on `sessionId`, or on a new session when it is `null`,
-	 * the way a chat app's "new chat" starts one. The answer carries the id the
-	 * run happened on, so the caller can continue it with its next prompt. A
-	 * `sessionId` pi has no conversation for is refused, not answered.
+	 * `GET /threads`: the newest conversations, oldest first. A thread is one
+	 * pi session, so the list is pi's, with the last answer each one carries.
 	 */
-	async ask(prompt: string, sessionId: string | null, model: string | null): Promise<AskResult | AskRefusal> {
-		const session =
-			sessionId === null ? await this.options.sessions.create() : this.options.sessions.get(sessionId);
-		if (!(await session.exists())) {
-			return { status: 404, error: `no session ${JSON.stringify(sessionId)}` };
-		}
-		const used = await this.useModel(session, model ?? undefined);
-
-		const receipt = await session.submit(prompt);
-		const settled = await session.wait(receipt.operationId);
-		return {
-			sessionId: session.id,
-			status: settled.status,
-			text: settled.text ?? "",
-			reason: settled.reason,
-			model: used,
-			detail: settled.status === "done" ? undefined : failureDetail(await session.messages())
-		};
-	}
-
-	/** `GET /sessions`: the newest conversations, oldest first. */
-	async listSessions(): Promise<SessionInfo[]> {
+	async listThreads(): Promise<ThreadInfo[]> {
 		const sessions = await this.options.sessions.list();
 		const recent = sessions
 			.sort((a, b) => Number(b.id) - Number(a.id))
@@ -169,7 +146,7 @@ export class Agent {
 				const page = await this.options.sessions
 					.get(session.id)
 					.entries({ order: "descending" }, ANSWER_SCAN);
-				const info: SessionInfo = {
+				const info: ThreadInfo = {
 					id: session.id,
 					parent: session.parent,
 					busy: session.busy

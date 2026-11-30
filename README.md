@@ -31,7 +31,7 @@ and a health check — conversations, memory, documents, AG-UI threads, MCP serv
 
 **3. Ultra-lightweight, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
-memory and the standard **AG-UI** protocol (`POST /agent`, SSE) in one bundle under 4 MB,
+memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle under 4 MB,
 dependencies and all. Point any AG-UI client at it, or use the single-page web chat it serves
 at `/` — no build step, no CDN.
 
@@ -53,7 +53,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
-| `ownagent move <name> --from cf --to gcp` | Source `/_export` → create at the destination (same token) → `/_import` → health and session check → delete the source. |
+| `ownagent move <name> --from cf --to gcp` | Source `/_export` → create at the destination (same token) → `/_import` → health and thread check → delete the source. |
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
@@ -123,9 +123,8 @@ Do not do that on a public address.
 | `GET /` | The single-page web chat. Enter `AUTH_TOKEN` once and the browser remembers it. |
 | `GET /health` | Liveness — no token needed |
 | `GET /models` | Models this deployment can use, with its default |
-| `POST /ask` | `{ prompt, sessionId?, model? }` — one prompt, wait for the answer |
-| `POST /agent` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
-| `GET /sessions` | Recent conversations |
+| `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
+| `GET /threads` | Recent threads (conversations), with each one's last answer |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
@@ -135,9 +134,10 @@ Everything except `/` and `/health` needs `Authorization: Bearer <AUTH_TOKEN>`.
 
 ```bash
 curl https://mybot.xxx.workers.dev/health
-curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/sessions
-curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/ask \
-  -H 'Content-Type: application/json' -d '{"prompt":"Hello"}'
+curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads
+curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/run \
+  -H 'Content-Type: application/json' \
+  -d '{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 ## How moving works
@@ -150,7 +150,7 @@ a SQLite file, or Firestore — and the snapshot still applies.
 
 ```
 source GET /_export → destination create (same AUTH_TOKEN) → destination POST /_import
-                    → /health · /sessions check → source delete (--yes, or after confirming)
+                    → /health · /threads check → source delete (--yes, or after confirming)
 ```
 
 If the check fails, the destination is left up but the source is **not** deleted, so you can
@@ -191,7 +191,7 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /ask · /agent · /sessions · /_export · /_import · /mcp · /
+│   ├── routes.ts         /health · /models · /threads · /run · /_export · /_import · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
 │   └── ui.ts             the single-page web chat
