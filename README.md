@@ -129,8 +129,12 @@ npm run dev       # 소스에서 바로 메모리 모드로 실행 (디스크에
 
 `npm run dev` 는 빌드(`dist/`) 없이 `src/runtimes/node-server.ts` 를 그대로 띄운다. `STORAGE=memory`
 라서 대화도 파일도 프로세스를 끄면 사라지고, 소스를 고치면 `--watch` 가 다시 띄운다.
-`GEMINI_API_KEY` 는 환경변수로 주거나 저장소 뿌리의 `.env` 에 둔다 (`.env` 는 git 에 올리지 않는다).
-`.env` 는 `scripts/dev-env.mjs` 가 있을 때만 읽으므로, 없어도 그대로 기동한다.
+필요한 값은 환경변수로 직접 넘긴다.
+
+```bash
+GEMINI_API_KEY=... npm run dev
+```
+
 기본 주소는 `http://127.0.0.1:8787/` 이고, `PORT`·`HOST`·`AUTH_TOKEN` 도 환경변수로 바꿀 수 있다.
 
 ### 구조
