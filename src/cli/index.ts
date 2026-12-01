@@ -21,26 +21,29 @@ import {
 	approveDestroy,
 	askText,
 	capture,
+	chooseModel,
 	cleanStages,
 	confirm,
 	ensureBundle,
 	confirmNo,
 	fail,
 	findBinary,
-	geminiKeyFor,
 	modelText,
 	packageRootOf,
 	portOf,
 	promptText,
+	providerKeys,
 	run,
 	stage,
 	textOf,
 	tokenText,
+	type ProviderKeys,
 	type Target,
 	type TargetContext,
 	type TargetResult,
 	type Values
 } from "./kit.ts";
+import { KEYED_PROVIDERS, modelsFor, providerIdsFrom, providerInfo } from "../agent/models.ts";
 import { cf } from "./targets/cf.ts";
 import { gcp } from "./targets/gcp.ts";
 import { server } from "./targets/server.ts";
@@ -175,20 +178,26 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		...targets.flatMap((target) => [
 			`  ${target.key.padEnd(7)} ${target.title}`,
 			`          ${target.detail}`,
-			`          Models: ${target.models.join(", ")} (default ${target.models[0]})`
+			`          Providers: ${providerSummary(target)}`
 		]),
 		"  Without --target, the targets are listed with their descriptions so you can pick one.",
 		"",
 		"Common options",
-		"  --model <id>        Default model for this agent (DEFAULT_MODEL)",
+		"  --model <id>        Default model (DEFAULT_MODEL) — any model id, listed or custom",
 		"  --prompt <text>     System prompt (SYSTEM_PROMPT)",
 		"  --prompt-file <p>   Read the system prompt from a file",
 		"  --token <secret>    Use this value as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)",
 		"  --generate-token    Generate a new AUTH_TOKEN",
-		"  --gemini-key <key>  Gemini API key (gcp, server). Otherwise GEMINI_API_KEY, then a question",
 		"  --dry-run           Print the plan without creating or deleting anything",
 		"  -h, --help          This help",
 		"  -v, --version       Version",
+		"",
+		"Provider keys (any number; every provider given is registered)",
+		...KEYED_PROVIDERS.map(
+			(provider) => `  ${`${provider.flag} <key>`.padEnd(23)} ${provider.label.padEnd(11)} else ${provider.env}`
+		),
+		"  A create without a key flag asks for one per provider; an empty answer skips that provider.",
+		"  Every registered provider is in GET /models, and a chat may switch between them — or type any model id.",
 		"",
 		"Target options",
 		"  cf       -- (requires a Wrangler login: npx wrangler login)",
@@ -212,12 +221,21 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 	return `${lines.join("\n")}\n`;
 }
 
+/** The providers a target can run: the ones built in, and the keyed ones it takes. */
+function providerSummary(target: Target): string {
+	const builtIn = target.builtIn.map((id) => `${providerInfo(id).label} (built in, no key)`);
+	const keyed = KEYED_PROVIDERS.filter((provider) => !target.builtIn.includes(provider.id)).map(
+		(provider) => provider.label
+	);
+	return [...builtIn, ...keyed].join(" · ");
+}
+
 /** The context a target is handed: this CLI's tools, with the package root filled in. */
 export function contextFor(
 	target: Target,
 	name: string,
 	values: Values,
-	geminiKey: string
+	keys: ProviderKeys
 ): TargetContext {
 	return {
 		name,
@@ -225,7 +243,7 @@ export function contextFor(
 		dryRun: values["dry-run"] === true,
 		cwd: WORK_DIR,
 		packageRoot: PACKAGE_ROOT,
-		geminiKey,
+		keys,
 		run,
 		capture,
 		fail,
@@ -315,8 +333,16 @@ async function create(
 ): Promise<CommandResult> {
 	const name = await nameOf("create", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	const geminiKey = target.needsKey ? await geminiKeyFor(values, values["dry-run"] === true) : "";
-	const result = await target.deploy(contextFor(target, name, values, geminiKey));
+	// Keys, then the model they make available: the picker is the providers this
+	// run registered, not a fixed list per target.
+	const keys = await providerKeys(values, {
+		ask: values["dry-run"] !== true,
+		google: target.key === "gcp" ? "issue" : target.key === "server" ? "ask" : "skip",
+		requireOne: target.requiresKey
+	});
+	const model = await chooseModel(values, modelsFor(providerIdsFrom(keys, target.builtIn)), values["dry-run"] !== true);
+	if (model !== "") values.model = model;
+	const result = await target.deploy(contextFor(target, name, values, keys));
 	announce(name, target, result);
 	return { code: 0, url: result.url, token: result.token };
 }
@@ -328,7 +354,10 @@ async function upgrade(
 ): Promise<CommandResult> {
 	const name = await nameOf("upgrade", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	const result = await target.upgrade(contextFor(target, name, values, ""));
+	// Only what the flags and the environment give: an upgrade keeps the keys a
+	// deployment already has, and asks nothing.
+	const keys = await providerKeys(values, { ask: false, google: "skip", requireOne: false });
+	const result = await target.upgrade(contextFor(target, name, values, keys));
 	announce(name, target, result);
 	return { code: 0, url: result.url };
 }
@@ -340,7 +369,7 @@ async function remove(
 ): Promise<CommandResult> {
 	const name = await nameOf("delete", positionals);
 	const target = await chooseTarget(targets, values, "delete");
-	await target.destroy(contextFor(target, name, values, ""));
+	await target.destroy(contextFor(target, name, values, {}));
 	return { code: 0 };
 }
 
@@ -523,7 +552,7 @@ async function move(
 	}
 
 	console.log(`\nReading the agent's address from the ${origin.key} target…`);
-	const found = await origin.locate(contextFor(origin, name, values, ""), { token: wantToken });
+	const found = await origin.locate(contextFor(origin, name, values, {}), { token: wantToken });
 	const sourceUrl = found.url.replace(/\/+$/, "");
 	if (wantToken) sourceToken = found.token;
 	const replacedToken = found.replacedToken === true;
@@ -549,8 +578,12 @@ async function move(
 	delete valuesForTarget.token;
 	delete valuesForTarget.from;
 	delete valuesForTarget.to;
-	const geminiKey = destination.needsKey ? await geminiKeyFor(valuesForTarget, false) : "";
-	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, geminiKey));
+	const keys = await providerKeys(valuesForTarget, {
+		ask: false,
+		google: destination.key === "gcp" ? "issue" : "skip",
+		requireOne: destination.requiresKey
+	});
+	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, keys));
 	const destinationToken = created.token ?? "";
 	if (destinationToken === "") {
 		console.log("\nThe destination was created without an AUTH_TOKEN — anyone with its URL can use it.");
@@ -593,7 +626,7 @@ async function move(
 	const originValues: Values = { ...values, yes: true };
 	delete originValues.from;
 	delete originValues.to;
-	await origin.destroy(contextFor(origin, name, originValues, ""));
+	await origin.destroy(contextFor(origin, name, originValues, {}));
 	return { code: 0, url: created.url, token: destinationToken };
 }
 

@@ -14,18 +14,16 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { GEMINI_MODELS } from "../../agent/models.ts";
+import { KEYED_PROVIDERS } from "../../agent/models.ts";
 import {
 	fail,
+	type ProviderKeys,
 	type SourceFound,
 	type SourceLookup,
 	type Target,
 	type TargetContext,
 	type TargetResult
 } from "../kit.ts";
-
-/** The Gemini models a plain server runs; the first is the default. */
-const MODELS = GEMINI_MODELS.map((model) => model.id);
 
 /** Where one agent's files live on its host. */
 function agentDir(ctx: TargetContext): string {
@@ -45,26 +43,55 @@ function hostName(host: string): string {
 }
 
 /** `agent.env` in the shape the process reads it: one `KEY=value` per line, quoted. */
-function envText(input: {
+function envText(env: ReadonlyMap<string, string>): string {
+	return `${[...env].map(([key, value]) => `${key}=${quote(value)}`).join("\n")}\n`;
+}
+
+/** Every `KEY=value` line of an `agent.env`; a line that is not one is dropped. */
+function envPairs(text: string): Map<string, string> {
+	const pairs = new Map<string, string>();
+	for (const line of text.split("\n")) {
+		const at = line.indexOf("=");
+		if (at <= 0) continue;
+		const key = line.slice(0, at).trim();
+		if (!/^[A-Z0-9_]+$/.test(key)) continue;
+		pairs.set(key, envValue(text, key));
+	}
+	return pairs;
+}
+
+/**
+ * The environment to write: what the agent already had, with this run's values
+ * over it. An upgrade keeps the port, the model, the prompt and every provider
+ * key it was not asked to change; a create starts from the defaults.
+ */
+function deploymentEnv(input: {
+	existing: string;
 	port: number;
-	geminiKey: string;
-	token: string;
-	model: string;
-	prompt: string;
 	name: string;
-}): string {
-	const lines = [
-		`STORAGE=sqlite`,
-		`HOST=0.0.0.0`,
-		`PORT=${input.port}`,
-		`AGENT_NAME=${input.name}`,
-		`DEFAULT_MODEL=${input.model}`,
-		`DATA_DIR=./data`,
-		`GEMINI_API_KEY=${quote(input.geminiKey)}`,
-		`AUTH_TOKEN=${quote(input.token)}`
-	];
-	if (input.prompt !== "") lines.push(`SYSTEM_PROMPT=${quote(input.prompt)}`);
-	return `${lines.join("\n")}\n`;
+	/** `""` keeps the existing `DEFAULT_MODEL` (an upgrade) or the runtime's first model. */
+	model: string;
+	/** `""` keeps the existing prompt. */
+	prompt: string;
+	token: string;
+	keys: ProviderKeys;
+}): Map<string, string> {
+	const env = envPairs(input.existing);
+	for (const [key, value] of Object.entries({ STORAGE: "sqlite", HOST: "0.0.0.0", DATA_DIR: "./data" })) {
+		if (!env.has(key)) env.set(key, value);
+	}
+	env.set("PORT", String(input.port));
+	env.set("AGENT_NAME", input.name);
+	env.set("AUTH_TOKEN", input.token);
+	if (input.model !== "") env.set("DEFAULT_MODEL", input.model);
+	if (input.prompt !== "") env.set("SYSTEM_PROMPT", input.prompt);
+	// Only the keys this run names change; the ones already stored stay.
+	for (const provider of KEYED_PROVIDERS) {
+		const key = input.keys[provider.id];
+		if (key !== undefined && key !== "") env.set(provider.env, key);
+	}
+	for (const [key, value] of [...env]) if (value === "") env.delete(key);
+	return env;
 }
 
 /** One shell word. */
@@ -150,11 +177,6 @@ async function writeRemote(ctx: TargetContext, host: string, dir: string, env: s
 	await ctx.run("ssh", [host, `chmod 600 ${quote(join(dir, "agent.env"))}`], `ssh ${host} chmod 600 agent.env`);
 }
 
-/** The token an existing deployment already uses, so `upgrade` keeps it. */
-async function existingToken(ctx: TargetContext, dir: string): Promise<string> {
-	return tokenOf(await envOf(ctx, dir));
-}
-
 /**
  * Whether an agent already sits in `dir`: its `agent.env` or its `pid`, on this
  * machine or on the `--host` machine. `create` reads this to stay off an agent
@@ -198,29 +220,67 @@ async function healthy(ctx: TargetContext, port: number): Promise<boolean> {
 	return got.code === 0 && got.output.includes('"ok":true');
 }
 
-/** Both `create` and `upgrade` land here; `keepToken` is what tells them apart. */
-async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetResult> {
+/** An agent's `agent.env` as text; a dry run reads a local file, never a remote host. */
+async function existingEnv(ctx: TargetContext, dir: string): Promise<string> {
+	if (!ctx.dryRun) return envOf(ctx, dir);
+	if (hostOf(ctx) !== "") return "";
+	const path = join(dir, "agent.env");
+	return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
+/** Both `create` and `upgrade` land here; `keep` is what tells them apart. */
+async function install(ctx: TargetContext, keep: boolean): Promise<TargetResult> {
 	if (process.platform === "win32") {
 		fail("The server target supports Linux and macOS, or a remote host through --host. Use the cf target instead.");
 	}
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
-	const port = ctx.portOf(ctx.values);
-	const model = ctx.modelText(ctx.values, MODELS) ?? MODELS[0];
+	const existing = await existingEnv(ctx, dir);
+	const stored = envPairs(existing);
+	// An upgrade keeps the port the agent listens on unless --port names another;
+	// a create starts from 8787.
+	const port =
+		keep && ctx.values.port === undefined && stored.get("PORT") !== undefined
+			? Number(stored.get("PORT"))
+			: ctx.portOf(ctx.values);
+	const model = ctx.modelText(ctx.values) ?? "";
 	const prompt = ctx.promptText(ctx.values);
-	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
+	let given = ctx.tokenText(ctx.values, keep ? "none" : "generate");
+	if (keep && given.token === "") given = { token: stored.get("AUTH_TOKEN") ?? "", generated: false };
+	const env = deploymentEnv({
+		existing,
+		port,
+		name: ctx.name,
+		model,
+		prompt,
+		token: given.token,
+		keys: ctx.keys
+	});
+	const storedModel = env.get("DEFAULT_MODEL") ?? "";
+	const providers = KEYED_PROVIDERS.filter((provider) => (env.get(provider.env) ?? "") !== "").map(
+		(provider) => `${provider.label} (${provider.env})`
+	);
 
-	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
+	console.log(keep ? "\nUpgrade plan" : "\nDeploy plan");
 	console.log("  - Target: server (Node + SQLite)");
 	console.log(`  - Location: ${host === "" ? "this machine" : host} ${dir}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
-	console.log(`  - Default model: ${model}`);
 	console.log(
-		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
+		`  - Default model: ${model !== "" ? model : storedModel !== "" ? storedModel : "the first model of the first provider"}`
 	);
-	const existing = ctx.dryRun ? "" : await existingToken(ctx, dir);
-	if (keepToken && given.token === "") given = { token: existing, generated: false };
+	console.log(
+		`  - Providers: ${providers.length === 0 ? "none yet (the agent exits until a key is set)" : providers.join(" · ")}`
+	);
+	console.log(
+		`  - System prompt: ${
+			prompt !== ""
+				? `${prompt.split("\n").length} lines · ${prompt.length} chars`
+				: env.get("SYSTEM_PROMPT") !== undefined
+					? "unchanged"
+					: "none (pi's default prompt)"
+		}`
+	);
 	console.log(
 		`  - Auth token: ${
 			given.token === "" ? "none (anyone with the URL can use it)" : given.generated ? "generated" : `given (…${given.token.slice(-4)})`
@@ -230,7 +290,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	// `create` stops on an agent that is already there: writing its `agent.env`
 	// would replace the token and the prompt that agent runs with. Replacing only
 	// the code is what `upgrade` is for. A dry run reads a local directory only.
-	if (!keepToken) {
+	if (!keep) {
 		const present = host === "" || !ctx.dryRun ? await agentPresent(ctx, dir) : false;
 		if (present && !ctx.dryRun) {
 			ctx.fail(
@@ -255,21 +315,21 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
 	}
 
-	if (given.token === "" && !keepToken) {
+	if (given.token === "" && !keep) {
 		// A server on the owner's own machine is reachable to whoever it is opened
 		// to; without a token the API is open, so say so rather than lock it silently.
 		console.log("\nNote: deploying without AUTH_TOKEN — anyone who can reach the port can use it. Lock it with `--token` or `--generate-token`.");
 	}
 
 	const bundle = await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
-	const env = envText({ port, geminiKey: ctx.geminiKey, token: given.token, model, prompt, name: ctx.name });
-	if (host === "") writeLocal(ctx, dir, env, bundle);
-	else await writeRemote(ctx, host, dir, env, bundle);
+	const text = envText(env);
+	if (host === "") writeLocal(ctx, dir, text, bundle);
+	else await writeRemote(ctx, host, dir, text, bundle);
 
 	const started = await shellOn(ctx, `cd ${dir} && nohup node node-server.mjs >> ownagent.log 2>&1 & echo $! > pid`);
 	if (started.code !== 0) ctx.fail("Could not start the agent. Check the output above.");
 	const up = await waitForHealth(() => healthy(ctx, port));
-	console.log(`\n${keepToken ? "Upgraded" : "Deployed"}: ${ctx.name}`);
+	console.log(`\n${keep ? "Upgraded" : "Deployed"}: ${ctx.name}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
 	console.log(`  - Check: ${up ? "GET /health responded" : "no response yet — check ownagent.log"}`);
 	console.log(`  - Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -f ${dir}/ownagent.log`}`);
@@ -339,8 +399,8 @@ export const server: Target = {
 	key: "server",
 	title: "Your server (Node + SQLite)",
 	detail: "Runs as a Node process on this machine or on a server given by --host. Conversations stay in that machine's SQLite file. The only cost is the server.",
-	models: MODELS,
-	needsKey: true,
+	builtIn: [],
+	requiresKey: true,
 	deploy: (ctx) => install(ctx, false),
 	upgrade: (ctx) => install(ctx, true),
 	destroy,

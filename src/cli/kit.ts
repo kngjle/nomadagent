@@ -11,6 +11,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { KEYED_PROVIDERS, PROVIDERS, providerInfo, type ModelInfo, type ProviderId } from "../agent/models.ts";
 
 /** One flag's value: what it was given, or `true` when it was given alone. */
 export type Flag = string | boolean;
@@ -282,17 +283,148 @@ export function tokenText(
 	return { token: "", generated: false };
 }
 
-/** `--model`, checked against what the target can run. */
-export function modelText(
-	values: Values,
-	models: readonly string[]
-): string | undefined {
+/** `--model`, checked only for shape: any model id a deployment can resolve is allowed. */
+export function modelText(values: Values): string | undefined {
 	const model = values.model;
 	if (model === undefined) return undefined;
-	if (typeof model !== "string" || !models.includes(model)) {
-		fail(`Unsupported model: ${String(model)}\nAvailable models:\n  ${models.join("\n  ")}`);
+	if (typeof model !== "string" || model.trim() === "") fail("--model needs a model id.");
+	const id = model.trim();
+	if (/\s/.test(id)) fail(`Invalid model id: ${model}`);
+	return id;
+}
+
+/**
+ * The key each provider was given: `--gemini-key`, `--openai-key`,
+ * `--anthropic-key` and `--openrouter-key` first, then the environment
+ * (`GEMINI_API_KEY`, …), then — on a `create` — a question per provider. A key
+ * the owner already has in the environment is used without asking.
+ */
+export type ProviderKeys = Partial<Record<ProviderId, string>>;
+
+/** How `create` collects keys for one target. */
+export interface KeyOptions {
+	/** Ask on a terminal; `false` takes only what flags and the environment give. */
+	ask: boolean;
+	/**
+	 * What an empty answer to the Google question means: `issue` when the target
+	 * can make the key in its own project (`gcp`), `ask` for a plain server, and
+	 * `skip` when nothing is needed before the provider menu (`cf`).
+	 */
+	google: "issue" | "ask" | "skip";
+	/** Whether the deployment needs at least one key to have a model at all. */
+	requireOne: boolean;
+}
+
+/** The message a run prints when a deployment would have no model to answer with. */
+function noKeyMessage(): string {
+	return (
+		"No provider API key was given, so the agent would have nothing to answer with.\n" +
+		`  Pass one of:  ${KEYED_PROVIDERS.map((provider) => `${provider.flag} <key>`).join("  ")}\n` +
+		`  or set:       ${KEYED_PROVIDERS.map((provider) => provider.env).join("  ")}\n` +
+		"  A Gemini key is free: https://aistudio.google.com/apikey"
+	);
+}
+
+/** The keys this run deploys with, from flags, the environment, and — on a create — questions. */
+export async function providerKeys(values: Values, options: KeyOptions): Promise<ProviderKeys> {
+	const keys: ProviderKeys = {};
+	for (const provider of KEYED_PROVIDERS) {
+		const fromFlag = values[provider.flag.slice(2)];
+		if (fromFlag !== undefined) {
+			if (typeof fromFlag !== "string" || fromFlag.trim() === "") fail(`${provider.flag} needs a key.`);
+			keys[provider.id] = fromFlag.trim();
+			continue;
+		}
+		const fromEnv = (process.env[provider.env] ?? "").trim();
+		if (fromEnv !== "") keys[provider.id] = fromEnv;
 	}
-	return model;
+
+	if (!options.ask || !process.stdin.isTTY) {
+		if (options.requireOne && Object.keys(keys).length === 0) fail(noKeyMessage());
+		return keys;
+	}
+
+	// Google first. On `gcp` an empty answer means "issue one in my project" — but
+	// only when no other key is known: with one, there is nothing to issue.
+	if (options.google !== "skip" && keys.google === undefined) {
+		const issue = options.google === "issue" && Object.keys(keys).length === 0;
+		const answer = await askText(
+			issue
+				? `Gemini API key — press enter to issue a new one in the same project (${providerInfo("google").keyUrl}): `
+				: `Gemini API key (${providerInfo("google").keyUrl}), or press enter to skip: `
+		);
+		if (answer !== "") keys.google = answer;
+	}
+
+	// Then any other provider, one at a time, until the menu is declined.
+	const declined = new Set<ProviderId>();
+	for (;;) {
+		const open = KEYED_PROVIDERS.filter(
+			(provider) => keys[provider.id] === undefined && !declined.has(provider.id)
+		);
+		if (open.length === 0) break;
+		const menu = open.map((provider, index) => `(${index + 1}) ${provider.label}`).join(" ");
+		const answer = await askText(`\nAdd another provider key? ${menu} (0) no [0]: `);
+		const index = answer === "" ? 0 : Number(answer);
+		if (!Number.isInteger(index) || index < 0 || index > open.length) {
+			console.log(`Choose 0 to ${open.length}.`);
+			continue;
+		}
+		if (index === 0) break;
+		const provider = open[index - 1] as (typeof open)[number];
+		const key = await askText(`${provider.label} API key (${provider.keyUrl}), or press enter to skip: `);
+		if (key !== "") keys[provider.id] = key;
+		else declined.add(provider.id);
+	}
+
+	if (options.requireOne && Object.keys(keys).length === 0) fail(noKeyMessage());
+	return keys;
+}
+
+/**
+ * `--model`, else the model a new agent starts on: asked for by number from the
+ * providers this run registered, or typed as any model id (a custom one
+ * included). `""` when there is nothing to choose from.
+ */
+export async function chooseModel(
+	values: Values,
+	models: readonly ModelInfo[],
+	ask: boolean
+): Promise<string> {
+	const given = modelText(values);
+	if (given !== undefined) return given;
+	if (models.length === 0) return "";
+	if (!ask || !process.stdin.isTTY) return models[0]?.id ?? "";
+
+	// A short list, not the whole catalog: each provider's head is what a default
+	// is usually picked from, and any other id can be typed instead.
+	console.log("\nDefault model");
+	const numbered = new Map<number, ModelInfo>();
+	for (const provider of PROVIDERS) {
+		const group = models.filter((model) => model.provider === provider.id);
+		if (group.length === 0) continue;
+		console.log(`  ${provider.label}`);
+		const shown = group.slice(0, provider.head);
+		for (const model of shown) {
+			numbered.set(numbered.size + 1, model);
+			console.log(`    ${numbered.size}) ${model.label}  ${model.id}`);
+		}
+		if (group.length > shown.length) {
+			console.log(
+				`    … ${group.length - shown.length} more (type an id, e.g. ${provider.id}/<model-id>)`
+			);
+		}
+	}
+	const answer = await askText(`\nNumber [1], or type a model id: `);
+	if (answer === "") return models[0]?.id ?? "";
+	if (/^\d+$/.test(answer)) {
+		const picked = numbered.get(Number(answer));
+		if (picked === undefined) fail(`Choose a number from 1 to ${numbered.size}: ${answer}`);
+		return picked.id;
+	}
+	// Anything else is a model id, a custom one included: the provider answers
+	// for an id this build does not list, so a typo is the provider's to report.
+	return answer;
 }
 
 /** `--port`: 1 to 65535. */
@@ -330,8 +462,8 @@ export interface TargetContext {
 	cwd: string;
 	/** This package's root: the bundles in `dist/` are what a target uploads. */
 	packageRoot: string;
-	/** The Gemini API key the target should inject, when it needs one. */
-	geminiKey: string;
+	/** The provider API keys this run deploys with; a provider without one is not registered. */
+	keys: ProviderKeys;
 	run: typeof run;
 	capture: typeof capture;
 	fail: typeof fail;
@@ -386,10 +518,10 @@ export interface Target {
 	key: string;
 	title: string;
 	detail: string;
-	/** The models this target can run, first one the default. */
-	models: readonly string[];
-	/** Whether `create` needs a Gemini API key for this target. */
-	needsKey: boolean;
+	/** The providers this target runs with no key at all, such as Workers AI on cf. */
+	builtIn: readonly ProviderId[];
+	/** Whether `create` needs at least one provider key for this target. */
+	requiresKey: boolean;
 	/** Create the resources and put the agent on them. */
 	deploy(ctx: TargetContext): Promise<TargetResult>;
 	/** Replace the code, keeping conversations, settings and `AUTH_TOKEN`. */
@@ -403,32 +535,4 @@ export interface Target {
 	 * that cannot find it stops and says what to check.
 	 */
 	locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound>;
-}
-
-/**
- * The Gemini API key to deploy with: `--gemini-key`, else `GEMINI_API_KEY`,
- * else a question. An empty answer means "make one in my project", which the
- * `gcp` target does with the project's own service account, so the key never
- * has to travel through the terminal.
- */
-export async function geminiKeyFor(
-	values: Values,
-	dryRun: boolean
-): Promise<string> {
-	const given = typeof values["gemini-key"] === "string" ? values["gemini-key"].trim() : "";
-	if (given !== "") return given;
-	const fromEnv = (process.env.GEMINI_API_KEY ?? "").trim();
-	if (fromEnv !== "") return fromEnv;
-	if (dryRun) return "";
-	if (!process.stdin.isTTY) {
-		fail(
-			"No Gemini API key.\n" +
-				"  Pass --gemini-key <key> or set the GEMINI_API_KEY environment variable.\n" +
-				"  A key is free at https://aistudio.google.com/apikey (the cf target needs none)."
-		);
-	}
-	const answer = await askText(
-		"Gemini API key — press enter to issue a new one in the same project (https://aistudio.google.com/apikey): "
-	);
-	return answer;
 }

@@ -12,7 +12,7 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { WORKERS_AI_MODELS } from "../../agent/models.ts";
+import { KEYED_PROVIDERS } from "../../agent/models.ts";
 import {
 	fail,
 	randomToken,
@@ -22,9 +22,6 @@ import {
 	type TargetContext,
 	type TargetResult
 } from "../kit.ts";
-
-/** The models Workers AI runs on the free plan; the first is the default. */
-const MODELS = WORKERS_AI_MODELS.map((model) => model.id);
 
 /** The `wrangler` this package was built against, fetched through npx when it is not installed. */
 const WRANGLER_SPEC = `wrangler@${wranglerVersion()}`;
@@ -150,10 +147,16 @@ async function putSecret(
 	}
 }
 
+/** The providers this run was given a key for, in the order `--help` lists them. */
+function keyedProviders(ctx: TargetContext): typeof KEYED_PROVIDERS {
+	return KEYED_PROVIDERS.filter((provider) => (ctx.keys[provider.id] ?? "") !== "");
+}
+
 async function deploy(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values, MODELS);
+	const model = ctx.modelText(ctx.values);
 	const prompt = ctx.promptText(ctx.values);
 	const { token, generated } = ctx.tokenText(ctx.values);
+	const keys = keyedProviders(ctx);
 	const { dir, wrangler } = await prepare(ctx);
 
 	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
@@ -164,7 +167,10 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
 	console.log(`  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)`);
-	console.log(`  - Default model: ${model ?? `${MODELS[0]} (runtime default)`}`);
+	console.log(`  - Default model: ${model ?? "the first Workers AI model (runtime default)"}`);
+	console.log(
+		`  - Providers: Workers AI (built in)${keys.length === 0 ? "" : ` · ${keys.map((provider) => provider.label).join(" · ")}`}`
+	);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
@@ -175,6 +181,11 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  ${shown}`);
 	if (prompt !== "") console.log(`  ${wrangler.shown} secret put SYSTEM_PROMPT --name ${ctx.name}   (value over stdin)`);
 	console.log(`  ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}   (value over stdin)`);
+	// Keys ride as secrets, never as --var: a secret is not on the command line
+	// and not readable back, and the object only has to read it as a binding.
+	for (const provider of keys) {
+		console.log(`  ${wrangler.shown} secret put ${provider.env} --name ${ctx.name}   (value over stdin)`);
+	}
 
 	if (ctx.dryRun) {
 		console.log("\nDry run. Nothing was deployed and no secret was set.");
@@ -210,6 +221,9 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 
 	if (prompt !== "") await putSecret(ctx, wrangler, dir, "SYSTEM_PROMPT", prompt);
 	await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token);
+	for (const provider of keys) {
+		await putSecret(ctx, wrangler, dir, provider.env, ctx.keys[provider.id] ?? "");
+	}
 
 	const url = urlOf(deployed.output, ctx.name);
 	console.log(`\nDeployed: ${ctx.name}`);
@@ -219,7 +233,8 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 }
 
 async function upgrade(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values, MODELS);
+	const model = ctx.modelText(ctx.values);
+	const keys = keyedProviders(ctx);
 	const { dir, wrangler } = await prepare(ctx);
 
 	// Secrets stay on the Worker: they are not part of a deploy and are not touched here.
@@ -230,11 +245,17 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	console.log("\nUpgrade plan");
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log("  - Kept: conversations and memory in the Durable Object SQLite, AUTH_TOKEN, system prompt");
+	console.log("  - Kept: conversations and memory in the Durable Object SQLite, AUTH_TOKEN, system prompt, provider keys");
 	console.log("  - Replaced: the Worker code (dist/cf-worker.mjs)");
 	console.log(`  - Default model: ${model ?? "unchanged (new sessions use the runtime default)"}`);
+	console.log(
+		`  - Provider keys: ${keys.length === 0 ? "unchanged" : `set ${keys.map((provider) => provider.env).join(" · ")}`} (secrets stay on the Worker)`
+	);
 	console.log("\nCommands to run");
 	console.log(`  ${shown}`);
+	for (const provider of keys) {
+		console.log(`  ${wrangler.shown} secret put ${provider.env} --name ${ctx.name}   (value over stdin)`);
+	}
 
 	if (ctx.dryRun) {
 		console.log("\nDry run. Nothing was deployed.");
@@ -248,6 +269,10 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 			fail(`No Worker with that name: ${ctx.name}\n  To create it: ownagent create ${ctx.name} --target cf`);
 		}
 		ctx.fail("Upgrade failed.");
+	}
+
+	for (const provider of keys) {
+		await putSecret(ctx, wrangler, dir, provider.env, ctx.keys[provider.id] ?? "");
 	}
 
 	const url = urlOf(deployed.output, ctx.name);
@@ -377,8 +402,8 @@ export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
 	detail: "Starts right away on the free tier, no card needed. Conversations stay in the Worker's Durable Object SQLite.",
-	models: MODELS,
-	needsKey: false,
+	builtIn: ["cloudflare-workers-ai"],
+	requiresKey: false,
 	deploy,
 	upgrade,
 	destroy,
