@@ -877,16 +877,18 @@ function renderThreads(){
     var label=document.createElement("span");label.className="t-label";
     var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
     label.textContent=title||"New conversation";
-    var meta=document.createElement("span");meta.className="t-meta";
-    meta.textContent="#"+shortId(info.id)+(info.busy?" \\u00b7 running":"");
-    item.appendChild(label);item.appendChild(meta);
+    item.appendChild(label);
+    /* The sidebar names a conversation by its last answer, never by its id. The
+       only second line it ever shows is that the run is still going. */
+    if(info.busy){
+      var meta=document.createElement("span");meta.className="t-meta";
+      meta.textContent="running";
+      item.appendChild(meta);
+    }
     item.addEventListener("click",function(){open(info.id)});
     threadList.appendChild(item);
   });
 }
-/* A thread id the sidebar can print: the front of a UUID, or all of a short
-   id such as the session number a restored conversation falls back to. */
-function shortId(id){var text=String(id||"");return text.length>8?text.slice(0,8):text}
 function loadThreads(){
   return fetch("/threads",{headers:headers()}).then(function(r){
     if(r.status===401){
@@ -911,7 +913,7 @@ function open(id){
   threadId=id;
   renderThreads();
   if(info&&info.lastAnswer)aiText(info.lastAnswer);
-  columnNote("Continuing conversation #"+shortId(id)+" \\u2014 the agent keeps the earlier messages.");
+  columnNote("Continuing conversation \\u2014 the agent keeps the earlier messages.");
   if(!wide.matches)document.body.classList.remove("sb-open");
   input.focus();
 }

@@ -140,16 +140,18 @@ const html = page("mybot");
 check("웹 UI 는 threadId 를 숫자로 정렬하지 않는다", !html.includes("Number(b.id)"), html.match(/Number\(b\.id\)[^\n]{0,40}/)?.[0]);
 check("웹 UI 는 /threads 의 순서를 뒤집어 최신을 위에 둔다", html.includes("threads.slice().reverse()"));
 check("답이 없는 대화는 New conversation 이다", html.includes('label.textContent=title||"New conversation"'));
-check("온전한 threadId 대신 앞 8자만 보여 준다", html.includes("shortId(info.id)") && !html.includes('meta.textContent="#"+info.id'));
+check("웹 UI 는 대화 id 를 화면에 쓰지 않는다", !html.includes("shortId"));
+check(
+	"이어가는 대화 안내에도 id 가 없다",
+	html.includes("Continuing conversation") && !html.includes("Continuing conversation #")
+);
 
-// 페이지가 실제로 그리는 순서와 글자: 생성된 페이지에서 `renderThreads` 와
-// `shortId` 를 떠내, 작은 가짜 DOM 위에서 그대로 돌려 본다.
+// 페이지가 실제로 그리는 순서와 글자: 생성된 페이지에서 `renderThreads` 를
+// 떠내, 작은 가짜 DOM 위에서 그대로 돌려 본다.
 function drawSidebar(list, current) {
 	const from = html.indexOf("function renderThreads(){");
 	const to = html.indexOf("function loadThreads(){");
-	const shortFrom = html.indexOf("function shortId(id){");
-	const source =
-		html.slice(from, to) + html.slice(shortFrom, html.indexOf("\n", shortFrom) + 1);
+	const source = html.slice(from, to);
 	const threadList = {
 		textContent: "",
 		children: [],
@@ -181,7 +183,7 @@ function drawSidebar(list, current) {
 	sandbox.renderThreads();
 	return threadList.children.map((item) => ({
 		label: item.children[0].textContent,
-		meta: item.children[1].textContent
+		meta: item.children[1]?.textContent
 	}));
 }
 
@@ -195,8 +197,8 @@ const drawn = drawSidebar(
 check("웹 UI 는 최신 대화를 위에 그린다", drawn[0]?.label === "두 번째 대화의 답", JSON.stringify(drawn));
 check("답이 없는 대화는 New conversation 으로 나온다", drawn[1]?.label === "New conversation", JSON.stringify(drawn));
 check(
-	"항목에는 UUID 전부가 아니라 앞 8자가 붙는다",
-	drawn[0]?.meta === "#1d8e7f60 \u00b7 running" && drawn[1]?.meta === "#6f2b1c4e",
+	"항목은 id 대신 돌고 있을 때만 running 을 붙인다",
+	drawn[0]?.meta === "running" && drawn[1]?.meta === undefined,
 	JSON.stringify(drawn)
 );
 
