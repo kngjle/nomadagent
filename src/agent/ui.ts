@@ -103,6 +103,10 @@ button{font:inherit;color:inherit}
 #model{flex:none;max-width:46vw;font-size:13px;color:var(--dim);background:transparent;
  border:1px solid var(--line);border-radius:8px;padding:5px 7px;cursor:pointer}
 #model:hover{color:var(--fg)}
+#custom-model{flex:none;width:30vw;max-width:240px;display:none;font:inherit;font-size:13px;
+ color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:8px;padding:5px 7px}
+#custom-model.on{display:block}
+#custom-model::placeholder{color:var(--dim)}
 #log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 .column{max-width:760px;margin:0 auto;padding:16px 16px 28px;display:flex;flex-direction:column;
  gap:22px;min-height:100%}
@@ -259,6 +263,8 @@ details[open]>summary{margin-bottom:8px}
    <button id="sb-toggle" type="button" class="icon" aria-label="Toggle sidebar" title="Toggle sidebar">&#9776;</button>
    <h1>__NAME__</h1>
    <select id="model" aria-label="Select model"></select>
+   <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+    aria-label="Custom model id" placeholder="provider/model-id">
   </header>
   <div id="log" role="log" aria-live="polite">
    <div class="column" id="column">
@@ -305,7 +311,8 @@ details[open]>summary{margin-bottom:8px}
 var column=document.getElementById("column"),logEl=document.getElementById("log"),
     welcome=document.getElementById("welcome"),form=document.getElementById("form"),
     input=document.getElementById("text"),sendButton=document.getElementById("send"),
-    modelSelect=document.getElementById("model"),threadList=document.getElementById("thread-list"),
+    modelSelect=document.getElementById("model"),customModel=document.getElementById("custom-model"),
+    threadList=document.getElementById("thread-list"),
     newButton=document.getElementById("new"),sbToggle=document.getElementById("sb-toggle"),
     sbClose=document.getElementById("sb-close"),scrim=document.getElementById("scrim"),
     lockButton=document.getElementById("lock"),authBox=document.getElementById("auth"),
@@ -915,8 +922,30 @@ function showWelcome(){
   input.focus();
 }
 
-/* The model picker: GET /models fills it and the default model is selected
-   first. A 401 opens the same token prompt /threads does. */
+/* The model picker: GET /models fills it, grouped by provider, with the models
+   this deployment has a key for and the default selected first. The last entry
+   is "Custom model…", which takes any id the provider answers for — a model
+   newer than the build, or an OpenRouter one outside the short list. */
+var PROVIDERS={ "cloudflare-workers-ai":"Workers AI", google:"Google", openai:"OpenAI",
+  anthropic:"Anthropic", openrouter:"OpenRouter" };
+var CUSTOM_MODEL="__custom__";
+function groupModels(list){
+  var groups=[],byProvider={};
+  list.forEach(function(model){
+    var provider=model.provider||"";
+    var group=byProvider[provider];
+    if(!group){
+      group={label:PROVIDERS[provider]||provider,items:[]};
+      byProvider[provider]=group;groups.push(group);
+    }
+    group.items.push(model);
+  });
+  return groups;
+}
+function showCustom(on,focus){
+  customModel.classList.toggle("on",on);
+  if(on&&focus)customModel.focus();
+}
 function loadModels(){
   return fetch("/models",{headers:headers()}).then(function(r){
     if(r.status===401){
@@ -925,16 +954,36 @@ function loadModels(){
     }
     if(!r.ok)return;
     return r.json().then(function(data){
-      var keep=modelSelect.value,list=data.models||[];
+      var keep=modelSelect.value==CUSTOM_MODEL?customModel.value:modelSelect.value;
+      var list=data.models||[];
       modelSelect.textContent="";
-      list.forEach(function(model){
-        var option=document.createElement("option");option.value=model.id;
-        option.textContent=model.label||model.id;modelSelect.appendChild(option);
+      groupModels(list).forEach(function(group){
+        var optgroup=document.createElement("optgroup");
+        optgroup.label=group.label;
+        group.items.forEach(function(model){
+          var option=document.createElement("option");
+          option.value=model.id;option.textContent=model.label||model.id;
+          optgroup.appendChild(option);
+        });
+        modelSelect.appendChild(optgroup);
       });
-      modelSelect.value=keep||data.default||"";
+      var custom=document.createElement("option");
+      custom.value=CUSTOM_MODEL;custom.textContent="Custom model\u2026";
+      modelSelect.appendChild(custom);
+      var wanted=keep||data.default||"";
+      var listed=wanted!==""&&list.some(function(model){return model.id===wanted});
+      modelSelect.value=listed?wanted:"";
+      /* A default (or a model chosen earlier) this list does not carry is shown
+         as the custom id it is, so the picker never claims another model. */
+      if(wanted!==""&&!listed){
+        customModel.value=wanted;modelSelect.value=CUSTOM_MODEL;showCustom(true,false);
+      }
     });
   }).catch(function(){});
 }
+modelSelect.addEventListener("change",function(){
+  showCustom(modelSelect.value===CUSTOM_MODEL,true);
+});
 function loadAll(){loadModels();loadThreads()}
 
 /* ── The MCP drawer ──────────────────────────────────────────────────── */
@@ -1040,7 +1089,8 @@ function run(out){
      writing into its own turn, not into the one now on screen. */
   var thread=threadId,list=messages;
   var payload={threadId:thread,runId:uuid(),messages:list,state:state};
-  if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
+  var model=modelSelect.value===CUSTOM_MODEL?customModel.value.trim():modelSelect.value;
+  if(model)payload.forwardedProps={model:model};
   controller=new AbortController();
   return fetch("/run",{
     method:"POST",
