@@ -77,6 +77,29 @@ export function run(
 	});
 }
 
+/**
+ * `run`, but with the terminal itself attached — for a program that asks its own
+ * questions (the gcloud installer asks where to install and whether to add
+ * itself to the shell rc file). Nothing is collected; only the exit code is read.
+ */
+export function runInteractive(
+	command: string,
+	args: readonly string[],
+	shown: string,
+	cwd: string = process.cwd()
+): Promise<RunResult> {
+	console.log(`\n$ ${shown}`);
+	return new Promise((settle) => {
+		const child = spawn(command, args, {
+			cwd,
+			env: { ...process.env, FORCE_COLOR: "0" },
+			stdio: "inherit"
+		});
+		child.on("error", (error) => settle({ code: 1, output: error.message }));
+		child.on("close", (code) => settle({ code: code ?? 1, output: "" }));
+	});
+}
+
 /** `run`, but the output is collected instead of streamed (when a value is read from it). */
 export function capture(
 	command: string,
@@ -333,6 +356,8 @@ export interface TargetContext {
 	/** The Gemini API key the target should inject, when it needs one. */
 	geminiKey: string;
 	run: typeof run;
+	/** `run` with the terminal attached, for a program that asks its own questions. */
+	runInteractive: typeof runInteractive;
 	capture: typeof capture;
 	fail: typeof fail;
 	askText: typeof askText;
