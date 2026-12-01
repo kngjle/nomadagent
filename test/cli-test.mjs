@@ -8,10 +8,16 @@
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
+//  - gcp create 는 Cloud Run API 가 꺼져 있어 describe 가 실패해도 멈추지 않고 API 활성화·배포로 넘어간다.
+//  - gcp 존재 확인이 정말 알 수 없는 오류로 실패하면 gcloud 가 한 말을 함께 보여 준다.
 //  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
 //  - list 가 타깃마다 지금 있는 에이전트를 스스로 조회한다: server 는 agents/<이름>/agent.env 와 pid,
 //    gcp 는 FIRESTORE_DATABASE 가 agent-<이름>·<이름>-db 인 서비스만, cf 는 AGENT DO 바인딩이 있는 Worker 만.
 //    읽을 수 없는 타깃은 건너뛰고 나머지는 계속 내되, --target 으로 지목한 타깃이면 실패한다.
+//  - gcloud: 로그인한 계정이 없을 때의 "No credentialed accounts." 를 계정으로 읽지 않고 로그인하며,
+//    ~/google-cloud-sdk 에 이미 있는 gcloud 는 PATH 에 붙여 쓰고, 새 설치는 사용자가 직접 답하도록
+//    터미널을 붙여(runInteractive) 실행한다 (셸 rc 파일은 직접 읽거나 고치지 않는다).
+//  - gcloud: 프로젝트 목록이 비면 어떤 계정으로 조회했는지와 gcloud auth login·projects create 를 안내한다.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +28,8 @@ import { HttpStatusError, parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, stage } from "../src/cli/kit.ts";
+import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
+import { ensureGcloud, ensureGcloudAuth, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -812,6 +819,95 @@ check(
 	unknownGcpError !== null && unknownGcp.ran.length === 0,
 	`${String(unknownGcpError?.message)} ${JSON.stringify(unknownGcp.ran.map((entry) => entry.args))}`
 );
+check(
+	"gcp 존재 확인이 실패하면 gcloud 가 한 말을 함께 보여 준다",
+	unknownGcpError !== null && unknownGcpError.message.includes("ERROR: PERMISSION_DENIED"),
+	String(unknownGcpError?.message)
+);
+
+// gcp: describe 가 "그 이름의 서비스는 없다"고 답하는 두 가지 — Cloud Run API 가 꺼져
+// 있을 때와 gcloud 가 `Cannot find service [name]` 이라고 할 때 — 에는 존재를 모르는
+// 채로 멈추지 않고 다음 단계인 `gcloud services enable run.googleapis.com …` 로
+// 그대로 이어 간다 (회귀).
+const absentServiceCases = [
+	{
+		why: "Cloud Run API 미활성화 오류(1)",
+		text: "ERROR: (gcloud.run.services.describe) PERMISSION_DENIED: Cloud Run Admin API has not been used in project my-project before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/run.googleapis.com/overview?project=my-project then retry."
+	},
+	{
+		why: "Cloud Run API 미활성화 오류(2)",
+		text: "ERROR: (gcloud.run.services.describe) FAILED_PRECONDITION: API [run.googleapis.com] not enabled on project [my-project]. Enable the API and try again."
+	},
+	{ why: "Cannot find service 응답", text: "ERROR: (gcloud.run.services.describe) Cannot find service [newbot]" }
+];
+for (const { why, text } of absentServiceCases) {
+	let deployed = false;
+	const absentGcp = recordingCtx("newbot", { project: "my-project" }, (command, args) => {
+		if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+		if (args[0] === "auth" && args[1] === "print-access-token") return { code: 0, output: "ya29.access-token" };
+		if (args[0] === "run" && args[2] === "describe") {
+			return deployed
+				? { code: 0, output: "https://newbot-abc.a.run.app\n" }
+				: { code: 1, output: text };
+		}
+		if (args[0] === "firestore" && args[2] === "describe")
+			return { code: 0, output: "name: projects/my-project/databases/newbot-db\n" };
+		return { code: 0, output: "" };
+	});
+	// `gcloud run deploy` 는 run() 으로 나간다: 그 뒤의 describe 는 서비스를 본다.
+	const recordRun = absentGcp.ctx.run;
+	absentGcp.ctx.run = async (command, args, shown) => {
+		if (args[0] === "run" && args[1] === "deploy") deployed = true;
+		return recordRun(command, args, shown);
+	};
+	const savedFetchForGcp = globalThis.fetch;
+	globalThis.fetch = async (url) => {
+		const text = String(url);
+		if (text.endsWith("/health")) return { ok: true, status: 200, text: async () => "" };
+		// The indexes are already there, so the deploy does not wait for them to build.
+		const collection = text.split("/collectionGroups/")[1]?.split("/")[0] ?? "";
+		return {
+			ok: true,
+			status: 200,
+			text: async () =>
+				JSON.stringify({
+					indexes: [
+						{
+							name: `projects/my-project/databases/newbot-db/collectionGroups/${collection}/indexes/idx`,
+							queryScope: "COLLECTION",
+							fields: [{ fieldPath: "__name__", order: "DESCENDING" }],
+							state: "READY"
+						}
+					]
+				})
+		};
+	};
+	let absentError = null;
+	const absentLines = await withLogs(async () => {
+		absentError = await errorOf(() => realGcp.deploy(absentGcp.ctx));
+	});
+	globalThis.fetch = savedFetchForGcp;
+	const ranLines = absentGcp.ran.map((entry) => entry.args.join(" "));
+	check(
+		`gcp create 는 ${why}에서 '서비스 없음'으로 읽는다`,
+		absentError === null,
+		`${String(absentError?.message)} ${JSON.stringify(ranLines)}`
+	);
+	check(
+		`gcp create 는 ${why}에서 services enable 로 진행한다`,
+		absentGcp.ran.some(
+			(entry) => entry.args[0] === "services" && entry.args[1] === "enable" && entry.args.includes("run.googleapis.com")
+		),
+		JSON.stringify(ranLines)
+	);
+	check(
+		`gcp create 는 ${why}에서 배포까지 간다`,
+		absentGcp.ran.some((entry) => entry.args[0] === "run" && entry.args[1] === "deploy") &&
+			absentLines.some((line) => line.includes("Deployed: newbot")),
+		JSON.stringify(ranLines)
+	);
+}
 
 cleanStages();
 
@@ -1076,6 +1172,276 @@ check(
 	badTarget.result.code === 1 && badTarget.lines.some((line) => line.includes("--target must be one of")),
 	`${badTarget.result.code} ${badTarget.lines.join(" | ")}`
 );
+
+// ── gcloud: 미로그인 오판 · PATH 자동 인식 (회귀) ────────────────────────
+// `gcloud auth list` 는 로그인한 계정이 없어도 exit 0 으로 stderr 에
+// "No credentialed accounts." 와 로그인 안내를 쓴다. capture() 가 stdout·stderr 를
+// 합치므로 그 문장을 계정으로 읽으면 로그인을 건너뛰고 엉뚱한 값을 계정으로 쓴다.
+// 또 ~/google-cloud-sdk 에 이미 깔린 gcloud 는 PATH 에 없을 뿐인데 다시 설치를 묻는다.
+const noCredentialText = "No credentialed accounts.\n\nTo login, run:\n  $ gcloud auth login `ACCOUNT`";
+
+/** A context for the gcloud library: capture answers from `answerCapture`, run is recorded. */
+function gcloudCtx(answerCapture, options = {}) {
+	const ran = [];
+	const captured = [];
+	const answers = [...(options.answers ?? [])];
+	return {
+		ran,
+		captured,
+		ctx: {
+			name: "gcptest",
+			values: {},
+			dryRun: false,
+			cwd: packageRoot,
+			packageRoot,
+			geminiKey: "",
+			run: async (command, args, shown) => {
+				ran.push({ command, args, shown });
+				return options.onRun === undefined ? { code: 0, output: "" } : options.onRun(command, args);
+			},
+			capture: async (command, args, shown) => {
+				captured.push({ command, args, shown });
+				return answerCapture(command, args, shown);
+			},
+			fail: (message) => {
+				throw new Error(message);
+			},
+			askText: async () => answers.shift() ?? "",
+			runInteractive: async (command, args, shown) => {
+				ran.push({ command, args, shown, interactive: true });
+				return options.onInteractive === undefined ? { code: 0, output: "" } : options.onInteractive(command, args);
+			},
+			confirm: async () => true,
+			confirmNo: async () => false,
+			approveDestroy: async () => false,
+			findBinary: () => null,
+			promptText: () => "",
+			tokenText: () => ({ token: "", generated: false }),
+			modelText: () => undefined,
+			portOf: () => 8787,
+			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
+			stage,
+			ensureBundle
+		}
+	};
+}
+
+/** Run `fn` with a stdin that is not a terminal, whatever this test was started from. */
+async function withNoTTY(fn) {
+	const saved = process.stdin;
+	Object.defineProperty(process, "stdin", { value: { isTTY: false }, configurable: true });
+	try {
+		return await fn();
+	} finally {
+		Object.defineProperty(process, "stdin", { value: saved, configurable: true });
+	}
+}
+
+/** Put an environment variable back, dropping it when it was not set before. */
+function restoreEnv(key, value) {
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
+
+const idleAuth = gcloudCtx(() => ({ code: 0, output: noCredentialText }));
+const noActiveError = await withNoTTY(() => errorOf(() => ensureGcloudAuth(idleAuth.ctx)));
+check(
+	"No credentialed accounts. 를 계정으로 읽지 않는다 (비대화형이면 No active gcloud account)",
+	noActiveError !== null && noActiveError.message.includes("No active gcloud account") && idleAuth.ran.length === 0,
+	`${String(noActiveError?.message)} ${JSON.stringify(idleAuth.ran.map((entry) => entry.args))}`
+);
+
+const signedAuth = gcloudCtx(() => ({ code: 0, output: "me@example.com\n" }));
+const signedError = await withNoTTY(() => errorOf(() => ensureGcloudAuth(signedAuth.ctx)));
+check("계정이 있으면 로그인하지 않는다", signedError === null && signedAuth.ran.length === 0, String(signedError?.message));
+
+// 대화형이면 로그인까지 간다: 로그인 전에는 미인증, 로그인 뒤에는 계정이 보인다.
+let loggedIn = false;
+const loginAuth = gcloudCtx(
+	(command, args) =>
+		args[0] === "auth" && args[1] === "list"
+			? { code: 0, output: loggedIn ? "me@example.com\n" : noCredentialText }
+			: { code: 0, output: "" },
+	{
+		onRun: (command, args) => {
+			if (args.join(" ") === "auth login") loggedIn = true;
+			return { code: 0, output: "" };
+		}
+	}
+);
+let loginError = null;
+await withAnswers([], () =>
+	withLogs(async () => {
+		loginError = await errorOf(() => ensureGcloudAuth(loginAuth.ctx));
+	})
+);
+check(
+	"미인증이면 gcloud auth login 을 실행하고 다시 확인한다",
+	loginError === null &&
+		loginAuth.ran.some((entry) => entry.args.join(" ") === "auth login") &&
+		loginAuth.captured.filter((entry) => entry.args.includes("list")).length === 2,
+	`${String(loginError?.message)} ${JSON.stringify(loginAuth.ran.map((entry) => entry.args))}`
+);
+
+// ~/google-cloud-sdk 에 이미 있는 gcloud: PATH 에만 없을 때 다시 설치를 묻지 않는다.
+const sdkHome = mkdtempSync(join(tmpdir(), "ownagent-sdk-"));
+mkdirSync(join(sdkHome, "google-cloud-sdk", "bin"), { recursive: true });
+writeFileSync(join(sdkHome, "google-cloud-sdk", "bin", "gcloud"), "#!/bin/sh\necho 'Google Cloud SDK 500.0.0'\n", { mode: 0o755 });
+const savedHome = process.env.HOME;
+const savedPath = process.env.PATH;
+process.env.HOME = sdkHome;
+process.env.PATH = "/usr/bin:/bin";
+let askedInstall = false;
+let onPathWhenVerified = false;
+const sdkCtx = gcloudCtx(() => {
+	onPathWhenVerified = (process.env.PATH ?? "").split(":").includes(sdkBin());
+	return onPathWhenVerified ? { code: 0, output: "Google Cloud SDK 500.0.0\n" } : { code: 1, output: "spawn gcloud ENOENT" };
+});
+sdkCtx.ctx.confirm = async () => {
+	askedInstall = true;
+	return false;
+};
+let sdkError = null;
+const sdkLines = await withLogs(() =>
+	withNoTTY(async () => {
+		sdkError = await errorOf(() => ensureGcloud(sdkCtx.ctx));
+	})
+);
+restoreEnv("HOME", savedHome);
+restoreEnv("PATH", savedPath);
+check(
+	"~/google-cloud-sdk/bin 의 gcloud 를 PATH 앞에 붙여 다시 확인한다",
+	sdkError === null && onPathWhenVerified && sdkCtx.captured.length === 2,
+	`${String(sdkError?.message)} ${JSON.stringify(sdkCtx.captured.map((entry) => entry.args))}`
+);
+check("이미 깔린 gcloud 때문에 다시 설치를 묻지 않는다", askedInstall === false, String(askedInstall));
+check("PATH 에서 찾았다고 알린다", sdkLines.some((line) => line.includes("Found gcloud at")), sdkLines.join(" | "));
+check("찾은 경로만으로는 셸 rc 를 건드리지 않는다", !existsSync(join(sdkHome, ".zshrc")));
+
+// 새 설치는 공식 설치 스크립트의 질문에 사용자가 답한다: --disable-prompts 없이, 터미널을 붙여.
+const freshHome = mkdtempSync(join(tmpdir(), "ownagent-gcloud-install-"));
+const installHome = process.env.HOME;
+const installPath = process.env.PATH;
+process.env.HOME = freshHome;
+process.env.PATH = "/usr/bin:/bin";
+let installedGcloud = false;
+let installRan = null;
+const installCtx = gcloudCtx(
+	() =>
+		installedGcloud
+			? { code: 0, output: "Google Cloud SDK 500.0.0\n" }
+			: { code: 1, output: "spawn gcloud ENOENT" },
+	{
+		onInteractive: (command, args) => {
+			installRan = { command, args };
+			// The official installer asks for a directory, then writes the SDK there.
+			mkdirSync(join(freshHome, "google-cloud-sdk", "bin"), { recursive: true });
+			writeFileSync(join(freshHome, "google-cloud-sdk", "bin", "gcloud"), "#!/bin/sh\necho 'Google Cloud SDK 500.0.0'\n", { mode: 0o755 });
+			installedGcloud = true;
+			return { code: 0, output: "" };
+		}
+	}
+);
+let installError = null;
+const installLines = await withAnswers([], () =>
+	withLogs(async () => {
+		installError = await errorOf(() => ensureGcloud(installCtx.ctx));
+	})
+);
+const installedBin = join(freshHome, "google-cloud-sdk", "bin");
+const installedOnPath = (process.env.PATH ?? "").split(":").includes(installedBin);
+restoreEnv("HOME", installHome);
+restoreEnv("PATH", installPath);
+check(
+	"설치 스크립트를 --disable-prompts 없이 대화형(runInteractive)으로 실행한다",
+	installRan !== null && installRan.command === "bash" && installRan.args.length === 1 && !installRan.args.includes("--disable-prompts"),
+	JSON.stringify(installRan)
+);
+check(
+	"설치가 끝나면 ~/google-cloud-sdk/bin 을 PATH 에 붙여 다시 확인한다",
+	installError === null && installedOnPath && installCtx.captured.length === 2,
+	`${String(installError?.message)} ${installedOnPath} ${installCtx.captured.length}`
+);
+check(
+	"ownagent 는 셸 rc 파일을 직접 만들지 않는다",
+	!existsSync(join(freshHome, ".zshrc")) && !existsSync(join(freshHome, ".bashrc"))
+);
+check("설치 안내가 터미널에서 직접 답한다고 말한다", installLines.some((line) => line.includes("answered")), installLines.join(" | "));
+
+// runInteractive 는 터미널을 붙여 실행하고 자식의 종료 코드를 돌려준다.
+const interactiveExit = await runInteractive(process.execPath, ["-e", "process.exit(3)"], "node -e 'process.exit(3)'");
+check("runInteractive 는 자식 프로세스의 종료 코드를 돌려준다", interactiveExit.code === 3, String(interactiveExit.code));
+
+// 프로젝트 목록이 비었을 때: 어떤 계정으로 조회했는지와 두 가지 해결법을 안내한다.
+const noProjectsCtx = gcloudCtx((command, args) => {
+	if (args[0] === "config" && args[1] === "get-value") return { code: 0, output: "(unset)\n" };
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com\n" };
+	if (args[0] === "projects") return { code: 0, output: "" };
+	return { code: 0, output: "" };
+});
+const noDefaultError = await withNoTTY(() => errorOf(() => resolveProject(noProjectsCtx.ctx, "")));
+check(
+	"기본 프로젝트가 없으면 어떤 계정인지와 --project·gcloud auth login 을 안내한다",
+	noDefaultError !== null &&
+		noDefaultError.message.includes("me@example.com") &&
+		noDefaultError.message.includes("gcloud auth login") &&
+		noDefaultError.message.includes("--project"),
+	String(noDefaultError?.message)
+);
+
+let switchedAccount = false;
+const switchAccount = gcloudCtx(
+	(command, args) => {
+		if (args[0] === "config" && args[1] === "get-value") return { code: 0, output: "(unset)\n" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com\n" };
+		if (args[0] === "projects") return { code: 0, output: switchedAccount ? "team-proj\n" : "" };
+		return { code: 0, output: "" };
+	},
+	{
+		answers: ["1", "team-proj"],
+		onRun: (command, args) => {
+			if (args.join(" ") === "auth login") switchedAccount = true;
+			return { code: 0, output: "" };
+		}
+	}
+);
+let switchedProject = "";
+const switchLines = await withAnswers([], () =>
+	withLogs(async () => {
+		switchedProject = await resolveProject(switchAccount.ctx, "");
+	})
+);
+check(
+	"프로젝트가 없으면 다른 계정으로 로그인할지, 새 프로젝트를 만들지 고를 수 있다",
+	switchLines.some((line) => line.includes("No Google Cloud project was found while signed in as me@example.com")) &&
+		switchLines.some((line) => line.includes("gcloud auth login")) &&
+		switchLines.some((line) => line.includes("gcloud projects create")),
+	switchLines.join(" | ")
+);
+check(
+	"1번을 고르면 gcloud auth login 뒤 다시 조회해 그 프로젝트를 쓴다",
+	switchAccount.ran.some((entry) => entry.args.join(" ") === "auth login") && switchedProject === "team-proj",
+	`${switchedProject} ${JSON.stringify(switchAccount.ran.map((entry) => entry.args))}`
+);
+
+const noisyProjects = gcloudCtx(
+	(command, args) => {
+		if (args[0] === "config" && args[1] === "get-value") return { code: 0, output: "(unset)\n" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com\n" };
+		if (args[0] === "projects") return { code: 0, output: "WARNING: something to know\nmy-project\n" };
+		return { code: 0, output: "" };
+	},
+	{ answers: ["my-project"] }
+);
+let noisyChosen = "";
+await withAnswers([], () =>
+	withLogs(async () => {
+		noisyChosen = await resolveProject(noisyProjects.ctx, "");
+	})
+);
+check("projects list 의 경고 줄을 프로젝트 ID 로 읽지 않는다", noisyChosen === "my-project", String(noisyChosen));
+
+for (const dir of [sdkHome, freshHome]) rmSync(dir, { recursive: true, force: true });
 
 // ── 도움말 ──────────────────────────────────────────────────────────
 const helped = await runCli(["--help"], { targets: [cf] });
