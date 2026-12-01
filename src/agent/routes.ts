@@ -26,7 +26,7 @@ export interface ThreadInfo {
 /** What the routes need from the runtime: the agent, as an HTTP caller sees it. */
 export interface AgentApi {
 	/** The models `GET /models` lists, with this deployment's default. */
-	modelList(): { default: string; models: readonly ModelInfo[] };
+	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
 	/** `GET /threads`: the newest threads, each with the conversation behind it. */
 	listThreads(): Promise<ThreadInfo[]>;
 	mcpState(): Promise<McpState>;
@@ -157,7 +157,7 @@ export async function handle(
 	}
 
 	if (url.pathname === "/models" && request.method === "GET") {
-		return Response.json(agent.modelList());
+		return Response.json(await agent.modelList());
 	}
 
 	// The owner's whole state, and the same state put back. Both are token-guarded
@@ -253,7 +253,7 @@ export async function handle(
 			return Response.json({ error: "body must be JSON" }, { status: 400 });
 		}
 
-		const run = runAgentInput(body, agent.modelList().models);
+		const run = runAgentInput(body);
 		if ("error" in run) {
 			// Nothing ran, so the refusal is a plain 400 instead of a RUN_ERROR on a stream.
 			return Response.json({ error: run.error }, { status: 400 });

@@ -8,7 +8,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai/utils/text";
 import type { ConversationView, EntryRecord, LiveState, ToolSlot } from "@earendil-works/pi-durable";
-import { findModel, type ModelInfo } from "./models.ts";
 
 /** AG-UI's protocol version, as `RUN_STARTED.protocolVersion` reports it. */
 const PROTOCOL_VERSION = "1.0";
@@ -166,7 +165,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
  * carries `resume` continues from the interrupt answers instead. A refusal
  * never opens a stream.
  */
-export function runAgentInput(body: unknown, models: readonly ModelInfo[]): AgentRun | { error: string } {
+export function runAgentInput(body: unknown): AgentRun | { error: string } {
 	if (typeof body !== "object" || body === null || Array.isArray(body)) {
 		return { error: "body must be a JSON object" };
 	}
@@ -206,15 +205,18 @@ export function runAgentInput(body: unknown, models: readonly ModelInfo[]): Agen
 	if (tools.length > 0) run.tools = tools;
 
 	// AG-UI has no `model` field: a client's own options ride in `forwardedProps`.
+	// Any id the deployment can resolve is kept — a listed one, a provider-prefixed
+	// one, or a custom model id — so a model newer than this build still runs.
 	const forwarded = input.forwardedProps;
 	const model =
 		typeof forwarded === "object" && forwarded !== null && !Array.isArray(forwarded)
 			? (forwarded as Record<string, unknown>).model
 			: undefined;
 	if (model !== undefined) {
-		const chosen = findModel(model, models);
-		if (chosen === undefined) return { error: "unsupported model" };
-		run.model = chosen.id;
+		if (typeof model !== "string" || model.trim() === "") {
+			return { error: "forwardedProps.model must be a non-empty string" };
+		}
+		run.model = model.trim();
 	}
 	return run;
 }

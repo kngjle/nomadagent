@@ -96,8 +96,12 @@ export interface AgentOptions {
 	threads: AgentThreads;
 	/** The models `GET /models` offers, in picker order. */
 	models: readonly ModelInfo[];
-	/** The resolved model each offered id names, for `setModel()`. */
-	switchable: ReadonlyMap<string, Model<Api>>;
+	/**
+	 * The model a request or a stored session names, custom ids included; a
+	 * `{ provider, modelId }` is a session's own model, which may be a custom id
+	 * the picker never listed. `undefined` means this deployment cannot run it.
+	 */
+	resolveModel(value: string | { provider: string; modelId: string }): Model<Api> | undefined;
 	/** The model a new session starts on. */
 	defaultModel: Model<Api>;
 	/** The agent's instructions; `""` keeps pi's own prompt. */
@@ -300,34 +304,27 @@ export class Agent {
 	 *
 	 * A request that names no model leaves the session on the model it holds:
 	 * the default applies only at creation, and that is what keeps a
-	 * conversation on the model it was switched to. The exception is a stored
-	 * model this build no longer offers — an older deploy left sessions on a
-	 * model a free plan cannot call — which goes back to the default.
+	 * conversation on the provider and model it was switched to. The exception
+	 * is a stored model this deployment can no longer run — an older deploy left
+	 * sessions on a provider whose key is gone — which goes back to the default.
 	 *
-	 * Read the stored settings and write only when they differ: `configure` is
-	 * a commit, and doing it on every turn would grow pi's log for nothing.
+	 * Read the stored settings and write only when they differ: `setModel` is a
+	 * commit, and doing it on every turn would grow pi's log for nothing.
 	 */
 	private async useModel(session: AgentSession, requested?: string): Promise<string> {
 		const current = (await session.settings()).model;
-		const offered =
-			current !== undefined && this.options.models.some((model) => model.id === current.modelId);
-		const target =
-			requested !== undefined
-				? this.options.switchable.get(requested)
-				: offered
+		const active =
+			(requested === undefined
+				? current === undefined
 					? undefined
-					: this.options.defaultModel;
-		let id = current?.modelId ?? this.options.defaultModel.id;
-		if (
-			target !== undefined &&
-			!(current?.provider === target.provider && current.modelId === target.id)
-		) {
-			await session.setModel(target);
-			id = target.id;
+					: this.options.resolveModel(current)
+				: this.options.resolveModel(requested)) ?? this.options.defaultModel;
+		if (!(current?.provider === active.provider && current.modelId === active.id)) {
+			await session.setModel(active);
 		}
-		await this.useThinking(session, id);
+		await this.useThinking(session, active);
 		await this.useInstructions(session);
-		return id;
+		return active.id;
 	}
 
 	/**
@@ -349,9 +346,8 @@ export class Agent {
 	 * whose metadata says `reasoning: true`, `"off"` for one that does not, so a
 	 * provider that cannot reason is never sent a reasoning option.
 	 */
-	private async useThinking(session: AgentSession, modelId: string): Promise<void> {
-		const reasoning = (this.options.switchable.get(modelId) ?? this.options.defaultModel).reasoning;
-		const wanted: ModelThinkingLevel = reasoning ? REASONING_LEVEL : "off";
+	private async useThinking(session: AgentSession, model: Model<Api>): Promise<void> {
+		const wanted: ModelThinkingLevel = model.reasoning ? REASONING_LEVEL : "off";
 		const agent = await session.settings();
 		if (agent.thinkingLevel === wanted) return;
 		await session.configure({ thinkingLevel: wanted });
