@@ -324,9 +324,8 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 	const text = await envOf(ctx, dir);
 	if (text === "") {
 		ctx.fail(
-			`No agent.env at ${host === "" ? dir : `${host}:${dir}`}, so the agent's URL and AUTH_TOKEN could not be read.\n` +
-				`  Pass them: ownagent move ${ctx.name} --from server --to <target> --url <url> --token <token>\n` +
-				"  (If it was created with --dir, give the same --dir here.)"
+			`No agent.env at ${host === "" ? dir : `${host}:${dir}`}, so the agent's URL could not be read.\n` +
+				"  (If it was created with --dir or --host, give the same --dir or --host here.)"
 		);
 	}
 	const port = envValue(text, "PORT") || String(ctx.portOf(ctx.values));

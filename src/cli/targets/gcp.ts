@@ -543,9 +543,8 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 	if (described.code !== 0 || missing) {
 		if (!missing) gcpHint(described.output);
 		ctx.fail(
-			`Could not read the Cloud Run service ${ctx.name} in ${region}${project === "" ? "" : ` (project ${project})`}, so its URL and AUTH_TOKEN are unknown.\n` +
-				`  Pass them: ownagent move ${ctx.name} --from gcp --to <target> --url <url> --token <token>\n` +
-				"  (If it runs in another region or project, give --region or --project.)"
+			`Could not read the Cloud Run service ${ctx.name} in ${region}${project === "" ? "" : ` (project ${project})`}, so its URL is unknown.\n` +
+				"  If it runs in another region or project, give --region or --project."
 		);
 	}
 	const start = described.output.indexOf("{");
@@ -557,12 +556,8 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 	}
 	const url = (at(service, ["status", "url"]) || at(service, ["status", "address", "url"])).replace(/\/+$/, "");
 	const token = envIn(service, "AUTH_TOKEN");
-	if (url === "" && want.url) {
-		ctx.fail(
-			`The Cloud Run service ${ctx.name} was read but has no URL in it.\n` +
-				`  Check it: ${shown}\n` +
-				`  Or pass: --url https://${ctx.name}-<hash>.${region}.run.app`
-		);
+	if (url === "") {
+		ctx.fail(`The Cloud Run service ${ctx.name} was read but has no URL in it.\n  Check it: ${shown}`);
 	}
 	return { url, token: want.token ? token : "" };
 }

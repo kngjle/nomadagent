@@ -3,7 +3,8 @@
 //   node test/cli-test.mjs
 //  - 인자 파싱: --이름 값 · --이름=값 · 불리언 · 위치 인자 · 모르는 옵션.
 //  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
-//  - move 가 원본 /_export → 대상 create(같은 토큰) → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - move 가 원본 /_export → 대상 create(새 토큰 발급) → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - move 는 --url 을 받지 않는다: 주소는 언제나 원본 타깃이 찾고, --token 은 원본 토큰이다.
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
@@ -49,6 +50,7 @@ check("도움말에 네 명령이 있다", ["create", "upgrade", "move", "delete
 check("도움말에 dev 명령이 없다", !help.includes("ownagent dev"));
 check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
 check("도움말이 영어다", ["Usage", "Targets (--target)", "Common options", "Target options", "Delete"].every((word) => help.includes(word)), help.split("\n")[0]);
+check("도움말에 --url 옵션이 없다", !help.includes("--url"), help.split("\n").filter((line) => line.includes("--url")).join(" | "));
 check("모르는 옵션 오류가 영어다", parse(["-x"]).error === "Unknown option: -x", String(parse(["-x"]).error));
 
 // ── 가짜 타깃 ───────────────────────────────────────────────────────────
@@ -109,6 +111,8 @@ await runCli(["delete", "mybot", "--target", "server", "--yes"], { targets: [cf,
 check("delete 가 destroy 를 부른다", calls.length === 1 && calls[0].kind === "destroy" && calls[0].target === "server", JSON.stringify(calls));
 
 // ── move ────────────────────────────────────────────────────────────────
+// 대상은 원본 토큰을 복사하지 않고 자기 AUTH_TOKEN 을 새로 발급하고, 원본은 자기 토큰을 지킨다.
+// 주소는 언제나 원본 타깃이 찾는다 (--url 옵션은 없다).
 const snapshot = {
 	format: "ownagent.state",
 	version: 1,
@@ -146,27 +150,53 @@ const moveTransport = {
 	}
 };
 
+// One source target that knows its own address and token, as every real target does.
+function sourceTarget(key, calls, timeline = null, token = "found-token") {
+	return fakeTarget(key, calls, timeline, {
+		locate: (want) => ({ url: `https://${key}.test/found`, token: want.token ? token : "" })
+	});
+}
+
 calls.length = 0;
 seen.length = 0;
 timeline.length = 0;
 const moved = await runCli(
-	["move", "mybot", "--from", "cf", "--to", "gcp", "--url", "https://cf.test/mybot", "--token", "src-token", "--yes"],
-	{ targets: [cf, gcp, server], move: moveTransport }
+	["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"],
+	{ targets: [sourceTarget("cf", calls, timeline), gcp, server], move: moveTransport }
 );
 check(
-	"move 순서: export → deploy → import → 확인 → 원본 정리",
-	JSON.stringify(timeline) === JSON.stringify(["export", "deploy:gcp", "import", "health", "threads", "destroy:cf"]),
+	"move 순서: 원본 조회(주소) → export → deploy → import → 확인 → 원본 정리",
+	JSON.stringify(timeline) === JSON.stringify(["locate:cf", "export", "deploy:gcp", "import", "health", "threads", "destroy:cf"]),
 	timeline.join(" → ")
 );
-check("원본 토큰으로 내보낸다", seen[0].token === "src-token" && seen[0].url === "https://cf.test/mybot", JSON.stringify(seen[0]));
-check("대상도 같은 토큰으로 만든다", calls[0].values.token === "src-token", JSON.stringify(calls[0].values));
-check("대상에 같은 토큰으로 넣는다", seen[1].token === "src-token" && seen[1].url === "https://gcp.test/mybot", JSON.stringify(seen[1]));
-check("이사한 주소를 돌려준다", moved.url === "https://gcp.test/mybot", String(moved.url));
+check(
+	"원본 타깃이 찾은 주소로, --token 으로 준 토큰으로 내보낸다",
+	seen[0].token === "src-token" && seen[0].url === "https://cf.test/found",
+	JSON.stringify(seen[0])
+);
+const firstDeploy = calls.find((entry) => entry.kind === "deploy");
+check(
+	"대상은 원본 토큰을 받지 않고 --token 도 넘기지 않는다 (새 토큰을 스스로 발급)",
+	firstDeploy !== undefined && firstDeploy.values.token === undefined && firstDeploy.values["generate-token"] === undefined,
+	JSON.stringify(firstDeploy?.values)
+);
+const firstImport = seen.find((entry) => entry.kind === "import");
+const firstThreads = seen.find((entry) => entry.kind === "threads");
+check(
+	"대상의 새 토큰으로 /_import·/threads 한다 (원본 토큰이 아니다)",
+	typeof firstImport?.token === "string" &&
+		firstImport.token.length >= 40 &&
+		firstImport.token !== "src-token" &&
+		firstThreads?.token === firstImport.token &&
+		firstImport.url === "https://gcp.test/mybot",
+	JSON.stringify(seen)
+);
+check("이사한 주소와 새 토큰을 돌려준다", moved.url === "https://gcp.test/mybot" && moved.token === firstImport?.token, JSON.stringify(moved));
 
 calls.length = 0;
 seen.length = 0;
-await runCli(["move", "mybot", "--from", "cf", "--to", "server", "--url", "https://cf.test/mybot", "--token", "src-token"], {
-	targets: [cf, gcp, server],
+await runCli(["move", "mybot", "--from", "cf", "--to", "server", "--token", "src-token"], {
+	targets: [sourceTarget("cf", calls), gcp, server],
 	move: moveTransport
 });
 check(
@@ -179,14 +209,23 @@ check("확인 없이도 이사는 한다", calls.some((entry) => entry.kind === 
 calls.length = 0;
 seen.length = 0;
 await runCli(
-	["move", "mybot", "--from", "cf", "--to", "gcp", "--url", "https://cf.test/mybot", "--token", "src-token", "--dry-run"],
-	{ targets: [cf, gcp, server], move: moveTransport }
+	["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--dry-run"],
+	{ targets: [sourceTarget("cf", calls), gcp, server], move: moveTransport }
 );
 check("move --dry-run 은 아무것도 부르지 않는다", calls.length === 0 && seen.length === 0, `${calls.length}/${seen.length}`);
 
-// ── move: --from/--to 대화형 선택, --url/--token 자동 조회 (회귀) ──────
-// 원본 타깃의 locate() 가 주소·토큰을 알려 주면 그 값으로 내보내고, 이사한 대상도 그 토큰으로
-// 만들어야 한다. 값이 주어졌을 때는 묻지 않고, --dry-run 은 아무것도 조회·변경하지 않는다.
+// `--url` 은 없어진 옵션이다: 줘도 타깃이 찾은 주소를 쓴다.
+seen.length = 0;
+const staleCalls = [];
+await runCli(
+	["move", "mybot", "--from", "cf", "--to", "gcp", "--url", "https://stale.test", "--token", "src-token", "--yes"],
+	{ targets: [sourceTarget("cf", staleCalls), fakeTarget("gcp", staleCalls, null, {})], move: moveTransport }
+);
+check("--url 을 줘도 무시하고 원본 타깃이 찾은 주소를 쓴다", seen[0].url === "https://cf.test/found", JSON.stringify(seen[0]));
+
+// ── move: --from/--to 대화형 선택, 원본 타깃에서 주소·토큰 찾기 (회귀) ──
+// 주소는 언제나 원본 타깃의 locate() 가 알려 주고, 토큰은 --token 이 없을 때만 묻는다.
+// 이사한 대상은 그 토큰을 받지 않고 새로 발급한다. --dry-run 은 아무것도 조회하지 않는다.
 /** Run `fn` with a stdin that answers like a person at a terminal: one line per question. */
 async function withAnswers(answers, fn) {
 	const fake = new PassThrough();
@@ -225,8 +264,12 @@ async function withLogs(fn) {
 
 seen.length = 0;
 const lookedUpCalls = [];
+let lookedUpWant = null;
 const lookedUpGcp = fakeTarget("gcp", lookedUpCalls, null, {
-	locate: (want) => ({ url: "https://found.test/mybot", token: "found-token", want })
+	locate: (want) => {
+		lookedUpWant = want;
+		return { url: "https://found.test/mybot", token: "found-token" };
+	}
 });
 const lookedUpServer = fakeTarget("server", lookedUpCalls, null, {});
 const lookedUp = await runCli(["move", "mybot", "--from", "gcp", "--to", "server", "--yes"], {
@@ -234,50 +277,42 @@ const lookedUp = await runCli(["move", "mybot", "--from", "gcp", "--to", "server
 	move: moveTransport
 });
 check(
-	"원본 URL·토큰을 주지 않으면 원본 타깃에서 찾아 /_export 한다",
+	"원본 타깃에서 주소와 토큰을 찾아 /_export 한다",
 	seen[0].kind === "export" && seen[0].url === "https://found.test/mybot" && seen[0].token === "found-token",
 	JSON.stringify(seen[0])
 );
+check("원본 타깃에는 주소가 아니라 토큰만 요청한다", lookedUpWant !== null && lookedUpWant.token === true && lookedUpWant.url === undefined, JSON.stringify(lookedUpWant));
 check(
-	"찾은 토큰으로 대상을 만들고 /_import·/threads 도 그 토큰으로 한다",
-	lookedUpCalls.some((entry) => entry.kind === "deploy" && entry.values.token === "found-token") &&
-		seen.find((entry) => entry.kind === "import")?.token === "found-token" &&
-		seen.find((entry) => entry.kind === "threads")?.token === "found-token",
+	"찾은 토큰은 /_export 에만 쓰고, 대상은 그 토큰이 아닌 새 토큰으로 만든다",
+	lookedUpCalls.some((entry) => entry.kind === "deploy" && entry.values.token === undefined) &&
+		typeof seen.find((entry) => entry.kind === "import")?.token === "string" &&
+		seen.find((entry) => entry.kind === "import")?.token !== "found-token" &&
+		seen.find((entry) => entry.kind === "threads")?.token === seen.find((entry) => entry.kind === "import")?.token,
 	JSON.stringify({ calls: lookedUpCalls.map((entry) => entry.kind), seen })
 );
 check("찾은 주소로 이사한 결과를 돌려준다", lookedUp.url === "https://server.test/mybot", String(lookedUp.url));
 
 seen.length = 0;
 const givenCalls = [];
-let givenLooked = false;
+let givenWant = null;
 const givenCf = fakeTarget("cf", givenCalls, null, {
-	locate: () => {
-		givenLooked = true;
-		return { url: "", token: "" };
-	}
-});
-await runCli(
-	["move", "mybot", "--from", "cf", "--to", "gcp", "--url", "https://given.test", "--token", "given-token", "--yes"],
-	{ targets: [givenCf, fakeTarget("gcp", givenCalls, null, {})], move: moveTransport }
-);
-check("--url 과 --token 이 있으면 원본 타깃에 묻지 않는다", givenLooked === false);
-check("준 주소·토큰을 그대로 쓴다", seen[0].url === "https://given.test" && seen[0].token === "given-token", JSON.stringify(seen[0]));
-
-seen.length = 0;
-const halfCalls = [];
-let halfWant = null;
-const halfCf = fakeTarget("cf", halfCalls, null, {
 	locate: (want) => {
-		halfWant = want;
-		return { url: "https://halffound.test", token: "" };
+		givenWant = want;
+		return { url: "https://given.test", token: "" };
 	}
 });
 await runCli(
 	["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "given-token", "--yes"],
-	{ targets: [halfCf, fakeTarget("gcp", halfCalls, null, {})], move: moveTransport }
+	{ targets: [givenCf, fakeTarget("gcp", givenCalls, null, {})], move: moveTransport }
 );
-check("--url 만 없으면 주소만 묻는다 (토큰은 주어진 값 그대로)", halfWant?.url === true && halfWant?.token === false, JSON.stringify(halfWant));
-check("--url 은 찾고 --token 은 준 값을 쓴다", seen[0].url === "https://halffound.test" && seen[0].token === "given-token", JSON.stringify(seen[0]));
+check("--token 이 있으면 주소만 찾고 토큰은 묻지 않는다", givenWant?.token === false, JSON.stringify(givenWant));
+check("찾은 주소와 준 토큰을 그대로 쓴다", seen[0].url === "https://given.test" && seen[0].token === "given-token", JSON.stringify(seen[0]));
+check(
+	"--token 을 줘도 대상은 그 토큰을 받지 않는다",
+	givenCalls.some((entry) => entry.kind === "deploy" && entry.values.token === undefined) &&
+		seen.find((entry) => entry.kind === "import")?.token !== "given-token",
+	JSON.stringify(givenCalls.map((entry) => entry.values ?? entry.kind))
+);
 
 seen.length = 0;
 const dryCalls = [];
@@ -294,7 +329,12 @@ const dryLines = await withLogs(() =>
 		move: moveTransport
 	})
 );
-check("--dry-run 은 --url/--token 없이도 계획을 낸다", dryLines.some((line) => line.includes("Move plan")), dryLines.join(" | "));
+check("--dry-run 은 계획을 낸다", dryLines.some((line) => line.includes("Move plan")), dryLines.join(" | "));
+check(
+	"계획에 대상의 새 토큰 발급이 적혀 있다",
+	dryLines.some((line) => line.includes("new AUTH_TOKEN")),
+	dryLines.join(" | ")
+);
 check("--dry-run 은 원본 타깃도 조회하지 않는다", dryLooked === false && dryCalls.length === 0 && seen.length === 0);
 
 // 대화형: --from/--to 가 없으면 번호로 고른다 (cf → server). --dry-run 이라 이사는 하지 않는다.
@@ -350,6 +390,7 @@ const retried = await runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "-
 	moveRetry: { attempts: 6, delayMs: 0 }
 });
 check("새로 넣은 AUTH_TOKEN 이 퍼지기 전의 401 은 재시도한다", flakyAttempts === 3 && retried.code === 0, `${flakyAttempts}`);
+check("cf 가 원본 토큰을 새로 넣었어도 대상은 그 토큰이 아닌 새 토큰을 쓴다", retried.token !== "new-token" && flakySeen.find((entry) => entry.kind === "import")?.token === retried.token, JSON.stringify({ retried, flakySeen }));
 
 let strictAttempts = 0;
 const strictTransport = {
@@ -368,8 +409,8 @@ const strictTransport = {
 	}
 };
 const strictError = await errorOf(() =>
-	runCli(["move", "mybot", "--from", "gcp", "--to", "server", "--url", "https://x.test", "--token", "given", "--yes"], {
-		targets: [fakeTarget("gcp", [], null, {}), fakeTarget("server", [], null, {})],
+	runCli(["move", "mybot", "--from", "gcp", "--to", "server", "--token", "given", "--yes"], {
+		targets: [sourceTarget("gcp", []), fakeTarget("server", [], null, {})],
 		move: strictTransport
 	})
 );
@@ -431,12 +472,12 @@ mkdirSync(locateDir, { recursive: true });
 const locateEnv = "STORAGE=sqlite\nPORT=9123\nAGENT_NAME=locbot\nAUTH_TOKEN='a'\\''b'\n";
 writeFileSync(join(locateDir, "agent.env"), locateEnv);
 const localSource = locateCtx("locbot", { dir: locateRoot }, () => ({ code: 1, output: "" }));
-const foundLocal = await realServer.locate(localSource.ctx, { url: true, token: true });
+const foundLocal = await realServer.locate(localSource.ctx, { token: true });
 check("server 는 agent.env 의 PORT 로 주소를 만든다", foundLocal.url === "http://127.0.0.1:9123", JSON.stringify(foundLocal));
 check("server 는 agent.env 의 AUTH_TOKEN 을 읽는다", foundLocal.token === "a'b", JSON.stringify(foundLocal));
 
 const remoteSource = locateCtx("locbot", { dir: locateRoot, host: "ubuntu@10.0.0.5" }, () => ({ code: 0, output: locateEnv }));
-const foundRemote = await realServer.locate(remoteSource.ctx, { url: true, token: true });
+const foundRemote = await realServer.locate(remoteSource.ctx, { token: true });
 check(
 	"server --host 는 SSH 로 agent.env 을 읽어 원격 주소를 만든다",
 	foundRemote.url === "http://10.0.0.5:9123" && foundRemote.token === "a'b" && remoteSource.captured.some((entry) => entry.command === "ssh"),
@@ -444,8 +485,12 @@ check(
 );
 
 const emptySource = locateCtx("nobot", { dir: locateRoot }, () => ({ code: 1, output: "" }));
-const noEnv = await errorOf(() => realServer.locate(emptySource.ctx, { url: true, token: true }));
-check("server 는 agent.env 이 없으면 --url/--token 을 안내한다", noEnv !== null && noEnv.message.includes("--url"), String(noEnv?.message));
+const noEnv = await errorOf(() => realServer.locate(emptySource.ctx, { token: true }));
+check(
+	"server 는 agent.env 이 없으면 경로와 --dir·--host 를 안내한다 (--url 은 없다)",
+	noEnv !== null && noEnv.message.includes("agent.env") && noEnv.message.includes("--dir") && !noEnv.message.includes("--url"),
+	String(noEnv?.message)
+);
 
 // gcp: describe --format=json 의 status.url 과 컨테이너 env 의 AUTH_TOKEN
 const describeJson = JSON.stringify({
@@ -459,7 +504,7 @@ const describeAnswer = (command, args) => {
 	return { code: 0, output: "" };
 };
 const gcpSource = locateCtx("locbot", { project: "my-project" }, describeAnswer);
-const foundGcpSource = await realGcp.locate(gcpSource.ctx, { url: true, token: true });
+const foundGcpSource = await realGcp.locate(gcpSource.ctx, { token: true });
 check("gcp 는 describe JSON 의 status.url 을 읽는다", foundGcpSource.url === "https://locbot-abc.a.run.app", JSON.stringify(foundGcpSource));
 check("gcp 는 describe JSON 의 env 에서 AUTH_TOKEN 을 읽는다", foundGcpSource.token === "gcp-token", JSON.stringify(foundGcpSource));
 check(
@@ -475,8 +520,9 @@ const addrSource = locateCtx("locbot", { project: "my-project" }, (command, args
 	if (args[0] === "run" && args[2] === "describe") return { code: 0, output: addressJson };
 	return { code: 0, output: "" };
 });
-const foundAddress = await realGcp.locate(addrSource.ctx, { url: true, token: false });
+const foundAddress = await realGcp.locate(addrSource.ctx, { token: false });
 check("gcp 는 status.url 이 없으면 status.address.url 을 쓴다", foundAddress.url === "https://addr-only.a.run.app", JSON.stringify(foundAddress));
+check("gcp 는 토큰을 묻지 않으면 AUTH_TOKEN 을 읽지 않는다", foundAddress.token === "", JSON.stringify(foundAddress));
 
 const missingGcp = locateCtx("locbot", { project: "my-project" }, (command, args) => {
 	if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
@@ -484,8 +530,12 @@ const missingGcp = locateCtx("locbot", { project: "my-project" }, (command, args
 	if (args[0] === "run" && args[2] === "describe") return { code: 1, output: "ERROR: service locbot could not be found" };
 	return { code: 0, output: "" };
 });
-const noService = await errorOf(() => realGcp.locate(missingGcp.ctx, { url: true, token: true }));
-check("gcp 는 서비스를 못 찾으면 --url/--token·--region 을 안내한다", noService !== null && noService.message.includes("--url") && noService.message.includes("--region"), String(noService?.message));
+const noService = await errorOf(() => realGcp.locate(missingGcp.ctx, { token: true }));
+check(
+	"gcp 는 서비스를 못 찾으면 --region·--project 를 안내한다 (--url 은 없다)",
+	noService !== null && noService.message.includes("--region") && !noService.message.includes("--url"),
+	String(noService?.message)
+);
 
 // cf: 주소는 계정의 workers.dev 서브도메인, 토큰은 secret put 으로 새로 넣는다
 const realFetchForCf = globalThis.fetch;
@@ -500,7 +550,7 @@ const cfUrlSource = locateCtx("cfbot", {}, (command, args) =>
 	args.includes("token") ? { code: 0, output: JSON.stringify({ type: "oauth", token: "cf-token" }) } : { code: 1, output: "" }
 );
 globalThis.fetch = cfApi;
-const foundCfUrl = await realCf.locate(cfUrlSource.ctx, { url: true, token: false });
+const foundCfUrl = await realCf.locate(cfUrlSource.ctx, { token: false });
 globalThis.fetch = realFetchForCf;
 check("cf 는 계정 서브도메인으로 workers.dev 주소를 만든다", foundCfUrl.url === "https://cfbot.gjc.workers.dev", JSON.stringify(foundCfUrl));
 check(
@@ -515,8 +565,12 @@ check(
 );
 check("cf 주소만 필요할 때는 secret put 을 하지 않는다", !cfUrlSource.ran.some((entry) => entry.args.includes("secret")), JSON.stringify(cfUrlSource.ran.map((entry) => entry.args)));
 
-const cfTokenSource = locateCtx("cfbot", {}, () => ({ code: 1, output: "" }));
-const foundCfToken = await realCf.locate(cfTokenSource.ctx, { url: false, token: true });
+const cfTokenSource = locateCtx("cfbot", {}, (command, args) =>
+	args.includes("token") ? { code: 0, output: JSON.stringify({ type: "oauth", token: "cf-token" }) } : { code: 1, output: "" }
+);
+globalThis.fetch = cfApi;
+const foundCfToken = await realCf.locate(cfTokenSource.ctx, { token: true });
+globalThis.fetch = realFetchForCf;
 const cfPut = cfTokenSource.ran.find((entry) => entry.args.includes("secret") && entry.args.includes("put"));
 check("cf 는 새 AUTH_TOKEN 을 secret put 으로 넣는다", cfPut !== undefined && cfPut.args.includes("AUTH_TOKEN") && cfPut.input === foundCfToken.token, JSON.stringify(cfTokenSource.ran));
 check(
@@ -524,12 +578,16 @@ check(
 	typeof foundCfToken.token === "string" && foundCfToken.token.length >= 40 && foundCfToken.replacedToken === true,
 	JSON.stringify(foundCfToken)
 );
-check("cf 토큰만 필요할 때는 주소를 조회하지 않는다", cfTokenSource.captured.length === 0, JSON.stringify(cfTokenSource.captured));
+check("cf 는 토큰만 필요할 때도 자기 주소를 찾는다", foundCfToken.url === "https://cfbot.gjc.workers.dev", JSON.stringify(foundCfToken));
 cleanStages();
 
 const cfNoUrl = locateCtx("cfbot", {}, () => ({ code: 1, output: "Not logged in. Please run `wrangler login`." }));
-const noCfUrl = await errorOf(() => realCf.locate(cfNoUrl.ctx, { url: true, token: false }));
-check("cf 가 주소를 못 구하면 --url 을 안내한다", noCfUrl !== null && noCfUrl.message.includes("--url"), String(noCfUrl?.message));
+const noCfUrl = await errorOf(() => realCf.locate(cfNoUrl.ctx, { token: false }));
+check(
+	"cf 가 주소를 못 구하면 wrangler 로그인과 서브도메인을 안내한다 (--url 은 없다)",
+	noCfUrl !== null && noCfUrl.message.includes("wrangler") && noCfUrl.message.includes("workers.dev") && !noCfUrl.message.includes("--url"),
+	String(noCfUrl?.message)
+);
 rmSync(locateRoot, { recursive: true, force: true });
 
 // ── cf 스테이징 (회귀: 놓인 번들과 wrangler 설정·인자가 같은 파일을 가리켜야 한다) ──

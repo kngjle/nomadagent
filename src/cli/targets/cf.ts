@@ -339,39 +339,35 @@ async function workersDevSubdomain(
 }
 
 /**
- * Find the agent that already runs as this Worker. The URL comes from the
- * account's `workers.dev` subdomain; the `AUTH_TOKEN` cannot be read (a Worker
- * secret is write-only), so a new one is put on the source and reported.
+ * Find the agent that already runs as this Worker. The address is the account's
+ * `workers.dev` subdomain with the Worker's name in front. The `AUTH_TOKEN`
+ * cannot be read (a Worker secret is write-only), so unless `--token` gave it, a
+ * new one is put on the source and reported — the source keeps running with it.
  */
 async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
 	const wrangler = wranglerOf(ctx);
-	let url = "";
-	if (want.url) {
-		const subdomain = await workersDevSubdomain(ctx, wrangler);
-		if (subdomain !== "") {
-			// The API answers with the account's label; the Worker's address is name + label.
-			const host = subdomain.endsWith(".workers.dev") ? subdomain : `${subdomain}.workers.dev`;
-			url = `https://${ctx.name}.${host}`;
-		}
-		if (url === "") {
-			ctx.fail(
-				"Could not find the Worker's address (the account's workers.dev subdomain).\n" +
-					`  Pass it: ownagent move ${ctx.name} --from cf --to <target> --url https://${ctx.name}.<subdomain>.workers.dev\n` +
-					`  (The subdomain is read through \`${wrangler.shown} auth token\`; --url skips that.)`
-			);
-		}
+	const subdomain = await workersDevSubdomain(ctx, wrangler);
+	if (subdomain === "") {
+		ctx.fail(
+			"Could not find the Worker's address (the account's workers.dev subdomain).\n" +
+				`  It is read through \`${wrangler.shown} auth token\` — check that wrangler is logged in\n` +
+				"  (npx wrangler login) and that the account has a workers.dev subdomain,\n" +
+				"  or name the account with CLOUDFLARE_ACCOUNT_ID."
+		);
 	}
+	const host = subdomain.endsWith(".workers.dev") ? subdomain : `${subdomain}.workers.dev`;
+	const url = `https://${ctx.name}.${host}`;
 	let token = "";
 	if (want.token) {
 		// A Worker secret can be written but never read, so a fresh token is put on
-		// the source and used for /_export, the destination and /_import alike.
+		// the source and used for /_export. The source keeps it from now on.
 		token = randomToken();
 		const dir = ctx.stage(ctx.packageRoot, [], { "wrangler.jsonc": wranglerConfig(ctx.name) });
 		await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token);
 		console.log(
 			"  A Worker secret can be written but never read, so this new token replaces the source's AUTH_TOKEN.\n" +
 				`  Source AUTH_TOKEN: ${token}\n` +
-				"  It is the destination's token too; keep it if the source stays where it is."
+				"  The source keeps it; the destination issues a new one of its own."
 		);
 	}
 	return { url, token, replacedToken: want.token };

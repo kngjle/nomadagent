@@ -26,8 +26,9 @@ a Node + SQLite process on any machine you can SSH into. The target needs no bui
 **2. Move freely across clouds (`move`).**
 There is no vendor lock-in because no target is special. The agent hands out its whole state through
 `GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
-and a health check — conversations, memory, documents, AG-UI threads, MCP servers and the
-`AUTH_TOKEN` included. Cloudflare ↔ Cloud Run ↔ your server, in either direction.
+and a health check — conversations, memory, documents, AG-UI threads and MCP servers included. The
+new agent issues its own `AUTH_TOKEN`, so nothing secret travels between platforms. Cloudflare ↔
+Cloud Run ↔ your server, in either direction.
 
 **3. Ultra-lightweight, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
@@ -53,17 +54,18 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
-| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (same token) → `/_import` → health and thread check → delete the source. The address and token are read from the source target unless `--url`/`--token` are given. |
+| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
-`--url` and `--token` are optional too: the source target is then asked for both — `server` reads
-`agent.env` (`PORT`, `AUTH_TOKEN`), `gcp` reads the Cloud Run service through
-`gcloud run services describe --format=json` (`status.url` and the container's `AUTH_TOKEN`), and
-`cf` reads the account's `workers.dev` subdomain through `wrangler auth token`. A Worker secret
-cannot be read back, so a `cf` source gets a new `AUTH_TOKEN`: the destination uses that same one
-and it is printed at the end. `--url`/`--token` always win when given, and then no secret is touched.
+The address always comes from the source target, because each target knows where its own agents
+live: `server` reads `PORT` from `agent.env`, `gcp` reads the Cloud Run service through
+`gcloud run services describe --format=json` (`status.url`), and `cf` reads the account's
+`workers.dev` subdomain through `wrangler auth token`. The source's `AUTH_TOKEN` is read from the
+same place, or given with `--token`. A Worker secret cannot be read back, so a `cf` source gets a
+new `AUTH_TOKEN` (which it keeps) unless `--token` gives it. The destination is a new agent on a new
+platform and issues its own `AUTH_TOKEN`: that is the token printed at the end.
 
 `create` never lands on a name that is already taken on the chosen target: it stops before writing
 anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
@@ -87,8 +89,8 @@ ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
 # Move it, memory and all — the source target supplies the address and token
 ownagent move mybot --from cf --to gcp
 #   fully interactive (asks the name, then the two targets): ownagent move
-#   explicit, when the agent is not where its target expects it:
-#   ownagent move mybot --from server --to gcp --url http://10.0.0.5:9000 --token <token>
+#   the agent's files are not where its target expects them? point at them:
+#   ownagent move mybot --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # New code, same memory
 ownagent upgrade mybot --target cf
@@ -103,7 +105,7 @@ ownagent delete mybot --target gcp --delete-data
 --target cf|gcp|server   Where it runs (asked with descriptions when omitted)
 --model <id>             Default model for this agent (DEFAULT_MODEL)
 --prompt <text>          System prompt (--prompt-file <path> reads it from a file)
---token <secret>         Use this as AUTH_TOKEN (otherwise a new one is generated and printed)
+--token <secret>         Use this as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)
 --gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
 --dry-run                Print the plan only
 --yes                    Skip the type-the-name confirmation on delete
@@ -163,7 +165,7 @@ into **one JSON document**; the receiving side replays that document through the
 a SQLite file, or Firestore — and the snapshot still applies.
 
 ```
-source GET /_export → destination create (same AUTH_TOKEN) → destination POST /_import
+source GET /_export → destination create (new AUTH_TOKEN) → destination POST /_import
                     → /health · /threads check → source delete (--yes, or after confirming)
 ```
 
