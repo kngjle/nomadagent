@@ -25,7 +25,7 @@
  *   documents/{scope}~{kind}~..~{id}   문서 레코드
  *   documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
  *   documentIds/{id}                   문서 id → 배치 문서 id
- *   mcp/{id}, threads/{id}             MCP 서버, AG-UI 스레드
+ *   mcp/{id}, threads/{id}, threadTitles/{sessionId}   MCP 서버, AG-UI 스레드, 대화 제목
  *
  * id 는 16자리 0 패딩 문자열로 적는다. Firestore 는 문서 id 로 정렬하므로
  * 패딩이 있으면 사전순이 곧 숫자순이고, 한 대화의 엔트리를 id 범위로 잘라
@@ -1807,7 +1807,7 @@ export class FirestoreMcpStore implements McpStore {
 	}
 }
 
-/** Firestore 위의 AG-UI 스레드 표: 스레드 → 세션, 스레드 상태. */
+/** Firestore 위의 AG-UI 스레드 표: 스레드 → 세션, 스레드 상태, 대화의 제목. */
 export class FirestoreThreads implements AgentThreads {
 	private readonly client: FirestoreClient;
 
@@ -1868,6 +1868,34 @@ export class FirestoreThreads implements AgentThreads {
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
 		await this.client.commit([this.client.fieldsOf(`threadStates/${keyOf(threadId)}`, { state: JSON.stringify(state) })]);
+	}
+
+	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+		const titles = new Map<string, string>();
+		if (sessionIds.length === 0) return titles;
+		// 세션 id 와 문서 경로를 함께 들고 있어야 batchGet 결과를 되살릴 수 있다.
+		const paths = new Map<string, string>();
+		for (const sessionId of sessionIds) paths.set(`threadTitles/${keyOf(sessionId)}`, sessionId);
+		const found = await this.client.getMany([...paths.keys()]);
+		for (const [relative, document] of found) {
+			const sessionId = paths.get(relative);
+			const title = document.fields.title;
+			if (sessionId === undefined || typeof title !== "string") continue;
+			titles.set(sessionId, title);
+		}
+		return titles;
+	}
+
+	async saveTitle(sessionId: string, title: string): Promise<void> {
+		// 첫 질문이 제목이다: 이미 있는 제목은 그대로 둔다(먼저 쓴 쪽이 이긴다).
+		try {
+			await this.client.commit([
+				this.client.create(`threadTitles/${keyOf(sessionId)}`, { sessionId, title })
+			]);
+		} catch (error) {
+			if (error instanceof FirestoreError && error.status === 409) return;
+			throw error;
+		}
 	}
 }
 

@@ -20,6 +20,9 @@ export interface ThreadInfo {
 	parent?: string;
 	/** Whether pi is running a turn in it. */
 	busy: boolean;
+	/** The conversation's first prompt, which is the name the list shows it by. */
+	title?: string;
+	/** The last answer, for a conversation that has no saved title (one older than them). */
 	lastAnswer?: string;
 }
 

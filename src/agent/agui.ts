@@ -82,6 +82,12 @@ export interface AgentRun {
 	parentRunId?: string;
 	/** The prompt the run submits: the last user text, plus `context` and `resume` when given. */
 	prompt: string;
+	/**
+	 * The last user message's own text, before `context` and `resume` are folded
+	 * into `prompt`; `""` for a run that only answers an interrupt. This is what
+	 * a conversation's title is taken from.
+	 */
+	userText: string;
 	/** The model this turn runs on, when the client picked one in `forwardedProps.model`. */
 	model?: string;
 	/** The client's state document, kept per thread and echoed as `STATE_SNAPSHOT`. */
@@ -195,6 +201,7 @@ export function runAgentInput(body: unknown, models: readonly ModelInfo[]): Agen
 		threadId: input.threadId,
 		runId: input.runId,
 		prompt: promptFor(text, context, resume),
+		userText: text,
 		context,
 		resume
 	};

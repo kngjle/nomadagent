@@ -57,6 +57,8 @@ function snapshot() {
 		submissions: [],
 		documents: [],
 		threads: [],
+		// 대화의 제목: 첫 질문(첫 사용자 기록과 같은 글).
+		titles: [{ sessionId: "2", title: "안녕, 내 에이전트" }],
 		mcp: []
 	};
 }
@@ -135,10 +137,20 @@ try {
 	check("/_import 가 대화를 복원한다", imported.ok && importedBody.conversations === 1, JSON.stringify(importedBody));
 	const threads = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
 	check("복원한 대화가 /threads 에 보인다", threads.threads.length === 1 && threads.threads[0].id === "2", JSON.stringify(threads));
-	check("마지막 답을 읽어 보여 준다", threads.threads[0].lastAnswer === undefined || typeof threads.threads[0].lastAnswer === "string");
+	check(
+		"제목이 있으면 첫 질문을 제목으로 준다",
+		threads.threads[0].title === "안녕, 내 에이전트",
+		JSON.stringify(threads.threads[0])
+	);
+	check(
+		"제목이 있으면 마지막 답을 읽지 않는다",
+		threads.threads[0].lastAnswer === undefined,
+		JSON.stringify(threads.threads[0])
+	);
 
 	const exported = await (await fetch(`${a.url}/_export`, { headers: auth })).json();
 	check("/_export 가 복원한 기록을 그대로 준다", exported.entries.length === 1 && exported.conversations.length === 1, JSON.stringify(exported.conversations));
+	check("/_export 가 대화 제목을 담는다", exported.titles?.length === 1 && exported.titles[0].title === "안녕, 내 에이전트", JSON.stringify(exported.titles));
 
 	const removedAsk = await fetch(`${a.url}/ask`, { method: "POST", headers: json, body: JSON.stringify({ prompt: "안녕" }) });
 	check("없어진 /ask 는 404", removedAsk.status === 404, String(removedAsk.status));
@@ -150,6 +162,7 @@ try {
 	check("다시 띄워도 뜬다", await a.ready());
 	const kept = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
 	check("재시작 뒤에도 대화가 남아 있다 (SQLite)", kept.threads.length === 1, JSON.stringify(kept));
+	check("재시작 뒤에도 제목이 남아 있다 (SQLite)", kept.threads[0].title === "안녕, 내 에이전트", JSON.stringify(kept.threads[0]));
 
 	// ── 다른 저장소로 옮기기: A /_export → B /_import ─────────────────────
 	const dataB = join(base, "b");
@@ -159,6 +172,7 @@ try {
 	check("대상이 스냅샷을 받는다", moved.ok, String(moved.status));
 	const targetThreads = await (await fetch(`${b.url}/threads`, { headers: auth })).json();
 	check("옮긴 대화가 대상의 /threads 에 보인다", targetThreads.threads.length === 1 && targetThreads.threads[0].id === "2", JSON.stringify(targetThreads));
+	check("옮긴 대화의 제목도 따라간다", targetThreads.threads[0].title === "안녕, 내 에이전트", JSON.stringify(targetThreads.threads[0]));
 	await b.stop();
 	await a.stop();
 
@@ -171,6 +185,7 @@ try {
 	check("메모리 모드도 /_import 를 받는다", memoryImport.ok, String(memoryImport.status));
 	const memoryThreads = await (await fetch(`${c.url}/threads`, { headers: auth })).json();
 	check("메모리 모드 안에서는 대화가 보인다", memoryThreads.threads.length === 1, JSON.stringify(memoryThreads));
+	check("메모리 모드에서도 제목이 보인다", memoryThreads.threads[0].title === "안녕, 내 에이전트", JSON.stringify(memoryThreads.threads[0]));
 	await c.stop();
 	c = start(dataC, "memory");
 	check("메모리 모드를 다시 띄운다", await c.ready());
@@ -216,6 +231,13 @@ try {
 		"POST /run 이 동적 require 로 죽지 않는다",
 		!runStream.includes("Dynamic require of"),
 		`Dynamic require of ${runStream.match(/Dynamic require of \\?"([^"\\]*)/)?.[1] ?? "?"}`
+	);
+	// 실제 실행 한 번이 대화를 만들고 첫 질문을 제목으로 남긴다 (모델은 가짜 열쇠로 실패해도).
+	const runThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
+	check(
+		"첫 실행의 질문이 대화 제목으로 남는다",
+		runThreads.threads.some((thread) => thread.title === "안녕"),
+		JSON.stringify(runThreads)
 	);
 	await d.stop();
 } catch (error) {

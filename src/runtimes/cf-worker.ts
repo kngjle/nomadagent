@@ -361,7 +361,10 @@ class HarnessSession implements AgentSession {
 	}
 }
 
-/** The object's AG-UI thread table: `agui_threads` and `agui_state` in its SQLite. */
+/** How many session ids one title query asks for: a Durable Object's SQLite binds a bounded number. */
+const TITLE_PAGE = 100;
+
+/** The object's AG-UI thread table: `agui_threads`, `agui_state` and `agui_titles` in its SQLite. */
 class DurableThreads implements AgentThreads {
 	private readonly sql: SqlStorage;
 
@@ -423,6 +426,38 @@ class DurableThreads implements AgentThreads {
 			"INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)",
 			threadId,
 			JSON.stringify(state)
+		);
+	}
+
+	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+		const titles = new Map<string, string>();
+		if (sessionIds.length === 0) return titles;
+		this.sql.exec(
+			"CREATE TABLE IF NOT EXISTS agui_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
+		);
+		for (let start = 0; start < sessionIds.length; start += TITLE_PAGE) {
+			const chunk = sessionIds.slice(start, start + TITLE_PAGE);
+			const marks = chunk.map(() => "?").join(", ");
+			const rows = this.sql
+				.exec<{ session_id: string; title: string }>(
+					`SELECT session_id, title FROM agui_titles WHERE session_id IN (${marks})`,
+					...chunk
+				)
+				.toArray();
+			for (const row of rows) titles.set(row.session_id, row.title);
+		}
+		return titles;
+	}
+
+	async saveTitle(sessionId: string, title: string): Promise<void> {
+		this.sql.exec(
+			"CREATE TABLE IF NOT EXISTS agui_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
+		);
+		// The first prompt wins: a later turn never renames the conversation.
+		this.sql.exec(
+			"INSERT OR IGNORE INTO agui_titles (session_id, title) VALUES (?, ?)",
+			sessionId,
+			title
 		);
 	}
 }

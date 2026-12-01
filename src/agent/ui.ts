@@ -872,7 +872,7 @@ function renderThreads(){
     var item=document.createElement("button");item.type="button";item.className="thread-item";
     if(info.id===threadId)item.classList.add("active");
     var label=document.createElement("span");label.className="t-label";
-    var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
+    var title=(info.title||info.lastAnswer||"").replace(/\\s+/g," ").trim();
     label.textContent=title||("Conversation #"+info.id);
     var meta=document.createElement("span");meta.className="t-meta";
     meta.textContent="#"+info.id+(info.busy?" \\u00b7 busy":"");
@@ -895,8 +895,9 @@ function loadThreads(){
   }).catch(function(){});
 }
 /* Pick an existing conversation: its pi session id becomes the threadId, so
-   the next run continues it. /threads only carries the last answer, so the
-   page shows that as context and lets the model's own history do the rest. */
+   the next run continues it. /threads names a conversation by its first
+   prompt, and older conversations by the last answer; the page shows that as
+   context and lets the model's own history do the rest. */
 function open(id){
   var info=threads.filter(function(item){return item.id===id})[0];
   if(busy)stop();

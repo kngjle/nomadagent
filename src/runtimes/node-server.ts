@@ -457,7 +457,10 @@ function conversationId(session: string): ConversationId {
 	return Number(session) as ConversationId;
 }
 
-/** This server's own tables (`agent.sqlite`): MCP servers, AG-UI threads and state. */
+/** How many session ids one title query asks for, so a big agent stays under SQL's variable limit. */
+const TITLE_PAGE = 100;
+
+/** This server's own tables (`agent.sqlite`): MCP servers, AG-UI threads, their titles and state. */
 class NodeThreads implements AgentThreads {
 	private readonly db: DatabaseSync;
 
@@ -465,7 +468,10 @@ class NodeThreads implements AgentThreads {
 		this.db = db;
 		db.exec(
 			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);" +
-				"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL);"
+				"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL);" +
+				// A conversation's title is its first prompt, so the thread list
+				// names it without reading its transcript.
+				"CREATE TABLE IF NOT EXISTS agui_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL);"
 		);
 	}
 
@@ -505,12 +511,33 @@ class NodeThreads implements AgentThreads {
 			.prepare("INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)")
 			.run(threadId, JSON.stringify(state));
 	}
+
+	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+		const titles = new Map<string, string>();
+		for (let start = 0; start < sessionIds.length; start += TITLE_PAGE) {
+			const chunk = sessionIds.slice(start, start + TITLE_PAGE);
+			const marks = chunk.map(() => "?").join(", ");
+			const rows = this.db
+				.prepare(`SELECT session_id, title FROM agui_titles WHERE session_id IN (${marks})`)
+				.all(...chunk);
+			for (const row of rows) titles.set(String(row.session_id), String(row.title));
+		}
+		return titles;
+	}
+
+	async saveTitle(sessionId: string, title: string): Promise<void> {
+		// The first prompt wins: a later turn never renames the conversation.
+		this.db
+			.prepare("INSERT OR IGNORE INTO agui_titles (session_id, title) VALUES (?, ?)")
+			.run(sessionId, title);
+	}
 }
 
-/** The memory runtime's AG-UI threads: a map, gone with the process. */
+/** The memory runtime's AG-UI threads: maps, gone with the process. */
 class MemoryThreads implements AgentThreads {
 	private readonly sessions = new Map<string, string>();
 	private readonly states = new Map<string, Record<string, unknown>>();
+	private readonly names = new Map<string, string>();
 
 	async session(threadId: string): Promise<string | undefined> {
 		return this.sessions.get(threadId);
@@ -530,6 +557,20 @@ class MemoryThreads implements AgentThreads {
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
 		this.states.set(threadId, state);
+	}
+
+	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+		const titles = new Map<string, string>();
+		for (const sessionId of sessionIds) {
+			const title = this.names.get(sessionId);
+			if (title !== undefined) titles.set(sessionId, title);
+		}
+		return titles;
+	}
+
+	async saveTitle(sessionId: string, title: string): Promise<void> {
+		// The first prompt wins: a later turn never renames the conversation.
+		if (!this.names.has(sessionId)) this.names.set(sessionId, title);
 	}
 }
 

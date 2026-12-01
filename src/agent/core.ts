@@ -89,6 +89,13 @@ export interface AgentThreads {
 	list(): Promise<string[]>;
 	state(threadId: string): Promise<Record<string, unknown>>;
 	saveState(threadId: string, state: Record<string, unknown>): Promise<void>;
+	/**
+	 * The titles of the conversations whose session is in `sessionIds`, where one
+	 * was saved: a conversation's title is the first prompt it was given.
+	 */
+	titles(sessionIds: readonly string[]): Promise<Map<string, string>>;
+	/** Save `title` for the conversation `sessionId` holds, unless it already has one. */
+	saveTitle(sessionId: string, title: string): Promise<void>;
 }
 
 export interface AgentOptions {
@@ -117,6 +124,8 @@ const REASONING_LEVEL: ModelThinkingLevel = "low";
 const SESSION_LIMIT = 10;
 const ANSWER_SCAN = 20;
 const ANSWER_PREVIEW = 120;
+/** How much of a conversation's first prompt its saved title keeps. */
+const TITLE_LIMIT = 120;
 
 /** One agent over a runtime's sessions and thread store. */
 export class Agent {
@@ -133,7 +142,11 @@ export class Agent {
 
 	/**
 	 * `GET /threads`: the newest conversations, oldest first. A thread is one
-	 * pi session, so the list is pi's, with the last answer each one carries.
+	 * pi session, so the list is pi's, named by the first prompt it was given.
+	 *
+	 * The titles are one read for the whole list. A conversation from before
+	 * titles were saved has none, and is named by its last answer instead:
+	 * that is the only case that reads a transcript here.
 	 */
 	async listThreads(): Promise<ThreadInfo[]> {
 		const sessions = await this.options.sessions.list();
@@ -141,16 +154,22 @@ export class Agent {
 			.sort((a, b) => Number(b.id) - Number(a.id))
 			.slice(0, SESSION_LIMIT)
 			.reverse();
+		const titles = await this.options.threads.titles(recent.map((session) => session.id));
 		return Promise.all(
 			recent.map(async (session) => {
-				const page = await this.options.sessions
-					.get(session.id)
-					.entries({ order: "descending" }, ANSWER_SCAN);
 				const info: ThreadInfo = {
 					id: session.id,
 					parent: session.parent,
 					busy: session.busy
 				};
+				const title = titles.get(session.id);
+				if (title !== undefined) {
+					info.title = title;
+					return info;
+				}
+				const page = await this.options.sessions
+					.get(session.id)
+					.entries({ order: "descending" }, ANSWER_SCAN);
 				const answer = lastAnswer(page.items);
 				if (answer !== undefined) info.lastAnswer = answer;
 				return info;
@@ -211,6 +230,10 @@ export class Agent {
 			const history = await session.messages();
 			if (history.length > 0) {
 				await stream.messages(agUiMessages(history.slice(-SNAPSHOT_ENTRIES)));
+			} else {
+				// The conversation's first prompt is its title, saved before the model
+				// runs so the thread list names it while the answer is still coming.
+				await this.rememberTitle(session, input.userText);
 			}
 
 			const state = await this.options.threads.state(input.threadId);
@@ -271,6 +294,18 @@ export class Agent {
 		} finally {
 			await watch?.stop().catch(() => undefined);
 		}
+	}
+
+	/**
+	 * Save `text` as the conversation's title, keeping a title it already has.
+	 * A title only names the conversation in the thread list, so a run whose
+	 * title cannot be saved still answers, and the list falls back to reading
+	 * the transcript.
+	 */
+	private async rememberTitle(session: AgentSession, text: string | undefined): Promise<void> {
+		const title = titleOf(text);
+		if (title === undefined) return;
+		await this.options.threads.saveTitle(session.id, title).catch(() => undefined);
 	}
 
 	/**
@@ -356,6 +391,16 @@ export class Agent {
 		if (agent.thinkingLevel === wanted) return;
 		await session.configure({ thinkingLevel: wanted });
 	}
+}
+
+/**
+ * `text` as a saved title: whitespace collapsed to single spaces, and cut to
+ * `TITLE_LIMIT` characters. `undefined` for text with nothing in it.
+ */
+function titleOf(text: string | undefined): string | undefined {
+	const flat = (text ?? "").replace(/\s+/g, " ").trim();
+	if (flat === "") return undefined;
+	return flat.length > TITLE_LIMIT ? flat.slice(0, TITLE_LIMIT) : flat;
 }
 
 /** The newest assistant text of a transcript page, shortened for a session list. */

@@ -10,7 +10,7 @@
  *
  * The snapshot is pi's own records — conversations, entries, tasks,
  * submissions, documents — plus the agent's own tables beside them (AG-UI
- * threads, remote MCP servers). Restoring writes them back through
+ * threads and their titles, remote MCP servers). Restoring writes them back through
  * `Storage.commit()`, the one write path every backend implements, so the
  * target runtime needs no knowledge of where the state came from.
  */
@@ -52,6 +52,13 @@ export interface SnapshotThread {
 	readonly state: JsonObject;
 }
 
+/** One conversation's saved title: the first prompt it was given. */
+export interface SnapshotTitle {
+	/** pi's session id, which is also the conversation id. */
+	readonly sessionId: string;
+	readonly title: string;
+}
+
 /** What `GET /_export` answers: everything that makes this agent itself. */
 export interface Snapshot {
 	readonly format: typeof SNAPSHOT_FORMAT;
@@ -66,6 +73,11 @@ export interface Snapshot {
 	readonly submissions: readonly SubmissionRecord[];
 	readonly documents: readonly SnapshotDocument[];
 	readonly threads: readonly SnapshotThread[];
+	/**
+	 * Each conversation's saved title, the first prompt it was given. A build
+	 * before titles leaves this out, and an import then simply has none.
+	 */
+	readonly titles: readonly SnapshotTitle[];
 	readonly mcp: readonly McpRow[];
 }
 
@@ -94,6 +106,7 @@ export interface ImportResult {
 	submissions: number;
 	documents: number;
 	threads: number;
+	titles: number;
 	mcp: number;
 	/** Records the target already held, left as they were. */
 	skipped: number;
@@ -190,6 +203,14 @@ export async function exportSnapshot(
 	}
 
 	const mcp = await state.mcp.list();
+
+	// A conversation's title is keyed by its session id, which is its
+	// conversation id, so one read covers every conversation here.
+	const savedTitles = await state.threads.titles(conversations.map((conversation) => String(conversation.id)));
+	const titles: SnapshotTitle[] = [...savedTitles]
+		.map(([sessionId, title]) => ({ sessionId, title }))
+		.sort((left, right) => Number(left.sessionId) - Number(right.sessionId));
+
 	return {
 		format: SNAPSHOT_FORMAT,
 		version: SNAPSHOT_VERSION,
@@ -201,6 +222,7 @@ export async function exportSnapshot(
 		submissions,
 		documents,
 		threads,
+		titles,
 		mcp
 	};
 }
@@ -265,6 +287,7 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 		submissions: 0,
 		documents: 0,
 		threads: 0,
+		titles: 0,
 		mcp: 0,
 		skipped: 0
 	};
@@ -351,6 +374,19 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 		await state.threads.link(thread.threadId, thread.sessionId);
 		await state.threads.saveState(thread.threadId, thread.state);
 		result.threads += 1;
+	}
+
+	// Titles last: they name conversations the commits above brought in. A title
+	// the target already has is left as it is, like every other record.
+	const titles = snapshot.titles ?? [];
+	const heldTitles = await state.threads.titles(titles.map((entry) => entry.sessionId));
+	for (const entry of titles) {
+		if (heldTitles.has(entry.sessionId)) {
+			result.skipped += 1;
+			continue;
+		}
+		await state.threads.saveTitle(entry.sessionId, entry.title);
+		result.titles += 1;
 	}
 
 	for (const server of snapshot.mcp) {
