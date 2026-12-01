@@ -106,9 +106,18 @@ function plannedSteps(input: { name: string; project: string; region: string; da
 }
 
 /**
+ * gcloud's wording when a Cloud Run API is off in the project: the API "has not
+ * been used in project … before or it is disabled", "[run.googleapis.com] not
+ * enabled on project", `SERVICE_DISABLED`, and so on.
+ */
+const API_NOT_ENABLED = /not enabled|has not been used in project|service_disabled|is disabled/i;
+
+/**
  * Whether a Cloud Run service with this name is already there. `describe` exits 0
  * when it is; anything else is either "no such service" or a real error, which
- * `create` must not turn into a deploy.
+ * `create` must not turn into a deploy. A disabled Cloud Run API also means no
+ * service with this name can be there, so `create` goes on to enable the APIs —
+ * its next step — instead of stopping on a check that cannot answer yet.
  */
 async function servicePresent(
 	ctx: TargetContext,
@@ -130,6 +139,7 @@ async function servicePresent(
 	);
 	if (described.code === 0) return { present: true, unknown: "" };
 	if (/could not be found|not found|not_found|does not exist/i.test(described.output)) return { present: false, unknown: "" };
+	if (API_NOT_ENABLED.test(described.output)) return { present: false, unknown: "" };
 	return { present: false, unknown: described.output };
 }
 
@@ -365,6 +375,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		gcpHint(existing.unknown);
 		ctx.fail(
 			`Could not check whether a Cloud Run service named ${ctx.name} already exists, so nothing was changed.\n` +
+				`  gcloud said: ${existing.unknown.trim()}\n` +
 				`  Check it yourself: gcloud run services describe ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`}\n` +
 				"  If no service with that name is there, run the same create again."
 		);

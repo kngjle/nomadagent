@@ -8,6 +8,8 @@
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
+//  - gcp create 는 Cloud Run API 가 꺼져 있어 describe 가 실패해도 멈추지 않고 API 활성화·배포로 넘어간다.
+//  - gcp 존재 확인이 정말 알 수 없는 오류로 실패하면 gcloud 가 한 말을 함께 보여 준다.
 //  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
 //  - gcloud: 로그인한 계정이 없을 때의 "No credentialed accounts." 를 계정으로 읽지 않고 로그인하며,
 //    ~/google-cloud-sdk 에 이미 있는 gcloud 는 PATH 에 붙여 쓰고, 새 설치는 사용자가 직접 답하도록
@@ -806,6 +808,87 @@ check(
 	unknownGcpError !== null && unknownGcp.ran.length === 0,
 	`${String(unknownGcpError?.message)} ${JSON.stringify(unknownGcp.ran.map((entry) => entry.args))}`
 );
+check(
+	"gcp 존재 확인이 실패하면 gcloud 가 한 말을 함께 보여 준다",
+	unknownGcpError !== null && unknownGcpError.message.includes("ERROR: PERMISSION_DENIED"),
+	String(unknownGcpError?.message)
+);
+
+// gcp: Cloud Run API 가 꺼져 있으면 그 이름의 서비스는 있을 수 없다 — describe 가
+// API 미활성화로 실패해도 존재를 모르는 채로 멈추지 않고 다음 단계인
+// `gcloud services enable run.googleapis.com …` 로 그대로 이어 간다 (회귀).
+const apiDisabledTexts = [
+	"ERROR: (gcloud.run.services.describe) PERMISSION_DENIED: Cloud Run Admin API has not been used in project my-project before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/run.googleapis.com/overview?project=my-project then retry.",
+	"ERROR: (gcloud.run.services.describe) FAILED_PRECONDITION: API [run.googleapis.com] not enabled on project [my-project]. Enable the API and try again."
+];
+for (const [index, apiDisabledText] of apiDisabledTexts.entries()) {
+	let deployed = false;
+	const apiDisabledGcp = recordingCtx("newbot", { project: "my-project" }, (command, args) => {
+		if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+		if (args[0] === "auth" && args[1] === "print-access-token") return { code: 0, output: "ya29.access-token" };
+		if (args[0] === "run" && args[2] === "describe") {
+			return deployed
+				? { code: 0, output: "https://newbot-abc.a.run.app\n" }
+				: { code: 1, output: apiDisabledText };
+		}
+		if (args[0] === "firestore" && args[2] === "describe")
+			return { code: 0, output: "name: projects/my-project/databases/newbot-db\n" };
+		return { code: 0, output: "" };
+	});
+	// `gcloud run deploy` 는 run() 으로 나간다: 그 뒤의 describe 는 서비스를 본다.
+	const recordRun = apiDisabledGcp.ctx.run;
+	apiDisabledGcp.ctx.run = async (command, args, shown) => {
+		if (args[0] === "run" && args[1] === "deploy") deployed = true;
+		return recordRun(command, args, shown);
+	};
+	const savedFetchForGcp = globalThis.fetch;
+	globalThis.fetch = async (url) => {
+		const text = String(url);
+		if (text.endsWith("/health")) return { ok: true, status: 200, text: async () => "" };
+		// The indexes are already there, so the deploy does not wait for them to build.
+		const collection = text.split("/collectionGroups/")[1]?.split("/")[0] ?? "";
+		return {
+			ok: true,
+			status: 200,
+			text: async () =>
+				JSON.stringify({
+					indexes: [
+						{
+							name: `projects/my-project/databases/newbot-db/collectionGroups/${collection}/indexes/idx`,
+							queryScope: "COLLECTION",
+							fields: [{ fieldPath: "__name__", order: "DESCENDING" }],
+							state: "READY"
+						}
+					]
+				})
+		};
+	};
+	let apiDisabledError = null;
+	const apiDisabledLines = await withLogs(async () => {
+		apiDisabledError = await errorOf(() => realGcp.deploy(apiDisabledGcp.ctx));
+	});
+	globalThis.fetch = savedFetchForGcp;
+	const ranLines = apiDisabledGcp.ran.map((entry) => entry.args.join(" "));
+	check(
+		`gcp create 는 Cloud Run API 미활성화 오류(${index + 1})를 '서비스 없음'으로 읽는다`,
+		apiDisabledError === null,
+		`${String(apiDisabledError?.message)} ${JSON.stringify(ranLines)}`
+	);
+	check(
+		`gcp create 는 Cloud Run API 미활성화 오류(${index + 1})에서 services enable 로 진행한다`,
+		apiDisabledGcp.ran.some(
+			(entry) => entry.args[0] === "services" && entry.args[1] === "enable" && entry.args.includes("run.googleapis.com")
+		),
+		JSON.stringify(ranLines)
+	);
+	check(
+		`gcp create 는 Cloud Run API 미활성화 오류(${index + 1})에서 배포까지 간다`,
+		apiDisabledGcp.ran.some((entry) => entry.args[0] === "run" && entry.args[1] === "deploy") &&
+			apiDisabledLines.some((line) => line.includes("Deployed: newbot")),
+		JSON.stringify(ranLines)
+	);
+}
 
 cleanStages();
 
