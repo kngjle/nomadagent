@@ -19,7 +19,7 @@ import { HttpStatusError, parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, stage } from "../src/cli/kit.ts";
+import { cleanStages, ensureBundle, providerKeys, stage } from "../src/cli/kit.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -53,6 +53,36 @@ check("도움말이 영어다", ["Usage", "Targets (--target)", "Common options"
 check("도움말에 --url 옵션이 없다", !help.includes("--url"), help.split("\n").filter((line) => line.includes("--url")).join(" | "));
 check("모르는 옵션 오류가 영어다", parse(["-x"]).error === "Unknown option: -x", String(parse(["-x"]).error));
 
+const keyFlags = parse([
+	"create",
+	"mybot",
+	"--gemini-key",
+	"g",
+	"--openai-key",
+	"o",
+	"--anthropic-key=a",
+	"--openrouter-key",
+	"r"
+]).values;
+check(
+	"네 프로바이더 키 플래그를 읽는다",
+	keyFlags["gemini-key"] === "g" &&
+		keyFlags["openai-key"] === "o" &&
+		keyFlags["anthropic-key"] === "a" &&
+		keyFlags["openrouter-key"] === "r",
+	JSON.stringify(keyFlags)
+);
+check(
+	"도움말에 네 키 플래그가 있다",
+	["--gemini-key", "--openai-key", "--anthropic-key", "--openrouter-key"].every((flag) => help.includes(flag)),
+	help.split("\n").filter((line) => line.includes("key")).join(" | ")
+);
+check(
+	"도움말이 다섯 프로바이더를 보여 준다",
+	["Workers AI", "Google", "OpenAI", "Anthropic", "OpenRouter"].every((name) => help.includes(name)),
+	""
+);
+
 // ── 가짜 타깃 ───────────────────────────────────────────────────────────
 /** One target that only records what it was asked to do, in `calls` and in the shared `timeline`. */
 function fakeTarget(key, calls, timeline, options = {}) {
@@ -60,10 +90,17 @@ function fakeTarget(key, calls, timeline, options = {}) {
 		key,
 		title: `가짜 ${key}`,
 		detail: "",
-		models: ["test-model"],
-		needsKey: options.needsKey === true,
+		builtIn: options.builtIn ?? [],
+		requiresKey: options.needsKey === true,
 		async deploy(ctx) {
-			calls.push({ kind: "deploy", target: key, name: ctx.name, dryRun: ctx.dryRun, values: { ...ctx.values } });
+			calls.push({
+				kind: "deploy",
+				target: key,
+				name: ctx.name,
+				dryRun: ctx.dryRun,
+				values: { ...ctx.values },
+				keys: { ...ctx.keys }
+			});
 			timeline?.push(`deploy:${key}`);
 			// The token the command would deploy with: made here, as cf/gcp/server do.
 			const { token, generated } = ctx.tokenText(ctx.values);
@@ -437,7 +474,7 @@ function locateCtx(name, values, answerCapture) {
 			dryRun: false,
 			cwd: packageRoot,
 			packageRoot,
-			geminiKey: "",
+			keys: {},
 			run: async (command, args, shown, input) => {
 				ran.push({ command, args, shown, input });
 				return { code: 0, output: "" };
@@ -456,7 +493,7 @@ function locateCtx(name, values, answerCapture) {
 			findBinary: () => null,
 			promptText: () => "",
 			tokenText: () => ({ token: "", generated: false }),
-			modelText: () => undefined,
+			modelText: (given) => (typeof given.model === "string" ? given.model : undefined),
 			portOf: () => 8787,
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
@@ -600,7 +637,7 @@ const stageCtx = {
 	dryRun: false,
 	cwd: packageRoot,
 	packageRoot,
-	geminiKey: "",
+	keys: {},
 	run: async (command, args, shown, input, dir) => {
 		stageRuns.push({ command, args, shown, dir });
 		return { code: 0, output: "" };
@@ -648,18 +685,26 @@ cleanStages();
 function recordingCtx(name, values, answerCapture) {
 	const ran = [];
 	const captured = [];
+	const envFiles = [];
 	return {
 		ran,
 		captured,
+		envFiles,
 		ctx: {
 			name,
 			values,
 			dryRun: false,
 			cwd: packageRoot,
 			packageRoot,
-			geminiKey: "test-gemini-key",
-			run: async (command, args, shown) => {
-				ran.push({ command, args, shown });
+			keys: { google: "test-gemini-key" },
+			run: async (command, args, shown, input) => {
+				ran.push({ command, args, shown, input });
+				// The environment file is deleted when the deploy returns, so its
+				// content is read here, while the command it belongs to still runs.
+				const at = args.indexOf("--env-vars-file");
+				if (at !== -1 && typeof args[at + 1] === "string" && existsSync(args[at + 1])) {
+					envFiles.push(readFileSync(args[at + 1], "utf8"));
+				}
 				return { code: 0, output: "" };
 			},
 			capture: async (command, args, shown) => {
@@ -677,7 +722,7 @@ function recordingCtx(name, values, answerCapture) {
 			promptText: () => "",
 			tokenText: (_values, fallback) =>
 				fallback === "none" ? { token: "", generated: false } : { token: "fresh-token", generated: true },
-			modelText: () => undefined,
+			modelText: (given) => (typeof given.model === "string" ? given.model : undefined),
 			portOf: () => 8123,
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
@@ -801,6 +846,183 @@ check(
 	unknownGcpError !== null && unknownGcp.ran.length === 0,
 	`${String(unknownGcpError?.message)} ${JSON.stringify(unknownGcp.ran.map((entry) => entry.args))}`
 );
+
+cleanStages();
+
+// ── 다중 프로바이더 · 다중 키 ────────────────────────────────────────────
+//  - 키는 플래그가 먼저, 없으면 환경변수에서 온다.
+//  - create 는 고른 타깃에 그 키들을 넘긴다.
+//  - cf 는 키를 secret put(값은 stdin)으로만 넣고 명령줄에는 남기지 않는다.
+//  - server 는 agent.env 에 키를 쓰고, upgrade 는 기존 키를 지킨 채 준 키만 더한다.
+//  - gcp upgrade 는 서비스의 지금 env 를 읽어 병합한 env 파일로 배포한다.
+for (const name of ["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]) {
+	delete process.env[name];
+}
+
+const flagKeysOnly = await providerKeys(
+	{ "openai-key": "flag-openai", "anthropic-key": "flag-anthropic" },
+	{ ask: false, google: "skip", requireOne: false }
+);
+check(
+	"플래그로 준 키만 모은다",
+	flagKeysOnly.openai === "flag-openai" && flagKeysOnly.anthropic === "flag-anthropic" && flagKeysOnly.google === undefined,
+	JSON.stringify(flagKeysOnly)
+);
+
+process.env.OPENROUTER_API_KEY = "env-router";
+const mixedKeys = await providerKeys({ "openai-key": "flag-openai" }, { ask: false, google: "skip", requireOne: false });
+check(
+	"플래그가 환경변수보다 먼저이고, 나머지는 환경변수에서 온다",
+	mixedKeys.openai === "flag-openai" && mixedKeys.openrouter === "env-router" && mixedKeys.google === undefined,
+	JSON.stringify(mixedKeys)
+);
+delete process.env.OPENROUTER_API_KEY;
+
+calls.length = 0;
+await runCli(["create", "keybot", "--target", "cf", "--openai-key", "sk-open"], { targets: [cf] });
+const keyDeploy = calls.find((entry) => entry.kind === "deploy");
+check(
+	"create 가 플래그의 키를 타깃에 넘긴다",
+	keyDeploy?.keys.openai === "sk-open" && keyDeploy.keys.google === undefined,
+	JSON.stringify(keyDeploy?.keys)
+);
+
+// cf: 키는 secret put 으로, 값은 stdin 으로만 간다 (`--var` 로 명령줄에 남기지 않는다).
+const cfKeys = recordingCtx("keybot", {}, () => ({ code: 1, output: "Worker keybot does not exist" }));
+cfKeys.ctx.keys = { google: "g-key", openai: "o-key" };
+const savedKeyFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ ok: true });
+const cfKeyError = await errorOf(() => realCf.deploy(cfKeys.ctx));
+globalThis.fetch = savedKeyFetch;
+check("cf create 가 키 두 개를 받아 배포한다", cfKeyError === null, String(cfKeyError?.message));
+check(
+	"cf create 가 키를 secret put 으로 넣는다",
+	["GEMINI_API_KEY", "OPENAI_API_KEY"].every((name) =>
+		cfKeys.ran.some((entry) => entry.args.includes("secret") && entry.args.includes("put") && entry.args.includes(name))
+	),
+	JSON.stringify(cfKeys.ran.map((entry) => entry.args))
+);
+const geminiPut = cfKeys.ran.find((entry) => entry.args.includes("GEMINI_API_KEY") && entry.args.includes("put"));
+check(
+	"cf 의 키 값은 stdin 으로만 간다",
+	geminiPut?.input === "g-key" && !geminiPut.args.some((arg) => String(arg).includes("g-key")),
+	JSON.stringify(geminiPut)
+);
+check(
+	"cf 의 키는 배포 인자(--var)에 남지 않는다",
+	cfKeys.ran
+		.filter((entry) => entry.args.includes("deploy"))
+		.every((entry) => !entry.args.some((arg) => String(arg).includes("g-key") || String(arg).includes("o-key"))),
+	JSON.stringify(cfKeys.ran.filter((entry) => entry.args.includes("deploy")).map((entry) => entry.args))
+);
+
+// server: create 가 키를 agent.env 에 쓰고, upgrade 는 기존 키를 지킨 채 새 키만 더한다.
+const keyRoot = mkdtempSync(join(tmpdir(), "ownagent-keys-"));
+const serverKeys = recordingCtx("keyserver", { dir: keyRoot }, () => ({ code: 0, output: "" }));
+serverKeys.ctx.keys = { google: "g-key", openai: "o-key" };
+globalThis.fetch = async () => ({ ok: true });
+const serverKeyError = await errorOf(() => realServer.deploy(serverKeys.ctx));
+globalThis.fetch = savedKeyFetch;
+const envPath = join(keyRoot, "agents", "keyserver", "agent.env");
+const createdEnv = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+check(
+	"server create 가 프로바이더 키를 agent.env 에 쓴다",
+	serverKeyError === null && createdEnv.includes("GEMINI_API_KEY='g-key'") && createdEnv.includes("OPENAI_API_KEY='o-key'"),
+	`${String(serverKeyError?.message)} ${createdEnv}`
+);
+
+const serverUpgrade = recordingCtx("keyserver", { dir: keyRoot }, () => ({ code: 0, output: "" }));
+serverUpgrade.ctx.keys = { anthropic: "a-key" };
+globalThis.fetch = async () => ({ ok: true });
+const serverUpgradeError = await errorOf(() => realServer.upgrade(serverUpgrade.ctx));
+globalThis.fetch = savedKeyFetch;
+const upgradedKeyEnv = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+check(
+	"server upgrade 가 나머지 키를 지킨다",
+	serverUpgradeError === null &&
+		upgradedKeyEnv.includes("GEMINI_API_KEY='g-key'") &&
+		upgradedKeyEnv.includes("OPENAI_API_KEY='o-key'"),
+	`${String(serverUpgradeError?.message)} ${upgradedKeyEnv}`
+);
+check("server upgrade 가 준 키만 더한다", upgradedKeyEnv.includes("ANTHROPIC_API_KEY='a-key'"), upgradedKeyEnv);
+check("server upgrade 가 새 AUTH_TOKEN 을 쓴다", upgradedKeyEnv.includes("AUTH_TOKEN='fresh-token'"), upgradedKeyEnv);
+rmSync(keyRoot, { recursive: true, force: true });
+
+// gcp: upgrade 가 서비스의 env 를 읽어 병합하고, --model 도 DEFAULT_MODEL 로 쓴다.
+const gcpEnvAnswer = (command, args) => {
+	if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+	if (args[0] === "run" && args[2] === "describe") {
+		return {
+			code: 0,
+			output: JSON.stringify({
+				status: { url: "https://keyserver-abc.a.run.app" },
+				spec: {
+					template: {
+						spec: {
+							containers: [
+								{
+									env: [
+										{ name: "AUTH_TOKEN", value: "kept-token" },
+										{ name: "GEMINI_API_KEY", value: "kept-gemini" },
+										{ name: "STORAGE", value: "firestore" }
+									]
+								}
+							]
+						}
+					}
+				}
+			})
+		};
+	}
+	return { code: 0, output: "" };
+};
+const gcpKeys = recordingCtx("keyserver", { project: "my-project", model: "google/gemini-3.5-flash" }, gcpEnvAnswer);
+gcpKeys.ctx.keys = { openai: "o-key" };
+globalThis.fetch = async () => ({ ok: true });
+const gcpKeyError = await errorOf(() => realGcp.upgrade(gcpKeys.ctx));
+globalThis.fetch = savedKeyFetch;
+const gcpEnv = gcpKeys.envFiles[0] ?? "";
+check("gcp upgrade 가 서비스 env 를 읽어 병합한 파일로 배포한다", gcpKeyError === null && gcpEnv !== "", String(gcpKeyError?.message));
+check(
+	"gcp upgrade 가 기존 키·토큰을 지키고 준 키만 더한다",
+	gcpEnv.includes('AUTH_TOKEN: "kept-token"') &&
+		gcpEnv.includes('GEMINI_API_KEY: "kept-gemini"') &&
+		gcpEnv.includes('OPENAI_API_KEY: "o-key"'),
+	gcpEnv
+);
+check("gcp upgrade 가 --model 을 DEFAULT_MODEL 로 쓴다", gcpEnv.includes('DEFAULT_MODEL: "google/gemini-3.5-flash"'), gcpEnv);
+
+const gcpPlain = recordingCtx("keyserver", { project: "my-project" }, gcpEnvAnswer);
+gcpPlain.ctx.keys = {};
+globalThis.fetch = async () => ({ ok: true });
+const gcpPlainError = await errorOf(() => realGcp.upgrade(gcpPlain.ctx));
+globalThis.fetch = savedKeyFetch;
+check(
+	"변경이 없으면 gcp upgrade 는 환경을 건드리지 않는다",
+	gcpPlainError === null &&
+		gcpPlain.envFiles.length === 0 &&
+		gcpPlain.ran.every((entry) => !entry.args.includes("--env-vars-file")),
+	JSON.stringify(gcpPlain.ran.map((entry) => entry.args))
+);
+
+// 키가 하나도 없으면 create 가 쓸 수 있는 플래그·환경변수를 알려 주며 멈춘다.
+if (existsSync(join(packageRoot, "dist", "cli.mjs"))) {
+	const noKeyEnv = { ...process.env };
+	for (const name of ["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]) delete noKeyEnv[name];
+	const refused = spawnSync(process.execPath, [join(packageRoot, "dist", "cli.mjs"), "create", "nokey", "--target", "server", "--dry-run"], {
+		env: noKeyEnv,
+		encoding: "utf8"
+	});
+	check(
+		"키가 없으면 create 가 멈추고 쓸 수 있는 키를 알려 준다",
+		refused.status === 1 &&
+			["--gemini-key", "--openai-key", "--anthropic-key", "--openrouter-key", "GEMINI_API_KEY", "OPENAI_API_KEY"].every((name) =>
+				`${refused.stderr}${refused.stdout}`.includes(name)
+			),
+		`${refused.status} ${refused.stderr.slice(0, 300)}`
+	);
+}
 
 cleanStages();
 

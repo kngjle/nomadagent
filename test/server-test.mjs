@@ -61,8 +61,8 @@ function snapshot() {
 	};
 }
 
-/** Start the bundle in `dir` with `storage`, and wait for /health. */
-function start(dir, storage) {
+/** Start the bundle in `dir` with `storage`; `extra` overrides the environment it gets. */
+function start(dir, storage, extra = {}) {
 	mkdirSync(dir, { recursive: true });
 	const port = nextPort++;
 	const child = spawn(process.execPath, [ENTRY], {
@@ -74,7 +74,8 @@ function start(dir, storage) {
 			HOST: "127.0.0.1",
 			GEMINI_API_KEY: "test-key",
 			AUTH_TOKEN: TOKEN,
-			AGENT_NAME: "mybot"
+			AGENT_NAME: "mybot",
+			...extra
 		},
 		stdio: ["ignore", "pipe", "pipe"]
 	});
@@ -97,6 +98,13 @@ function start(dir, storage) {
 				await sleep(200);
 			}
 			return false;
+		},
+		/** Wait for the process to end, without waiting for /health. */
+		async exited() {
+			return new Promise((settle) => {
+				child.once("exit", (code) => settle(code));
+				setTimeout(() => settle(null), 10000);
+			});
 		},
 		async stop() {
 			child.kill("SIGTERM");
@@ -177,6 +185,89 @@ try {
 	const empty = await (await fetch(`${c.url}/threads`, { headers: auth })).json();
 	check("메모리 모드는 끄면 사라진다 (흔적 없음)", empty.threads.length === 0, JSON.stringify(empty));
 	await c.stop();
+
+	// ── 다중 프로바이더 · 다중 키 ─────────────────────────────────────────
+	// 키가 있는 프로바이더만 등록되고, 그 프로바이더들의 모델이 provider 와 함께
+	// /models 에 오며, 기본 모델도 그 프로바이더의 것이다.
+	const dataE = join(base, "e");
+	const e = start(dataE, "memory", { GEMINI_API_KEY: "", OPENAI_API_KEY: "test-openai-key" });
+	check("Gemini 키 없이 OpenAI 키만으로 뜬다", await e.ready(), e.output().slice(0, 400));
+	const openaiOnly = await (await fetch(`${e.url}/models`, { headers: auth })).json();
+	check(
+		"키가 설정된 프로바이더의 모델만 목록에 있다",
+		openaiOnly.models.length > 5 && openaiOnly.models.every((model) => model.provider === "openai"),
+		JSON.stringify(openaiOnly.models.slice(0, 3))
+	);
+	check(
+		"키가 없으면 기본 모델도 그 프로바이더에서 고른다",
+		openaiOnly.default.startsWith("gpt-"),
+		openaiOnly.default
+	);
+	await e.stop();
+
+	const dataF = join(base, "f");
+	const f = start(dataF, "memory", {
+		GEMINI_API_KEY: "",
+		OPENAI_API_KEY: "test-openai-key",
+		ANTHROPIC_API_KEY: "test-anthropic-key",
+		DEFAULT_MODEL: "anthropic/claude-sonnet-5.5"
+	});
+	check("두 프로바이더 키로 뜬다", await f.ready(), f.output().slice(0, 400));
+	const both = await (await fetch(`${f.url}/models`, { headers: auth })).json();
+	const providers = [...new Set(both.models.map((model) => model.provider))].sort();
+	check(
+		"두 프로바이더가 모두 목록에 있다 (키 없는 Google 은 없다)",
+		JSON.stringify(providers) === JSON.stringify(["anthropic", "openai"]),
+		JSON.stringify(providers)
+	);
+	check(
+		"DEFAULT_MODEL 이 <provider>/<id> 여도 그 프로바이더의 모델 id 로 풀린다",
+		both.default === "claude-sonnet-5.5" &&
+			both.models.some((model) => model.id === "claude-sonnet-5.5" && model.provider === "anthropic"),
+		both.default
+	);
+	check(
+		"<provider>/<id> 기본 모델이 그 프로바이더의 모델로 풀린다",
+		both.models.some((model) => model.id === "claude-sonnet-5.5" && model.provider === "anthropic"),
+		JSON.stringify(both.models.slice(0, 3))
+	);
+	const customRun = await fetch(`${f.url}/run`, {
+		method: "POST",
+		headers: json,
+		body: JSON.stringify({
+			threadId: "custom-model",
+			runId: "custom-model-1",
+			messages: [{ role: "user", content: "안녕" }],
+			forwardedProps: { model: "openai/gpt-9-ultra" }
+		}),
+		signal: AbortSignal.timeout(30000)
+	});
+	check(
+		"목록에 없는 커스텀 모델 id 도 400 이 아니다 (실행은 프로바이더가 판단)",
+		customRun.ok && (customRun.headers.get("content-type") ?? "").startsWith("text/event-stream"),
+		String(customRun.status)
+	);
+	await customRun.body?.cancel();
+	await f.stop();
+
+	// 키가 하나도 없으면 어떤 환경변수를 쓸 수 있는지 알려 주고 끝난다.
+	const dataG = join(base, "g");
+	const g = start(dataG, "memory", {
+		GEMINI_API_KEY: "",
+		OPENAI_API_KEY: "",
+		ANTHROPIC_API_KEY: "",
+		OPENROUTER_API_KEY: ""
+	});
+	const codeG = await g.exited();
+	const outputG = g.output();
+	check("키가 하나도 없으면 1 로 끝난다", codeG === 1, `${String(codeG)} ${outputG.slice(0, 200)}`);
+	check(
+		"안내가 쓸 수 있는 환경변수 네 개를 모두 알려 준다",
+		["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"].every((name) =>
+			outputG.includes(name)
+		),
+		outputG.slice(0, 400)
+	);
 
 	// ── 번들 회귀: 동적 require ─────────────────────────────────────────────
 	// dist/node-server.mjs 는 ESM 이라 `require` 가 없고, 번들 안의 CJS 의존성

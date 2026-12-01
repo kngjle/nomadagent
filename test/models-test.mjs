@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+// 프로바이더·모델 카탈로그 시험:
+//   node test/models-test.mjs
+//  - 프로바이더별 모델 목록: pi-ai 카탈로그에서 오고, provider 를 달고, picker 순서가 고정된다.
+//  - 설정된 프로바이더만 목록에 들어간다 (키가 있는 것 + 타깃이 기본으로 가진 것).
+//  - 모델 id 해석: 목록의 id, `<provider>/<id>`, OpenRouter 의 `vendor/model`,
+//    그 밖의 커스텀 id — 모두 같은 레지스트리에서 실제 Model 로 풀린다 (pi-durable 이 찾을 수 있게).
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import {
+	KEYED_PROVIDERS,
+	PROVIDERS,
+	configuredProviders,
+	modelsFor,
+	providerOf
+} from "../src/agent/models.ts";
+import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
+import { ModelCatalog } from "../src/agent/registry.ts";
+
+let passed = 0;
+const failures = [];
+function check(name, condition, detail) {
+	if (condition) {
+		passed += 1;
+		console.log(`  ok   ${name}`);
+		return;
+	}
+	failures.push(name);
+	console.log(`  FAIL ${name}${detail === undefined ? "" : ` — ${detail}`}`);
+}
+
+// ── 카탈로그 ───────────────────────────────────────────────────────────
+check("프로바이더는 다섯", PROVIDERS.length === 5 && KEYED_PROVIDERS.length === 4, PROVIDERS.map((p) => p.id).join(","));
+check(
+	"키가 필요한 프로바이더에는 환경변수와 플래그가 있다",
+	KEYED_PROVIDERS.every((provider) => provider.env !== "" && provider.flag.startsWith("--"))
+);
+
+const google = modelsFor(["google"]);
+check("Google 목록은 pi-ai 카탈로그에서 온다 (20개 이상)", google.length >= 20, String(google.length));
+check(
+	"Google 의 첫 모델은 Gemini 3.5 Flash-Lite",
+	google[0].id === "gemini-3.5-flash-lite" && google[0].label === "Gemini 3.5 Flash Lite",
+	JSON.stringify(google[0])
+);
+check(
+	"모델마다 provider 가 있다",
+	google.every((model) => model.provider === "google") && modelsFor(["openai"]).every((model) => model.provider === "openai")
+);
+
+const both = modelsFor(["google", "openai"]);
+check(
+	"두 프로바이더 목록은 provider 순서로 묶인다",
+	both[0].provider === "google" && both[both.length - 1].provider === "openai" && both.length === google.length + modelsFor(["openai"]).length
+);
+check(
+	"키를 준 순서가 달라도 목록 순서는 같다",
+	JSON.stringify(modelsFor(["openai", "google"])) === JSON.stringify(both)
+);
+check(
+	"모델 id 는 목록 안에서 유일하다",
+	new Set(both.map((model) => model.id)).size === both.length
+);
+
+// ── 무엇이 설정되었나 ──────────────────────────────────────────────────
+check("키가 없는 환경에는 프로바이더가 없다", configuredProviders({}).length === 0);
+check(
+	"GEMINI_API_KEY 만 있으면 Google 뿐",
+	JSON.stringify(configuredProviders({ GEMINI_API_KEY: "k" })) === JSON.stringify(["google"]),
+	JSON.stringify(configuredProviders({ GEMINI_API_KEY: "k" }))
+);
+check(
+	"빈 값은 키가 아니다",
+	configuredProviders({ OPENAI_API_KEY: "   " }).length === 0
+);
+check(
+	"타깃이 기본으로 가진 프로바이더가 앞에 온다 (cf 의 Workers AI)",
+	JSON.stringify(configuredProviders({ OPENAI_API_KEY: "k" }, ["cloudflare-workers-ai"])) ===
+		JSON.stringify(["cloudflare-workers-ai", "openai"]),
+	JSON.stringify(configuredProviders({ OPENAI_API_KEY: "k" }, ["cloudflare-workers-ai"]))
+);
+
+// ── id 해석 ────────────────────────────────────────────────────────────
+check(
+	"<provider>/<id> 는 그 프로바이더를 가리킨다",
+	JSON.stringify(providerOf("openai/gpt-5.4-mini")) === JSON.stringify({ provider: "openai", id: "gpt-5.4-mini" }),
+	JSON.stringify(providerOf("openai/gpt-5.4-mini"))
+);
+check(
+	"OpenRouter id 의 vendor 는 프로바이더가 아니다",
+	JSON.stringify(providerOf("openrouter/anthropic/claude-sonnet-5.5")) ===
+		JSON.stringify({ provider: "openrouter", id: "anthropic/claude-sonnet-5.5" })
+);
+check("프로바이더가 없는 id 는 undefined", providerOf("gemini-3.5-flash") === undefined);
+
+// ── 레지스트리 ─────────────────────────────────────────────────────────
+const sources = [
+	{ id: "google", provider: googleProvider() },
+	{ id: "openai", provider: openaiProvider() },
+	{ id: "openrouter", provider: openrouterProvider() }
+];
+const catalog = new ModelCatalog(sources);
+const list = catalog.modelList();
+
+check("기본 모델은 첫 프로바이더의 첫 모델", list.default === "gemini-3.5-flash-lite", list.default);
+check("목록은 등록된 프로바이더의 모델을 모두 담는다", list.models.length === modelsFor(["google", "openai", "openrouter"]).length);
+
+const listed = catalog.resolve("gemini-2.5-pro");
+check("목록의 id 가 그 모델로 풀린다", listed?.provider === "google" && listed?.id === "gemini-2.5-pro", JSON.stringify(listed?.id));
+check("레지스트리도 같은 모델을 찾는다", catalog.registry.getModel("google", "gemini-2.5-pro")?.id === "gemini-2.5-pro");
+
+// 목록에 있는 id 가 먼저다: openrouter 의 큐레이션 목록에 `openai/gpt-5.4-mini` 가
+// 있으므로, 그 id 는 OpenRouter 의 것이다. OpenAI 의 것은 id 그대로 고른다.
+check(
+	"목록에 있는 id 는 목록의 프로바이더로 풀린다",
+	catalog.resolve("openai/gpt-5.4-mini")?.provider === "openrouter"
+);
+const prefixed = catalog.resolve("anthropic/claude-sonnet-5-5");
+check(
+	"목록에 없는 `<provider>/<id>` 는 그 프로바이더의 커스텀 모델로 풀린다",
+	prefixed?.provider === "openrouter" && prefixed?.id === "anthropic/claude-sonnet-5-5",
+	JSON.stringify({ provider: prefixed?.provider, id: prefixed?.id })
+);
+const googleOnly = new ModelCatalog([{ id: "google", provider: googleProvider() }]);
+check(
+	"키 없는 프로바이더 이름이 붙은 id 는 첫 프로바이더의 커스텀 모델이 된다",
+	googleOnly.resolve("anthropic/claude-sonnet-5-5")?.provider === "google"
+);
+
+// 커스텀 id: 카탈로그에 없어도 그 프로바이더의 transport 로 만들고, 레지스트리에 등록해
+// pi-durable 이 provider+modelId 로 다시 찾을 수 있게 한다.
+const custom = catalog.resolve("openai/gpt-9-ultra");
+check(
+	"카탈로그에 없는 커스텀 id 도 OpenA​I 로 풀린다",
+	custom !== undefined && custom.provider === "openai" && custom.id === "gpt-9-ultra",
+	JSON.stringify({ provider: custom?.provider, id: custom?.id })
+);
+check(
+	"커스텀 모델은 레지스트리에 등록되어 pi-durable 이 다시 찾는다",
+	catalog.registry.getModel("openai", "gpt-9-ultra") === custom
+);
+check(
+	"커스텀 모델은 중립적인 한도·비용·추론 설정을 쓴다",
+	custom?.contextWindow === 128000 && custom?.maxTokens === 8192 && custom?.cost.output === 0 && custom?.reasoning === false,
+	JSON.stringify({ c: custom?.contextWindow, m: custom?.maxTokens, r: custom?.reasoning })
+);
+check(
+	"같은 커스텀 id 는 같은 모델 객체다",
+	catalog.resolve("openai/gpt-9-ultra") === custom
+);
+
+const vendorModel = catalog.resolve("x-ai/grok-4.7");
+check(
+	"OpenRouter 모양의 id (vendor/model) 는 OpenRouter 로 간다 (목록 밖이어도)",
+	vendorModel?.provider === "openrouter" && vendorModel?.id === "x-ai/grok-4.7",
+	JSON.stringify({ provider: vendorModel?.provider, id: vendorModel?.id })
+);
+check("빈 id 는 풀리지 않는다", catalog.resolve("   ") === undefined);
+check(
+	"저장된 세션의 {provider, modelId} 도 풀린다",
+	catalog.resolve({ provider: "openai", modelId: "openai/gpt-5.4-mini" })?.id === "openai/gpt-5.4-mini"
+);
+
+// 기본 모델: <provider>/<id>, 커스텀 id 둘 다 목록에 들어오고, 그 프로바이더로 풀린다.
+const withCustomDefault = new ModelCatalog(sources, { defaultModel: "openai/gpt-9-ultra" });
+check(
+	"커스텀 기본 모델은 레지스트리에 등록되고 기본으로 보고된다",
+	withCustomDefault.defaultModel.provider === "openai" && withCustomDefault.modelList().default === "gpt-9-ultra",
+	withCustomDefault.modelList().default
+);
+check(
+	"커스텀 기본 모델도 /models 목록에 들어 있다",
+	withCustomDefault.modelList().models.some((model) => model.id === "gpt-9-ultra" && model.provider === "openai"),
+	JSON.stringify(withCustomDefault.modelList().models.slice(-2))
+);
+
+const prefixedDefault = new ModelCatalog(sources, { defaultModel: "openrouter/anthropic/claude-sonnet-5.5" });
+check(
+	"<provider>/<id> 기본 모델도 그 프로바이더로 풀린다",
+	prefixedDefault.defaultModel.provider === "openrouter" &&
+		prefixedDefault.defaultModel.id === "anthropic/claude-sonnet-5.5",
+	JSON.stringify({ provider: prefixedDefault.defaultModel.provider, id: prefixedDefault.defaultModel.id })
+);
+
+const noGoogle = new ModelCatalog(
+	[
+		{ id: "openai", provider: openaiProvider() },
+		{ id: "openrouter", provider: openrouterProvider() }
+	],
+	{ defaultModel: "google/gemini-9-flash" }
+);
+check(
+	"키 없는 프로바이더를 가리키는 기본 모델은 첫 프로바이더의 첫 모델로 떨어진다",
+	noGoogle.defaultModel.provider === "openai" && noGoogle.modelList().default === "gpt-5.4-mini",
+	JSON.stringify({ provider: noGoogle.defaultModel.provider, id: noGoogle.modelList().default })
+);
+
+// ── 턴마다 프로바이더를 바꾼다 (faux 프로바이더 — 네트워크 없이) ────────
+// 한 대화가 Google 모델로 시작해 OpenAI 모델로, 다시 카탈로그에 없는 커스텀 id 로
+// 옮겨 간다. pi-durable 은 세션에 저장된 provider+modelId 를 레지스트리에서 다시
+// 찾으므로, 두 번째 프로바이더와 커스텀 모델이 실제로 그 턴을 답해야 한다.
+const googleFaux = fauxProvider({ provider: "google", api: "faux", models: [{ id: "gemini-faux" }] });
+const openaiFaux = fauxProvider({ provider: "openai", api: "faux", models: [{ id: "gpt-faux" }] });
+const switching = new ModelCatalog([
+	{ id: "google", provider: googleFaux.provider },
+	{ id: "openai", provider: openaiFaux.provider }
+]);
+const storage = new MemoryStorage();
+const harness = await Harness.open(
+	storage,
+	{ models: switching.registry, registry: createRegistry() },
+	BACKGROUND_CONTEXT
+);
+const conversation = await harness.createConversation(
+	{ ownership: { kind: "ownerless" }, agent: { model: { provider: "google", modelId: "gemini-faux" } } },
+	BACKGROUND_CONTEXT
+);
+
+/** One turn: switch to `model` when given, submit, and wait for the answer. */
+async function turn(model) {
+	googleFaux.setResponses([fauxAssistantMessage("google answered")]);
+	openaiFaux.setResponses([fauxAssistantMessage("openai answered")]);
+	if (model !== undefined) {
+		await conversation.configure({ model: { provider: model.provider, modelId: model.id } }, BACKGROUND_CONTEXT);
+	}
+	const requestId = crypto.randomUUID();
+	await conversation.submit({ type: "input", content: "안녕", requestId }, BACKGROUND_CONTEXT);
+	const record = await storage.submissionByRequest(conversation.id, requestId, BACKGROUND_CONTEXT);
+	const submission = await harness.submission(record.id, BACKGROUND_CONTEXT);
+	return submission.wait(BACKGROUND_CONTEXT);
+}
+
+const first = await turn(undefined);
+check("첫 턴은 기본 프로바이더(Google)에서 답한다", first.status === "done" && googleFaux.state.callCount === 1, JSON.stringify(first));
+const second = await turn(switching.resolve("openai/gpt-faux"));
+check(
+	"둘째 턴은 OpenAI 모델로 바뀌어 답한다",
+	second.status === "done" && openaiFaux.state.callCount === 1 && googleFaux.state.callCount === 1,
+	JSON.stringify({ settled: second.status, google: googleFaux.state.callCount, openai: openaiFaux.state.callCount })
+);
+const third = await turn(switching.resolve("openai/gpt-9-ultra"));
+const current = (await conversation.agent(BACKGROUND_CONTEXT)).model;
+check(
+	"셋째 턴은 카탈로그에 없는 커스텀 id 로 답한다",
+	third.status === "done" && openaiFaux.state.callCount === 2,
+	JSON.stringify({ settled: third.status, openai: openaiFaux.state.callCount })
+);
+check(
+	"세션은 마지막 모델(provider 와 id)을 기억한다",
+	current?.provider === "openai" && current?.modelId === "gpt-9-ultra",
+	JSON.stringify(current)
+);
+
+console.log(`\n${passed} 통과, ${failures.length} 실패`);
+if (failures.length > 0) {
+	for (const name of failures) console.log(`  - ${name}`);
+	process.exit(1);
+}
