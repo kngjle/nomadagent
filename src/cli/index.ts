@@ -583,6 +583,14 @@ async function move(
 		google: destination.key === "gcp" ? "issue" : "skip",
 		requireOne: destination.requiresKey
 	});
+	// A move carries conversations, not keys: the destination runs on what this
+	// command's flags and environment gave it (or what it can issue itself).
+	const providers = providerIdsFrom(keys, destination.builtIn);
+	console.log(
+		`\nCreating the destination with ${
+			providers.length === 0 ? "the target's own default provider" : providers.map((id) => providerInfo(id).label).join(" · ")
+		}…`
+	);
 	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, keys));
 	const destinationToken = created.token ?? "";
 	if (destinationToken === "") {
