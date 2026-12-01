@@ -18,6 +18,9 @@ export const GEMINI_API = "generativelanguage.googleapis.com";
 /** Cloud Run and Firestore both have a free tier in these US regions. */
 export const DEFAULT_REGION = "us-central1";
 
+/** The parts of a target context these reads use — a command and `list` both hand one. */
+type Context = Pick<TargetContext, "capture">;
+
 /** What a failed gcloud run usually means, as one hint. */
 export function gcpHint(output: string): void {
 	const text = output.toLowerCase();
@@ -97,11 +100,13 @@ export async function ensureGcloud(ctx: TargetContext): Promise<void> {
 }
 
 /** The accounts `gcloud` has signed in. */
-async function activeAccounts(ctx: TargetContext): Promise<string[]> {
+async function activeAccounts(ctx: Context, log = true): Promise<string[]> {
 	const listed = await ctx.capture(
 		"gcloud",
 		["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
-		"gcloud auth list --filter=status:ACTIVE --format=value(account)"
+		"gcloud auth list --filter=status:ACTIVE --format=value(account)",
+		undefined,
+		log
 	);
 	return listed.code === 0
 		? listed.output
@@ -264,4 +269,32 @@ export async function accessToken(ctx: TargetContext): Promise<string> {
 		ctx.fail("Could not get a gcloud access token. Check the `gcloud auth login` state.");
 	}
 	return token;
+}
+
+/**
+ * Why gcloud cannot read a project right now, or `""` when it can. `list` asks
+ * this instead of `ensureGcloud`, which would install or sign in on the spot.
+ */
+export async function gcloudProblem(ctx: Context): Promise<string> {
+	const found = await ctx.capture("gcloud", ["--version"], "gcloud --version", undefined, false);
+	if (found.code !== 0) return "gcloud is not installed (https://cloud.google.com/sdk/docs/install)";
+	if ((await activeAccounts(ctx, false)).length === 0) return "not signed in to gcloud (run `gcloud auth login`)";
+	return "";
+}
+
+/**
+ * The project a read-only command reads without asking: `--project`, else
+ * gcloud's default. `""` when neither names one.
+ */
+export async function projectOr(ctx: Context, given: string): Promise<string> {
+	if (given !== "") return given;
+	const configured = await ctx.capture(
+		"gcloud",
+		["config", "get-value", "project"],
+		"gcloud config get-value project",
+		undefined,
+		false
+	);
+	const value = configured.output.trim().split("\n").pop()?.trim() ?? "";
+	return configured.code === 0 && value !== "" && value !== "(unset)" ? value : "";
 }
