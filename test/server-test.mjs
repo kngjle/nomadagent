@@ -217,6 +217,14 @@ try {
 		!runStream.includes("Dynamic require of"),
 		`Dynamic require of ${runStream.match(/Dynamic require of \\?"([^"\\]*)/)?.[1] ?? "?"}`
 	);
+	// /run 은 시작하자마자 threadId 를 대화에 묶어 두므로, 모델 호출이 실패해도
+	// /threads 는 그 대화를 session id 가 아니라 그 threadId 로 보여 준다.
+	const namedThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
+	check(
+		"POST /run 의 threadId 가 /threads 에 그대로 보인다",
+		namedThreads.threads.some((info) => info.id === "bundle-regression"),
+		JSON.stringify(namedThreads)
+	);
 	await d.stop();
 } catch (error) {
 	console.error("예외:", error);

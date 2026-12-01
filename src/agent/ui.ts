@@ -868,19 +868,25 @@ function renderThreads(){
     empty.textContent="No conversations yet.";threadList.appendChild(empty);
     return;
   }
-  threads.slice().sort(function(a,b){return Number(b.id)-Number(a.id)}).forEach(function(info){
+  /* /threads is oldest first and names a conversation by the thread id a run
+     was made on — a UUID from this page, not a number to sort. So the newest
+     conversation is the last one there, and the first one here. */
+  threads.slice().reverse().forEach(function(info){
     var item=document.createElement("button");item.type="button";item.className="thread-item";
     if(info.id===threadId)item.classList.add("active");
     var label=document.createElement("span");label.className="t-label";
     var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
-    label.textContent=title||("Conversation #"+info.id);
+    label.textContent=title||"New conversation";
     var meta=document.createElement("span");meta.className="t-meta";
-    meta.textContent="#"+info.id+(info.busy?" \\u00b7 busy":"");
+    meta.textContent="#"+shortId(info.id)+(info.busy?" \\u00b7 running":"");
     item.appendChild(label);item.appendChild(meta);
     item.addEventListener("click",function(){open(info.id)});
     threadList.appendChild(item);
   });
 }
+/* A thread id the sidebar can print: the front of a UUID, or all of a short
+   id such as the session number a restored conversation falls back to. */
+function shortId(id){var text=String(id||"");return text.length>8?text.slice(0,8):text}
 function loadThreads(){
   return fetch("/threads",{headers:headers()}).then(function(r){
     if(r.status===401){
@@ -894,9 +900,10 @@ function loadThreads(){
     });
   }).catch(function(){});
 }
-/* Pick an existing conversation: its pi session id becomes the threadId, so
-   the next run continues it. /threads only carries the last answer, so the
-   page shows that as context and lets the model's own history do the rest. */
+/* Pick an existing conversation: the thread id a run was made on becomes this
+   page's threadId, so the next run continues that conversation. /threads only
+   carries the last answer, so the page shows that as context and lets the
+   model's own history do the rest. */
 function open(id){
   var info=threads.filter(function(item){return item.id===id})[0];
   if(busy)stop();
@@ -904,7 +911,7 @@ function open(id){
   threadId=id;
   renderThreads();
   if(info&&info.lastAnswer)aiText(info.lastAnswer);
-  columnNote("Continuing conversation #"+id+" \\u2014 the agent keeps the earlier messages.");
+  columnNote("Continuing conversation #"+shortId(id)+" \\u2014 the agent keeps the earlier messages.");
   if(!wide.matches)document.body.classList.remove("sb-open");
   input.focus();
 }

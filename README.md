@@ -154,7 +154,7 @@ Do not do that on a public address.
 | `GET /health` | Liveness — no token needed |
 | `GET /models` | Models this deployment can use, with its default |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
-| `GET /threads` | Recent threads (conversations), with each one's last answer |
+| `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and with its last answer |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
