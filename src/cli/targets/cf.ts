@@ -91,6 +91,23 @@ function urlOf(output: string, name: string): string {
 	);
 }
 
+/** Whether a Worker with this name is already deployed: `deployments list` exits 0 when it is. */
+async function workerPresent(
+	ctx: TargetContext,
+	wrangler: ReturnType<typeof wranglerOf>,
+	dir: string
+): Promise<{ present: boolean; unknown: string }> {
+	const listed = await ctx.capture(
+		wrangler.command,
+		[...wrangler.prefix, "deployments", "list", "--name", ctx.name],
+		`${wrangler.shown} deployments list --name ${ctx.name}`,
+		dir
+	);
+	if (listed.code === 0) return { present: true, unknown: "" };
+	if (/does not exist|not found|10090|10007|no deployments/i.test(listed.output)) return { present: false, unknown: "" };
+	return { present: false, unknown: listed.output };
+}
+
 /** Wait for the deployed Worker to answer `GET /health`. */
 async function waitForHealth(url: string): Promise<boolean> {
 	if (url.includes("<")) return false;
@@ -146,6 +163,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Auth token: ${generated ? "generated" : `given (…${token.slice(-4)})`}`);
 	console.log(`  - Work directory: ${dir} (removed afterwards)`);
 	console.log("\nCommands to run");
+	console.log(`  ${wrangler.shown} deployments list --name ${ctx.name}   (stops if the Worker already exists)`);
 	console.log(`  ${shown}`);
 	if (prompt !== "") console.log(`  ${wrangler.shown} secret put SYSTEM_PROMPT --name ${ctx.name}   (value over stdin)`);
 	console.log(`  ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}   (value over stdin)`);
@@ -153,6 +171,27 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	if (ctx.dryRun) {
 		console.log("\nDry run. Nothing was deployed and no secret was set.");
 		return { url: `https://${ctx.name}.<account-subdomain>.workers.dev`, token, generated };
+	}
+
+	// `create` stops on a Worker that is already there: deploying would replace the
+	// code and the secrets of a live agent. `upgrade` replaces only the code.
+	const existing = await workerPresent(ctx, wrangler, dir);
+	if (existing.present) {
+		ctx.fail(
+			`A Worker named ${ctx.name} already exists — it was not deployed and no secret was replaced.\n` +
+				"  To replace only its code, keeping the conversations, memory and AUTH_TOKEN:\n" +
+				`    ownagent upgrade ${ctx.name} --target cf\n` +
+				`  Or delete it first: ownagent delete ${ctx.name} --target cf\n` +
+				"  Or pick another name: ownagent create <other-name> --target cf"
+		);
+	}
+	if (existing.unknown !== "") {
+		hint(existing.unknown);
+		ctx.fail(
+			`Could not check whether a Worker named ${ctx.name} already exists, so nothing was deployed.\n` +
+				`  Check it yourself: ${wrangler.shown} deployments list --name ${ctx.name}\n` +
+				"  If no Worker with that name is there, run the same create again."
+		);
 	}
 
 	const deployed = await ctx.run(wrangler.command, args, shown, undefined, dir);

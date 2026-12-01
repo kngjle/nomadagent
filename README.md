@@ -59,6 +59,11 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` takes the source `--url` and `--token` that `create` printed.
 
+`create` never lands on a name that is already taken on the chosen target: it stops before writing
+anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
+code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
+the old one is deleted first.
+
 ### Examples
 
 ```bash

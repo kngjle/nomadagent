@@ -89,12 +89,41 @@ function plannedSteps(input: { name: string; project: string; region: string; da
 	const flag = ` --project=${input.project}`;
 	const indexes = `https://firestore.googleapis.com/v1/projects/${input.project}/databases/${input.database}/collectionGroups/<collection>/indexes`;
 	return [
+		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)  (first: stops if the service already exists)`,
 		`gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com${flag}`,
 		`gcloud firestore databases create --database=${input.database} --location=${input.region} --type=firestore-native${flag}  (only when missing)`,
 		`GET/POST ${indexes}  (${FIRESTORE_INDEXES.length} × __name__ DESCENDING · wait until READY)`,
 		`gcloud run deploy ${input.name} --source . --region=${input.region}${flag} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi --env-vars-file=<temp file>`,
 		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)`
 	];
+}
+
+/**
+ * Whether a Cloud Run service with this name is already there. `describe` exits 0
+ * when it is; anything else is either "no such service" or a real error, which
+ * `create` must not turn into a deploy.
+ */
+async function servicePresent(
+	ctx: TargetContext,
+	input: { project: string; region: string }
+): Promise<{ present: boolean; unknown: string }> {
+	const projectArgs = input.project === "" ? [] : [`--project=${input.project}`];
+	const described = await ctx.capture(
+		"gcloud",
+		[
+			"run",
+			"services",
+			"describe",
+			ctx.name,
+			`--region=${input.region}`,
+			...projectArgs,
+			"--format=value(status.url)"
+		],
+		`gcloud run services describe ${ctx.name} --region=${input.region}${input.project === "" ? "" : ` --project=${input.project}`} --format=value(status.url)`
+	);
+	if (described.code === 0) return { present: true, unknown: "" };
+	if (/could not be found|not found|not_found|does not exist/i.test(described.output)) return { present: false, unknown: "" };
+	return { present: false, unknown: described.output };
 }
 
 /** Wait for a service that just came up to answer `GET /health`. */
@@ -309,6 +338,29 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	if (ctx.dryRun) {
 		console.log("\nDry run. No API was enabled, no Firestore database was created, nothing was deployed.");
 		return { url: `https://${ctx.name}-<hash>.${region}.run.app`, token, generated };
+	}
+
+	// `create` stops on a service that is already there: deploying would replace
+	// its environment (AUTH_TOKEN, Gemini key, prompt) and start a second line of
+	// data. `upgrade` replaces only the image. This runs before any API is
+	// enabled, any key is issued and any database is created.
+	const existing = await servicePresent(ctx, { project, region });
+	if (existing.present) {
+		ctx.fail(
+			`A Cloud Run service named ${ctx.name} already exists in ${shownProject} (${region}) — nothing was changed.\n` +
+				"  To replace only its image, keeping the conversations, memory, environment and AUTH_TOKEN:\n" +
+				`    ownagent upgrade ${ctx.name} --target gcp\n` +
+				`  Or delete it first: ownagent delete ${ctx.name} --target gcp\n` +
+				"  Or pick another name: ownagent create <other-name> --target gcp"
+		);
+	}
+	if (existing.unknown !== "") {
+		gcpHint(existing.unknown);
+		ctx.fail(
+			`Could not check whether a Cloud Run service named ${ctx.name} already exists, so nothing was changed.\n` +
+				`  Check it yourself: gcloud run services describe ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`}\n` +
+				"  If no service with that name is there, run the same create again."
+		);
 	}
 
 	if (geminiKey === "") {

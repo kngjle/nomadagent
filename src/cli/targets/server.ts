@@ -131,6 +131,22 @@ async function existingToken(ctx: TargetContext, dir: string): Promise<string> {
 	return got.code === 0 ? tokenOf(got.output) : "";
 }
 
+/**
+ * Whether an agent already sits in `dir`: its `agent.env` or its `pid`, on this
+ * machine or on the `--host` machine. `create` reads this to stay off an agent
+ * that is already there.
+ */
+async function agentPresent(ctx: TargetContext, dir: string): Promise<boolean> {
+	const host = hostOf(ctx);
+	if (host === "") return existsSync(join(dir, "agent.env")) || existsSync(join(dir, "pid"));
+	const found = await ctx.capture(
+		"ssh",
+		[host, `[ -e ${quote(join(dir, "agent.env"))} ] || [ -e ${quote(join(dir, "pid"))} ]`],
+		`ssh ${host} test -e ${dir}/agent.env`
+	);
+	return found.code === 0;
+}
+
 /** Run a command line on the host: locally through `bash`, remotely through `ssh`. */
 async function shellOn(ctx: TargetContext, shown: string): Promise<{ code: number; output: string }> {
 	const host = hostOf(ctx);
@@ -186,6 +202,29 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 			given.token === "" ? "none (anyone with the URL can use it)" : given.generated ? "generated" : `given (…${given.token.slice(-4)})`
 		}`
 	);
+
+	// `create` stops on an agent that is already there: writing its `agent.env`
+	// would replace the token and the prompt that agent runs with. Replacing only
+	// the code is what `upgrade` is for. A dry run reads a local directory only.
+	if (!keepToken) {
+		const present = host === "" || !ctx.dryRun ? await agentPresent(ctx, dir) : false;
+		if (present && !ctx.dryRun) {
+			ctx.fail(
+				`An agent named ${ctx.name} already exists at ${dir} (its agent.env or pid is there).\n` +
+					"  Nothing was written and no process was started. To replace only its code, keeping the\n" +
+					"  conversations, memory and AUTH_TOKEN:\n" +
+					`    ownagent upgrade ${ctx.name} --target server\n` +
+					`  Or delete it first: ownagent delete ${ctx.name} --target server\n` +
+					"  Or pick another name: ownagent create <other-name> --target server"
+			);
+		}
+		if (present) {
+			console.log(
+				`\nNote: ${dir} already holds an agent named ${ctx.name}. A real create stops there;\n` +
+					`  \`ownagent upgrade ${ctx.name} --target server\` replaces only its code.`
+			);
+		}
+	}
 
 	if (ctx.dryRun) {
 		console.log("\nDry run. No file was written and no process was started.");

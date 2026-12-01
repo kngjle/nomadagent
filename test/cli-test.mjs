@@ -5,12 +5,17 @@
 //  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
 //  - move 가 원본 /_export → 대상 create(같은 토큰) → /_import → 확인 → 원본 delete 순서로 움직인다.
 //  - --dry-run 이면 아무것도 부르지 않는다.
+//  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
+//    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
 //  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
+import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
+import { server as realServer } from "../src/cli/targets/server.ts";
 import { cleanStages, ensureBundle, stage } from "../src/cli/kit.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -186,7 +191,7 @@ const stageCtx = {
 		stageRuns.push({ command, args, shown, dir });
 		return { code: 0, output: "" };
 	},
-	capture: () => "",
+	capture: async () => ({ code: 1, output: "Worker stagetest does not exist" }),
 	fail: (message) => {
 		throw new Error(message);
 	},
@@ -219,6 +224,170 @@ for (const command of ["deploy", "upgrade"]) {
 	check(`${command}: main 이 스테이징 폴더의 실제 파일을 가리킨다`, existsSync(resolve(deployRun.dir, config.main ?? "")), String(config.main));
 	check(`${command}: Worker 이름을 그대로 싣는다`, config.name === "stagetest", String(config.name));
 }
+cleanStages();
+
+// ── create 는 이미 있는 에이전트를 덮어쓰지 않는다 (회귀) ──────────────
+// 같은 이름 위로 create 가 다시 올라가면 agent.env(토큰·프롬프트)와 시크릿이 조용히
+// 바뀐다. 세 타깃 모두 그 자리에서 멈추고 `ownagent upgrade <name> --target …` 을
+// 안내해야 하고, upgrade 자체는 예전처럼 진행해야 한다.
+/** One context that records the commands it asked for and never touches a real platform. */
+function recordingCtx(name, values, answerCapture) {
+	const ran = [];
+	const captured = [];
+	return {
+		ran,
+		captured,
+		ctx: {
+			name,
+			values,
+			dryRun: false,
+			cwd: packageRoot,
+			packageRoot,
+			geminiKey: "test-gemini-key",
+			run: async (command, args, shown) => {
+				ran.push({ command, args, shown });
+				return { code: 0, output: "" };
+			},
+			capture: async (command, args, shown) => {
+				captured.push({ command, args, shown });
+				return answerCapture(command, args, shown);
+			},
+			fail: (message) => {
+				throw new Error(message);
+			},
+			askText: async () => "",
+			confirm: async () => true,
+			confirmNo: async () => false,
+			approveDestroy: async () => false,
+			findBinary: () => null,
+			promptText: () => "",
+			tokenText: (_values, fallback) =>
+				fallback === "none" ? { token: "", generated: false } : { token: "fresh-token", generated: true },
+			modelText: () => undefined,
+			portOf: () => 8123,
+			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
+			stage,
+			ensureBundle
+		}
+	};
+}
+
+async function errorOf(run) {
+	try {
+		await run();
+		return null;
+	} catch (error) {
+		return error;
+	}
+}
+
+// server: 로컬 디렉터리에 이미 agent.env 가 있으면 멈추고, 파일을 건드리지 않는다.
+const dupRoot = mkdtempSync(join(tmpdir(), "ownagent-dup-"));
+const dupDir = join(dupRoot, "agents", "dupbot");
+mkdirSync(dupDir, { recursive: true });
+const dupEnvPath = join(dupDir, "agent.env");
+const dupEnv = "STORAGE=sqlite\nPORT=8123\nAGENT_NAME=dupbot\nAUTH_TOKEN='token-from-first-create'\n";
+writeFileSync(dupEnvPath, dupEnv);
+
+const blockedServer = recordingCtx("dupbot", { dir: dupRoot }, () => ({ code: 0, output: "" }));
+const serverError = await errorOf(() => realServer.deploy(blockedServer.ctx));
+check(
+	"server create 는 이미 있는 에이전트에서 멈춘다",
+	serverError !== null && serverError.message.includes("already exists"),
+	String(serverError?.message)
+);
+check(
+	"server 안내가 올바른 upgrade 명령이다",
+	serverError !== null && serverError.message.includes("ownagent upgrade dupbot --target server"),
+	String(serverError?.message)
+);
+check("server create 차단 시 agent.env 를 덮어쓰지 않는다", readFileSync(dupEnvPath, "utf8") === dupEnv);
+check(
+	"server create 차단 시 아무 명령도 실행하지 않는다",
+	blockedServer.ran.length === 0 && blockedServer.captured.length === 0,
+	`${blockedServer.ran.length}/${blockedServer.captured.length}`
+);
+
+// server: upgrade 는 그대로 진행하되 기존 AUTH_TOKEN 을 지킨다.
+const realFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ ok: true });
+const allowedServer = recordingCtx("dupbot", { dir: dupRoot }, () => ({ code: 0, output: "" }));
+const upgradeError = await errorOf(() => realServer.upgrade(allowedServer.ctx));
+globalThis.fetch = realFetch;
+const upgradedEnv = readFileSync(dupEnvPath, "utf8");
+check("server upgrade 는 기존 에이전트를 그대로 갱신한다", upgradeError === null, String(upgradeError?.message));
+check("server upgrade 가 기존 AUTH_TOKEN 을 지킨다", upgradedEnv.includes("AUTH_TOKEN='token-from-first-create'"), upgradedEnv);
+check(
+	"server upgrade 가 프로세스를 다시 시작한다",
+	allowedServer.ran.some((entry) => entry.command === "bash"),
+	JSON.stringify(allowedServer.ran.map((entry) => entry.command))
+);
+rmSync(dupRoot, { recursive: true, force: true });
+
+// cf: deployments list 가 0 이면 배포·시크릿 설정을 하지 않는다.
+const blockedCf = recordingCtx("dupbot", {}, () => ({ code: 0, output: "" }));
+const cfError = await errorOf(() => realCf.deploy(blockedCf.ctx));
+check("cf create 는 이미 있는 Worker 에서 멈춘다", cfError !== null && cfError.message.includes("already exists"), String(cfError?.message));
+check(
+	"cf 안내가 올바른 upgrade 명령이다",
+	cfError !== null && cfError.message.includes("ownagent upgrade dupbot --target cf"),
+	String(cfError?.message)
+);
+check(
+	"cf create 차단 시 deploy·secret put 을 부르지 않는다",
+	blockedCf.ran.length === 0,
+	JSON.stringify(blockedCf.ran.map((entry) => entry.args))
+);
+check(
+	"cf 존재 확인은 deployments list --name 이다",
+	blockedCf.captured.some((entry) => entry.args.includes("deployments") && entry.args.includes("--name")),
+	JSON.stringify(blockedCf.captured.map((entry) => entry.args))
+);
+
+// cf: 없으면(docs상 not found) 그대로 배포한다.
+const freshCf = recordingCtx("dupbot", {}, () => ({ code: 1, output: "Worker dupbot does not exist" }));
+const freshCfError = await errorOf(() => realCf.deploy(freshCf.ctx));
+check(
+	"cf create 는 없는 Worker 면 배포한다",
+	freshCfError === null && freshCf.ran.some((entry) => entry.args.includes("deploy")),
+	`${String(freshCfError?.message)} ${JSON.stringify(freshCf.ran.map((entry) => entry.args))}`
+);
+
+// gcp: describe 가 0 이면 API 활성화·DB 생성 전에 멈춘다.
+const gcpAnswer = (command, args) => {
+	if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+	if (args[0] === "run" && args[2] === "describe") return { code: 0, output: "https://dupbot-abc.a.run.app" };
+	return { code: 0, output: "" };
+};
+const blockedGcp = recordingCtx("dupbot", { project: "my-project" }, gcpAnswer);
+const gcpError = await errorOf(() => realGcp.deploy(blockedGcp.ctx));
+check("gcp create 는 이미 있는 서비스에서 멈춘다", gcpError !== null && gcpError.message.includes("already exists"), String(gcpError?.message));
+check(
+	"gcp 안내가 올바른 upgrade 명령이다",
+	gcpError !== null && gcpError.message.includes("ownagent upgrade dupbot --target gcp"),
+	String(gcpError?.message)
+);
+check(
+	"gcp create 차단 시 API 활성화·배포를 하지 않는다",
+	blockedGcp.ran.length === 0,
+	JSON.stringify(blockedGcp.ran.map((entry) => entry.args))
+);
+
+// gcp: 확인이 실패(권한 오류)하면 존재를 모르는 채로 배포하지 않는다.
+const unknownGcp = recordingCtx("dupbot", { project: "my-project" }, (command, args) => {
+	if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+	if (args[0] === "run" && args[2] === "describe") return { code: 1, output: "ERROR: PERMISSION_DENIED" };
+	return { code: 0, output: "" };
+});
+const unknownGcpError = await errorOf(() => realGcp.deploy(unknownGcp.ctx));
+check(
+	"gcp 존재 확인이 실패하면 배포하지 않는다",
+	unknownGcpError !== null && unknownGcp.ran.length === 0,
+	`${String(unknownGcpError?.message)} ${JSON.stringify(unknownGcp.ran.map((entry) => entry.args))}`
+);
+
 cleanStages();
 
 // ── 도움말 ──────────────────────────────────────────────────────────
