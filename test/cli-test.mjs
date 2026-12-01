@@ -27,6 +27,7 @@ import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
 import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
+import { DATABASE_PREFIX, MAX_AGENT_NAME, databaseIdError, databaseIdFor } from "../src/cli/lib/firestore-admin.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -897,6 +898,58 @@ for (const { why, text } of absentServiceCases) {
 		JSON.stringify(ranLines)
 	);
 }
+
+// ── Firestore 데이터베이스 이름: `agent-<에이전트명>` ───────────────────
+// 접두사가 앞에 붙으므로 숫자로 시작하는 이름이나 `goog…` 도 올바른 데이터베이스 이름이 된다.
+// 대신 전체 63자 제한을 접두사가 6자를 먹으므로 에이전트명은 57자까지다.
+check("데이터베이스 이름은 agent-<이름> 이다", databaseIdFor("mybot") === "agent-mybot", databaseIdFor("mybot"));
+check("접두사는 agent- 다", DATABASE_PREFIX === "agent-", DATABASE_PREFIX);
+check("보통 이름은 그대로 쓸 수 있다", databaseIdError(databaseIdFor("mybot")) === null, String(databaseIdError(databaseIdFor("mybot"))));
+check(
+	"숫자로 시작하는 에이전트명도 쓸 수 있다",
+	databaseIdFor("1bot") === "agent-1bot" && databaseIdError(databaseIdFor("1bot")) === null,
+	`${databaseIdFor("1bot")} ${String(databaseIdError(databaseIdFor("1bot")))}`
+);
+check(
+	"goog 로 시작하는 에이전트명도 쓸 수 있다 (접두사가 앞에 있다)",
+	databaseIdError(databaseIdFor("googlebot")) === null && databaseIdError(databaseIdFor("goog")) === null,
+	`${databaseIdFor("googlebot")} ${String(databaseIdError(databaseIdFor("googlebot")))}`
+);
+check("에이전트명은 57자까지다", MAX_AGENT_NAME === 57, String(MAX_AGENT_NAME));
+check(
+	"57자 이름은 그대로 쓸 수 있다",
+	databaseIdError(databaseIdFor("a".repeat(57))) === null,
+	String(databaseIdError(databaseIdFor("a".repeat(57))))
+);
+check(
+	"58자는 63자 제한에 걸려 거절된다 (안내에 57자가 있다)",
+	databaseIdError(databaseIdFor("a".repeat(58))) !== null && databaseIdError(databaseIdFor("a".repeat(58))).includes("57"),
+	String(databaseIdError(databaseIdFor("a".repeat(58))))
+);
+check(
+	"하이픈으로 끝나는 이름은 거절된다",
+	databaseIdError(databaseIdFor("mybot-")) !== null,
+	String(databaseIdError(databaseIdFor("mybot-")))
+);
+check(
+	"(default) 는 에이전트의 데이터베이스가 아니다",
+	databaseIdError("(default)") !== null && databaseIdError("(default)").includes("agent-"),
+	String(databaseIdError("(default)"))
+);
+
+// gcp create 는 그 이름을 배포 전에 막고, 무엇이 문제인지 말한다.
+const longNameGcp = recordingCtx("a".repeat(58), { project: "my-project" }, gcpAnswer);
+const longNameError = await errorOf(() => realGcp.deploy(longNameGcp.ctx));
+check(
+	"gcp create 는 57자를 넘는 이름을 배포 전에 멈춘다",
+	longNameError !== null && longNameError.message.includes("57") && longNameGcp.ran.length === 0,
+	`${String(longNameError?.message)} ${JSON.stringify(longNameGcp.ran.map((entry) => entry.args))}`
+);
+check(
+	"그 안내가 데이터베이스 이름 규칙(agent-<name>)을 말한다",
+	longNameError !== null && longNameError.message.includes("agent-<name>"),
+	String(longNameError?.message)
+);
 
 cleanStages();
 

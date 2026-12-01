@@ -78,7 +78,7 @@ the old one is deleted first.
 # Cloudflare — starts on the free tier, no card required (Workers AI models)
 ownagent create mybot --target cf
 
-# GCP — Cloud Run plus this agent's own Firestore database, mybot-db
+# GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
 ownagent create mybot --target gcp --project my-project --region us-central1
 #   without a Gemini key it issues one in the same project and injects it
 
@@ -176,9 +176,16 @@ retry or remove either side by hand.
 
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
-| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
-| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service, and the database with `--delete-data` |
-| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | A SQLite file under that folder | Stops the process and removes the folder |
+| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite (`pi_*` tables) | Goes with the Worker |
+| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service, and the database with `--delete-data` |
+| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
+
+One database per agent, in every target, and each layer's part of it is named for its owner:
+`pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
+SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
+agent's own tables — the AG-UI threads and the MCP servers — keep their names (`agui_threads`,
+`agui_state`, `mcp_servers`; `mcp`, `threads`, `threadStates`). A backup, a move or a delete is
+therefore one file or one database, and nothing of one layer can be left behind on its own.
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
 process writes a store. Requests get a 3600 s timeout and 512 MiB.
@@ -189,7 +196,7 @@ process writes a store. Requests get a 3600 s timeout and 512 MiB.
 npm install
 npm run check     # tsc for the Node side and for the Worker side
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
-npm test          # ownership/move, AG-UI and routes, server (SQLite and memory), CLI
+npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), CLI
 GEMINI_API_KEY=... npm run dev
 ```
 
@@ -232,6 +239,12 @@ src/
 - A `/_export` snapshot contains every conversation and the **header values of your MCP servers**
   (which may be credentials). It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
+- Storage names changed once, in both layouts: a `server` agent kept pi's data in a second file
+  (`data/pi.sqlite`), and a `gcp` agent's database was `<name>-db`; now there is one file
+  (`data/agent.sqlite`) and one database (`agent-<name>`). An agent made by an older version is not
+  migrated automatically — before upgrading it, take its state (`GET /_export`) and put it back into
+  the new one (`POST /_import`); the snapshots are the same format (`ownagent move` carries them
+  between two agents). The old file or database is left where it is: it is simply no longer read.
 
 ## License
 

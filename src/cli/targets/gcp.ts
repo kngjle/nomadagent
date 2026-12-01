@@ -3,7 +3,7 @@
  *
  * One container runs `dist/node-server.mjs` (the same bundle a plain server
  * runs), and its conversations live in Firestore — this agent's own database,
- * `<name>-db`, at its root. The database is created with the indexes the
+ * `agent-<name>`, at its root. The database is created with the indexes the
  * Firestore storage reads by, and `delete` takes the database with the
  * service, so nothing of this agent is left in the project.
  *
@@ -60,7 +60,7 @@ function databaseOf(ctx: TargetContext): string {
 		ctx.fail(
 			`Cannot use the Firestore database ${JSON.stringify(database)} for agent name ${JSON.stringify(ctx.name)}.\n` +
 				`  Reason: ${problem}\n` +
-				"  This target gives each agent its own database (<name>-db).\n" +
+				"  This target gives each agent its own database (agent-<name>).\n" +
 				"  Rename the agent, or use --target cf or --target server."
 		);
 	}
@@ -335,7 +335,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
 	console.log("  - Runtime: 1 Cloud Run instance (max-instances=1) · 3600 s request timeout · 512Mi memory");
 	console.log(`  - Storage: Firestore database ${database} (${region}, FIRESTORE_NATIVE) — documents at the database root`);
-	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's <name>-db");
+	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's agent-* database");
 	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · wait until READY)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
 	console.log(`  - Default model: ${model}`);
@@ -477,7 +477,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 					: `keep — ${database} (a later deploy continues from it)`
 		}`
 	);
-	console.log("    (The (default) database and other agents' <name>-db are not touched)");
+	console.log("    (The (default) database and other agents' agent-* databases are not touched)");
 	console.log("\ngcloud commands to run");
 	console.log(`  gcloud run services delete ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --quiet`);
 
@@ -612,7 +612,7 @@ export const gcp: Target = {
 	key: "gcp",
 	title: "GCP Cloud Run + Firestore",
 	detail:
-		"Needs a billing account, and runs serverless within the monthly free tier. Conversations stay in this agent's own Firestore database (<name>-db).",
+		"Needs a billing account, and runs serverless within the monthly free tier. Conversations stay in this agent's own Firestore database (agent-<name>).",
 	models: MODELS,
 	needsKey: true,
 	deploy,
