@@ -55,7 +55,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
 | `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
-| `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
+| `ownagent delete <name>` | Delete the agent and its data completely: on `gcp` the service and its own Firestore database `<name>-db` go together. |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
@@ -95,8 +95,8 @@ ownagent move mybot --from cf --to gcp
 # New code, same memory
 ownagent upgrade mybot --target cf
 
-# Gone, with its data
-ownagent delete mybot --target gcp --delete-data
+# Gone, with its data (gcp: the <name>-db database goes with the service)
+ownagent delete mybot --target gcp
 ```
 
 ### Options
@@ -109,7 +109,6 @@ ownagent delete mybot --target gcp --delete-data
 --gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
 --dry-run                Print the plan only
 --yes                    Skip the type-the-name confirmation on delete
---delete-data            Also delete the Firestore database (gcp)
 --project --region       gcp (region defaults to us-central1)
 --host --port --dir      server
 ```
@@ -177,7 +176,7 @@ retry or remove either side by hand.
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
 | `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
-| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service, and the database with `--delete-data` |
+| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service and its `<name>-db` database, in one go |
 | `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | A SQLite file under that folder | Stops the process and removes the folder |
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
