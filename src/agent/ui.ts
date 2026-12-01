@@ -23,9 +23,9 @@
  * event set: a run's `data:` lines are parsed off the response stream and each
  * family is applied as it arrives — the thinking process into a collapsible
  * `Thinking` block, the answer into the transcript, tool calls and results into
- * their own blocks, and snapshots, state deltas, activity, subagent and custom
- * events without breaking the stream. Kept to plain HTML/CSS/JS so the page
- * stays small and the worker bundle barely moves.
+ * their own blocks, and state snapshots and deltas, activity, subagent and
+ * custom events without breaking the stream. Kept to plain HTML/CSS/JS so the
+ * page stays small and the worker bundle barely moves.
  *
  * When the worker has `AUTH_TOKEN` set, `/models`, `/threads` and `/run` answer 401
  * until the page carries it: the token is kept in `localStorage` (`own_token`)
@@ -162,28 +162,25 @@ button{font:inherit;color:inherit}
 .answer th,.answer td{border:1px solid var(--line);padding:6px 11px;text-align:left;vertical-align:top}
 .answer th{background:var(--panel);font-weight:600}
 
-/* Collapsible detail blocks: thinking, tool calls, activities and history
-   share one shape and one rule set — a quiet line that opens in place. */
-details.reason,details.tool,details.act,details.hist{border:0;border-radius:10px;
+/* Collapsible detail blocks: thinking, tool calls and activities share one
+   shape and one rule set — a quiet line that opens in place. */
+details.reason,details.tool,details.act{border:0;border-radius:10px;
  padding:5px 8px;margin:0 -8px;font-size:13px;color:var(--dim)}
-details.reason:hover,details.tool:hover,details.act:hover,details.hist:hover{background:var(--hover)}
+details.reason:hover,details.tool:hover,details.act:hover{background:var(--hover)}
 details[open]{background:transparent}
-details.reason>summary,details.tool>summary,details.act>summary,details.hist>summary{
+details.reason>summary,details.tool>summary,details.act>summary{
  cursor:pointer;list-style:none;display:flex;align-items:center;gap:7px;color:var(--dim);
  font-size:13px;user-select:none;min-width:0}
 summary::-webkit-details-marker{display:none}
 summary::before{content:"\\25B8";font-size:10px;flex:none;transition:transform .15s ease}
 details[open]>summary::before{transform:rotate(90deg)}
 details[open]>summary{margin-bottom:8px}
-.reason-body,.act-body,.tool-args,.tool-result,.hist-body{color:var(--fg);white-space:pre-wrap;
+.reason-body,.act-body,.tool-args,.tool-result{color:var(--fg);white-space:pre-wrap;
  word-break:break-word;font-size:13px}
 .reason-body{color:var(--dim);line-height:1.65;padding-right:4px}
 .tool-args,.tool-result{font-family:var(--mono);font-size:12px;color:var(--dim);max-height:260px;
  overflow:auto;background:var(--code);border:1px solid var(--line);border-radius:8px;
  padding:8px 10px;margin-top:6px}
-.hist-row{padding:4px 0;border-top:1px solid var(--line)}
-.hist-row:first-child{border-top:0}
-.hist-row .role{color:var(--dim);font-size:12px}
 
 /* ── Composer ────────────────────────────────────────────────────────── */
 .composer-wrap{flex:none;padding:6px 12px calc(8px + env(safe-area-inset-bottom))}
@@ -544,8 +541,8 @@ function setStatus(out,text){
   if(text)out.status.classList.add("busy");else out.status.classList.remove("busy");
 }
 
-/* One run's turn: a column of blocks (status line, history, thinking, tools,
-   the answers, notes) that each event family fills in. */
+/* One run's turn: a column of blocks (status line, thinking, tools, the
+   answers, notes) that each event family fills in. */
 function panel(){
   welcome.hidden=true;
   var turn=document.createElement("div");turn.className="turn ai";
@@ -636,39 +633,6 @@ function activityBlock(out,id,type,content,replace){
   if(content!==undefined&&(replace!==false||block.content===undefined))block.content=content;
   block.body.textContent=typeof block.content==="string"?block.content:JSON.stringify(block.content);
   return block;
-}
-
-/* MESSAGES_SNAPSHOT: the session's transcript, reconciled by message id so a
-   second snapshot updates the rows it already drew instead of repeating them. */
-function history(out,list){
-  if(!out.hist){
-    var box=document.createElement("details");box.className="hist";
-    var summary=document.createElement("summary");summary.textContent="History";box.appendChild(summary);
-    var body=document.createElement("div");body.className="hist-body";box.appendChild(body);
-    out.content.appendChild(box);bottom();
-    out.hist={box:box,summary:summary,body:body,rows:{}};
-  }
-  var rows=out.hist.rows;
-  (list||[]).forEach(function(m){
-    if(!m||typeof m!=="object")return;
-    var id=String(m.id||uuid());
-    var text=m.content===undefined||m.content===null?"":String(m.content);
-    if(m.toolCalls&&m.toolCalls.length){
-      text+=(text?" ":"")+"\\u00b7 "+m.toolCalls.map(function(call){
-        return call&&call.function&&call.function.name?call.function.name:"tool";
-      }).join(", ");
-    }
-    var role=m.role==="user"?"You":m.role==="tool"?"Tool":m.role||"message";
-    var row=rows[id];
-    if(!row){
-      var rowEl=document.createElement("div");rowEl.className="hist-row "+(m.role||"");
-      var label=document.createElement("span");label.className="role";label.textContent=role+": ";
-      var value=document.createElement("span");rowEl.appendChild(label);rowEl.appendChild(value);
-      out.hist.body.appendChild(rowEl);row=rows[id]={box:rowEl,value:value};
-    }
-    row.value.textContent=text;
-  });
-  out.hist.summary.textContent="History ("+Object.keys(rows).length+")";
 }
 
 /* A stored conversation as the page shows a live one: the user's turns as
@@ -811,8 +775,6 @@ function event(ev,out){
     state=ev.snapshot===undefined?{}:ev.snapshot;
   }else if(type==="STATE_DELTA"){
     state=patch(state,ev.delta);
-  }else if(type==="MESSAGES_SNAPSHOT"){
-    history(out,ev.messages);
   }else if(type==="ACTIVITY_SNAPSHOT"){
     activityBlock(out,ev.messageId,ev.activityType,ev.content,ev.replace);
   }else if(type==="ACTIVITY_DELTA"){

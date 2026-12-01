@@ -39,7 +39,7 @@ interface AgUiResume {
 	payload?: unknown;
 }
 
-/** An AG-UI message, as `MESSAGES_SNAPSHOT` sends it and `GET /threads/:id` returns it. */
+/** An AG-UI message, as `GET /threads/:id` returns a conversation's transcript. */
 export interface AgUiMessage {
 	id: string;
 	role: "developer" | "system" | "user" | "assistant" | "tool";
@@ -99,7 +99,8 @@ export interface AgentRun {
  * `ACTIVITY_*`, `SUBAGENT_*`, `RAW`, `CUSTOM` and the `*_CHUNK` conveniences are
  * part of the protocol's event set, but pi-durable produces no subagents or
  * activities here, and the server sends the explicit start/content/end triads
- * rather than chunks.
+ * rather than chunks. A run sends no `MESSAGES_SNAPSHOT` either: a client reads
+ * a conversation's whole transcript from `GET /threads/:id` instead.
  */
 export type AgUiEvent =
 	| { type: "RUN_STARTED"; threadId: string; runId: string; protocolVersion: string; parentRunId?: string }
@@ -132,7 +133,6 @@ export type AgUiEvent =
 	| { type: "TOOL_CALL_RESULT"; messageId: string; toolCallId: string; content: string; role?: "tool" }
 	| { type: "STATE_SNAPSHOT"; snapshot: unknown }
 	| { type: "STATE_DELTA"; delta: JsonPatch[] }
-	| { type: "MESSAGES_SNAPSHOT"; messages: AgUiMessage[] }
 	| { type: "ACTIVITY_SNAPSHOT"; messageId: string; activityType: string; content: unknown; replace?: boolean }
 	| { type: "ACTIVITY_DELTA"; messageId: string; activityType: string; patch: JsonPatch[] }
 	| {
@@ -411,9 +411,6 @@ export function stateDelta(before: Record<string, unknown> | undefined, after: R
 	return delta;
 }
 
-/** How many of a session's newest entries a `MESSAGES_SNAPSHOT` carries. */
-export const SNAPSHOT_ENTRIES = 50;
-
 /**
  * The events of one AG-UI run, in protocol order.
  *
@@ -472,13 +469,6 @@ export class AgUiStream {
 			};
 			if (input.parentRunId !== undefined) event.parentRunId = input.parentRunId;
 			await this.send(event);
-		});
-	}
-
-	messages(messages: readonly AgUiMessage[]): Promise<void> {
-		if (messages.length === 0) return this.queue;
-		return this.order(async () => {
-			await this.send({ type: "MESSAGES_SNAPSHOT", messages: [...messages] });
 		});
 	}
 

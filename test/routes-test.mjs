@@ -3,6 +3,7 @@
 //   node test/routes-test.mjs
 //  - `runAgentInput` 이 받아들이는 것과 거부하는 것 (threadId·runId·messages·model).
 //  - `AgUiStream` 이 내는 이벤트의 순서 (RUN_STARTED → 추론 → 답 → RUN_FINISHED).
+//  - `/run` 이 `MESSAGES_SNAPSHOT` 없이 상태 스냅샷만 보낸다.
 //  - `/run`·`/threads`·`/health` 의 응답 코드.
 import {
 	AgUiStream,
@@ -168,7 +169,7 @@ function fakeAgent(entriesBySession, mapped, states) {
 		},
 		models: [],
 		switchable: new Map(),
-		defaultModel: {},
+		defaultModel: { provider: "fake", id: "fake-model" },
 		systemPrompt: ""
 	});
 	return { agent, created: () => created };
@@ -225,6 +226,27 @@ check(
 	"history: a large limit is capped at 500",
 	capped.messages.length === 500 && capped.messages[0].content === "m100",
 	String(capped.messages.length)
+);
+
+// ── A run's events ──────────────────────────────────────────────────────
+// A run sends no MESSAGES_SNAPSHOT: a client reads a conversation's whole
+// transcript from GET /threads/:id, so a thread that already talked gets only
+// its state document before the new turn.
+const talker = fakeAgent({ "1": stored }, { "thr-a": "1" }, { "thr-a": { count: 1 } });
+const runEvents = [];
+await talker.agent.runAgent(
+	{ threadId: "thr-a", runId: "r1", prompt: "이어서" },
+	async (event) => {
+		runEvents.push(event);
+	},
+	new AbortController().signal
+);
+const runTypes = runEvents.map((event) => event.type);
+check("a run sends no MESSAGES_SNAPSHOT", !runTypes.includes("MESSAGES_SNAPSHOT"), runTypes.join(","));
+check(
+	"a stored thread's state still arrives as STATE_SNAPSHOT",
+	runTypes.includes("STATE_SNAPSHOT") && runTypes[0] === "RUN_STARTED",
+	runTypes.join(",")
 );
 
 // ── 라우트 ──────────────────────────────────────────────────────────────

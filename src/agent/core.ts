@@ -19,7 +19,6 @@ import {
 	AgUiStream,
 	agUiMessages,
 	SESSION_ID,
-	SNAPSHOT_ENTRIES,
 	stateDelta,
 	usageOf,
 	type AgentRun,
@@ -118,7 +117,7 @@ const SESSION_LIMIT = 10;
 const ANSWER_SCAN = 20;
 const ANSWER_PREVIEW = 120;
 /** Entries `GET /threads/:id` returns when the request names no limit. */
-const HISTORY_LIMIT = SNAPSHOT_ENTRIES;
+const HISTORY_LIMIT = 50;
 /** The most entries one history read returns, whatever `?limit=` asks for. */
 const HISTORY_MAX = 500;
 
@@ -243,13 +242,6 @@ export class Agent {
 
 			session = await this.sessionForThread(input.threadId);
 			model = await this.useModel(session, input.model);
-
-			// A thread that already talked gets its transcript as a snapshot, so
-			// the client can rebuild what this session holds before the new run.
-			const history = await session.messages();
-			if (history.length > 0) {
-				await stream.messages(agUiMessages(history.slice(-SNAPSHOT_ENTRIES)));
-			}
 
 			const state = await this.options.threads.state(input.threadId);
 			const merged = input.state === undefined ? state : { ...state, ...input.state };
