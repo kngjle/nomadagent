@@ -138,7 +138,7 @@ async function servicePresent(
 		`gcloud run services describe ${ctx.name} --region=${input.region}${input.project === "" ? "" : ` --project=${input.project}`} --format=value(status.url)`
 	);
 	if (described.code === 0) return { present: true, unknown: "" };
-	if (/could not be found|not found|not_found|does not exist/i.test(described.output)) return { present: false, unknown: "" };
+	if (/could not be found|cannot find|not found|not_found|does not exist/i.test(described.output)) return { present: false, unknown: "" };
 	if (API_NOT_ENABLED.test(described.output)) return { present: false, unknown: "" };
 	return { present: false, unknown: described.output };
 }
