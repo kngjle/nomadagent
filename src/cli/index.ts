@@ -165,7 +165,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"",
 		"Usage (run 'npx ownagent …' when not installed)",
 		"  ownagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
-		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations and AUTH_TOKEN",
+		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations, settings and AUTH_TOKEN",
 		"  ownagent move <name> [--from a] [--to b]  Move it whole (source /_export → create → /_import → verify → delete source)",
 		"  ownagent delete <name> [options]          Delete the agent and its data completely",
 		"  ownagent help                             This help (-h, --help)",
@@ -328,7 +328,11 @@ async function upgrade(
 ): Promise<CommandResult> {
 	const name = await nameOf("upgrade", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	const result = await target.upgrade(contextFor(target, name, values, ""));
+	// An upgrade keeps the key the agent already has; only one given on this
+	// command line (--gemini-key) is handed on. Nothing is asked and no key is
+	// issued, so an upgrade never replaces a working key.
+	const givenKey = typeof values["gemini-key"] === "string" ? values["gemini-key"].trim() : "";
+	const result = await target.upgrade(contextFor(target, name, values, givenKey));
 	announce(name, target, result);
 	return { code: 0, url: result.url };
 }

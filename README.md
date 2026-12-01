@@ -38,7 +38,8 @@ at `/` — no build step, no CDN.
 
 **4. Upgrade code without touching memory (`upgrade`).**
 `ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
-stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same agent.
+stored memory, the `AUTH_TOKEN` and the settings it was deployed with (port, model, prompt, Gemini
+key) exactly where they are. New behavior, same agent.
 
 ## Requirements
 
@@ -53,7 +54,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 | Command | What it does |
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
-| `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
+| `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory, settings and `AUTH_TOKEN` stay. |
 | `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
@@ -69,8 +70,8 @@ platform and issues its own `AUTH_TOKEN`: that is the token printed at the end.
 
 `create` never lands on a name that is already taken on the chosen target: it stops before writing
 anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
-code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
-the old one is deleted first.
+code and keeps the conversations, the memory, the settings and the `AUTH_TOKEN`. A new agent takes a
+new name, or the old one is deleted first.
 
 ### Examples
 

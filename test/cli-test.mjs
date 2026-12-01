@@ -19,7 +19,7 @@ import { HttpStatusError, parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, stage } from "../src/cli/kit.ts";
+import { cleanStages, ensureBundle, modelText, portOf, promptText, stage, textOf, tokenText } from "../src/cli/kit.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -737,6 +737,133 @@ check(
 	JSON.stringify(allowedServer.ran.map((entry) => entry.command))
 );
 rmSync(dupRoot, { recursive: true, force: true });
+
+// ── server upgrade 는 기존 agent.env 을 그대로 둔다 (회귀) ────────────
+// upgrade 가 agent.env 를 이번 실행의 기본값(PORT 8787·첫 모델·빈 키)으로 다시 쓰면,
+// 옵션 없이 코드만 올린 것만으로 실행 중이던 에이전트의 포트·모델·프롬프트가 바뀌고
+// GEMINI_API_KEY 가 지워져 답을 못 하게 된다. CLI 로 명시한 항목만 새 값이 되어야 한다.
+const keepRoot = mkdtempSync(join(tmpdir(), "ownagent-upgrade-"));
+const keepDir = join(keepRoot, "agents", "keepbot");
+mkdirSync(keepDir, { recursive: true });
+const keepEnvPath = join(keepDir, "agent.env");
+const keepPrompt = "You are careful.\nKeep answers short.";
+const keepEnv = [
+	"STORAGE=sqlite",
+	"HOST=0.0.0.0",
+	"PORT=9123",
+	"AGENT_NAME=keepbot",
+	"DEFAULT_MODEL=gemini-2.5-flash",
+	"DATA_DIR=./data",
+	"GEMINI_API_KEY='keep-gemini-key'",
+	"AUTH_TOKEN='keep-token-1234'",
+	`SYSTEM_PROMPT='${keepPrompt}'`
+].join("\n");
+writeFileSync(keepEnvPath, `${keepEnv}\n`);
+
+/** A context for the real server target: the kit's own option parsers, and no real platform. */
+function upgradeCtx(name, values) {
+	return {
+		name,
+		values,
+		dryRun: values["dry-run"] === true,
+		cwd: packageRoot,
+		packageRoot,
+		geminiKey: typeof values["gemini-key"] === "string" ? values["gemini-key"] : "",
+		run: async () => ({ code: 0, output: "" }),
+		capture: async () => ({ code: 1, output: "" }),
+		fail: (message) => {
+			throw new Error(message);
+		},
+		askText: async () => "",
+		confirm: async () => true,
+		confirmNo: async () => false,
+		approveDestroy: async () => false,
+		findBinary: () => null,
+		promptText,
+		tokenText,
+		modelText,
+		portOf,
+		textOf,
+		stage,
+		ensureBundle
+	};
+}
+
+/** Run the real upgrade with `GET /health` answering, and collect what it printed. */
+async function upgradeKeeping(name, values) {
+	globalThis.fetch = async () => ({ ok: true });
+	try {
+		return await withLogs(() => realServer.upgrade(upgradeCtx(name, values)));
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+}
+
+const keptLogs = await upgradeKeeping("keepbot", { dir: keepRoot });
+const keptEnv = readFileSync(keepEnvPath, "utf8");
+check("server upgrade 는 옵션이 없으면 PORT 를 지킨다 (8787 로 되돌리지 않는다)", keptEnv.includes("PORT=9123\n"), keptEnv);
+check("server upgrade 는 옵션이 없으면 DEFAULT_MODEL 을 지킨다", keptEnv.includes("DEFAULT_MODEL=gemini-2.5-flash\n"), keptEnv);
+check("server upgrade 는 옵션이 없으면 GEMINI_API_KEY 를 지킨다", keptEnv.includes("GEMINI_API_KEY='keep-gemini-key'"), keptEnv);
+check("server upgrade 는 옵션이 없으면 AUTH_TOKEN 을 지킨다", keptEnv.includes("AUTH_TOKEN='keep-token-1234'"), keptEnv);
+check(
+	"server upgrade 는 옵션이 없으면 여러 줄 SYSTEM_PROMPT 를 지킨다",
+	keptEnv.includes(`SYSTEM_PROMPT='${keepPrompt}'`),
+	keptEnv
+);
+check(
+	"Upgrade plan 이 지킨 값을 kept 로 보여준다",
+	["Port: 9123 (kept)", "Default model: gemini-2.5-flash (kept)", "Gemini key: kept", "Auth token: kept (…1234)"].every((line) =>
+		keptLogs.some((text) => text.includes(line))
+	),
+	keptLogs.filter((text) => text.startsWith("  - ")).join(" | ")
+);
+
+const modelLogs = await upgradeKeeping("keepbot", { dir: keepRoot, model: "gemini-2.5-flash-lite" });
+const modelEnv = readFileSync(keepEnvPath, "utf8");
+check(
+	"--model 만 주면 모델만 바뀐다",
+	modelEnv.includes("DEFAULT_MODEL=gemini-2.5-flash-lite\n") && !modelEnv.includes("DEFAULT_MODEL=gemini-2.5-flash\n"),
+	modelEnv
+);
+check(
+	"--model 만 줘도 PORT·키·토큰·프롬프트는 지킨다",
+	modelEnv.includes("PORT=9123\n") &&
+		modelEnv.includes("GEMINI_API_KEY='keep-gemini-key'") &&
+		modelEnv.includes("AUTH_TOKEN='keep-token-1234'") &&
+		modelEnv.includes(`SYSTEM_PROMPT='${keepPrompt}'`),
+	modelEnv
+);
+check(
+	"Upgrade plan 이 바뀐 모델만 updated 로 보여준다",
+	modelLogs.some((text) => text.includes("Default model: gemini-2.5-flash-lite (updated)")) &&
+		modelLogs.some((text) => text.includes("Gemini key: kept")) &&
+		modelLogs.some((text) => text.includes("Port: 9123 (kept)")),
+	modelLogs.filter((text) => text.startsWith("  - ")).join(" | ")
+);
+
+await upgradeKeeping("keepbot", { dir: keepRoot, port: "9999" });
+const portEnv = readFileSync(keepEnvPath, "utf8");
+check(
+	"--port 를 주면 포트만 바뀐다",
+	portEnv.includes("PORT=9999\n") && portEnv.includes("GEMINI_API_KEY='keep-gemini-key'") && portEnv.includes("AUTH_TOKEN='keep-token-1234'"),
+	portEnv
+);
+
+const ghostRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const ghostError = await errorOf(() => realServer.upgrade(upgradeCtx("ghostbot", { dir: ghostRoot })));
+check(
+	"server upgrade 는 agent.env 이 없으면 멈춘다",
+	ghostError !== null && ghostError.message.includes("No agent named ghostbot at"),
+	String(ghostError?.message)
+);
+check(
+	"server upgrade 안내가 create 명령이다",
+	ghostError !== null && ghostError.message.includes("ownagent create ghostbot --target server"),
+	String(ghostError?.message)
+);
+check("server upgrade 는 없는 에이전트에 아무것도 쓰지 않는다", !existsSync(join(ghostRoot, "agents", "ghostbot")));
+rmSync(keepRoot, { recursive: true, force: true });
+rmSync(ghostRoot, { recursive: true, force: true });
 
 // cf: deployments list 가 0 이면 배포·시크릿 설정을 하지 않는다.
 const blockedCf = recordingCtx("dupbot", {}, () => ({ code: 0, output: "" }));
