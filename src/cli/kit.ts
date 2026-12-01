@@ -351,7 +351,7 @@ export interface TargetContext {
 
 /** What a `move` still needs from the target an agent already runs on. */
 export interface SourceLookup {
-	/** The agent's `AUTH_TOKEN` was left out and is to be found (or replaced). */
+	/** The agent's `AUTH_TOKEN` was left out and is to be found. */
 	token: boolean;
 }
 
@@ -359,13 +359,8 @@ export interface SourceLookup {
 export interface SourceFound {
 	/** Where the agent answers — every target finds its own address. */
 	url: string;
-	/** The token that opens it, or `""` when this run was given one. */
+	/** The token that opens it, or `""` when this run was given one (or the agent has none). */
 	token: string;
-	/**
-	 * Whether this run replaced the agent's `AUTH_TOKEN` to get in (`cf`: a
-	 * Worker secret can be written but never read back).
-	 */
-	replacedToken?: boolean;
 }
 
 /** What a target says it did: where the agent answers, and the token it runs behind. */
@@ -398,9 +393,10 @@ export interface Target {
 	destroy(ctx: TargetContext): Promise<void>;
 	/**
 	 * Find an agent that already runs here, for a `move`: where it answers, and
-	 * — when `--token` was left out — a token that opens it. Each target knows
-	 * where its own agents live, so the address is always its own to find; one
-	 * that cannot find it stops and says what to check.
+	 * — when `--token` was left out — the token that opens it, read where this
+	 * target keeps it. The source is never changed: each target knows where its
+	 * own agents live, so the address is always its own to find; one that cannot
+	 * find it stops and says what to check.
 	 */
 	locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound>;
 }

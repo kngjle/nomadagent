@@ -89,11 +89,6 @@ export interface MoveTransport {
 export interface RunOptions {
 	targets?: readonly Target[];
 	move?: MoveTransport;
-	/**
-	 * How often to retry `/​_export` after `move` had to replace the source's
-	 * `AUTH_TOKEN`, and how long to wait between tries (a test sets 0).
-	 */
-	moveRetry?: { attempts: number; delayMs: number };
 }
 
 /**
@@ -199,10 +194,10 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  ownagent move mybot                       Ask which target holds it and where to move it",
 		"  ownagent move mybot --from cf --to gcp    Move it, reading the address and token from cf",
 		"  The source hands over its memory through /_export; the destination issues its own new AUTH_TOKEN and receives it through /_import.",
-		"  Without --from/--to the target is asked for. The source target always supplies the address:",
-		"    server reads PORT from agent.env, gcp reads the service's status.url, cf reads the account's workers.dev subdomain",
-		"  The source keeps its own AUTH_TOKEN. A cf Worker's secret cannot be read, so a new one is put on it",
-		"    unless --token gives the source's token; the destination's new token is what is printed at the end.",
+		"  Without --from/--to the target is asked for. The source target always supplies the address and the token:",
+		"    server reads PORT and AUTH_TOKEN from agent.env, gcp from the Cloud Run service, cf from the Worker's vars",
+		"  The source keeps its own AUTH_TOKEN; the destination's new token is what is printed at the end.",
+		"  A cf Worker that still keeps AUTH_TOKEN as a secret cannot give it back — pass it with --token.",
 		"  Health and threads are then checked, and the source is deleted with --yes or after you confirm.",
 		"",
 		"Delete",
@@ -351,7 +346,7 @@ async function call(url: string, token: string, init: RequestInit = {}): Promise
 	return fetch(url, { ...init, headers });
 }
 
-/** An agent's refusal, with the HTTP status `move` looks at (a 401 right after a secret was set). */
+/** An agent's refusal, with the HTTP status the `move` transport reports. */
 export class HttpStatusError extends Error {
 	readonly status: number;
 
@@ -457,41 +452,11 @@ async function toTarget(targets: readonly Target[], values: Values, origin: Targ
 	);
 }
 
-/** The tries `move` makes when the source's token was just replaced: a secret takes a moment to reach the edge. */
-const MOVE_RETRY = { attempts: 6, delayMs: 2000 };
-
-/**
- * `/_export`, waiting out the moment a just-replaced `AUTH_TOKEN` takes to reach
- * the edge: only a 401 is retried, and only when `retry` is given.
- */
-async function exportSnapshot(
-	calls: MoveTransport,
-	url: string,
-	token: string,
-	retry?: { attempts: number; delayMs: number }
-): Promise<Snapshot> {
-	const attempts = retry === undefined ? 1 : Math.max(1, retry.attempts);
-	for (let attempt = 1; ; attempt++) {
-		try {
-			return await calls.export(url, token);
-		} catch (error) {
-			const status = error instanceof HttpStatusError ? error.status : 0;
-			if (status !== 401 || attempt >= attempts) throw error;
-			const delay = retry?.delayMs ?? 0;
-			console.log(
-				`  /_export answered 401 — the new AUTH_TOKEN may not have reached the edge yet; retrying in ${delay / 1000}s (${attempt}/${attempts - 1})`
-			);
-			await new Promise((settle) => setTimeout(settle, delay));
-		}
-	}
-}
-
 async function move(
 	positionals: readonly string[],
 	values: Values,
 	targets: readonly Target[],
-	calls: MoveTransport,
-	retry: { attempts: number; delayMs: number }
+	calls: MoveTransport
 ): Promise<CommandResult> {
 	const name = await nameOf("move", positionals);
 	const origin = await fromTarget(targets, values);
@@ -507,13 +472,7 @@ async function move(
 		"  - Order: source /_export → create destination (its own new AUTH_TOKEN) → destination /_import → health and threads check → delete source"
 	);
 	console.log(
-		`  - Source token: ${
-			wantToken
-				? `read from the ${origin.key} target and kept on the source${
-						origin.key === "cf" ? " (a Worker secret cannot be read, so this run puts a new one on it and the source keeps that)" : ""
-					}`
-				: "given with --token and kept on the source"
-		}`
+		`  - Source token: ${wantToken ? `read from the ${origin.key} target and kept on the source` : "given with --token and kept on the source"}`
 	);
 	console.log("  - Destination token: a new AUTH_TOKEN issued by the destination itself, printed below");
 
@@ -526,7 +485,6 @@ async function move(
 	const found = await origin.locate(contextFor(origin, name, values, ""), { token: wantToken });
 	const sourceUrl = found.url.replace(/\/+$/, "");
 	if (wantToken) sourceToken = found.token;
-	const replacedToken = found.replacedToken === true;
 	if (sourceUrl === "") {
 		fail(
 			`The ${origin.key} target did not say where the agent answers, so nothing was exported.\n` +
@@ -538,7 +496,7 @@ async function move(
 	}
 
 	console.log(`\nExporting memory from the source: ${sourceUrl}/_export`);
-	const snapshot = await exportSnapshot(calls, sourceUrl, sourceToken, replacedToken ? retry : undefined);
+	const snapshot = await calls.export(sourceUrl, sourceToken);
 	console.log(
 		`  conversations ${snapshot.conversations.length} · entries ${snapshot.entries.length} · documents ${snapshot.documents.length} · MCP ${snapshot.mcp.length}`
 	);
@@ -569,7 +527,6 @@ async function move(
 		`\nCheck: /health ${healthy ? "responded" : "no response"} · /threads ${threads < 0 ? "unreadable" : `${threads}`} (source had ${snapshot.conversations.length} conversations) — ${verified ? "move complete" : "verification failed"}`
 	);
 	if (!verified) {
-		if (replacedToken) console.log(`\nThe source Worker's AUTH_TOKEN is now the new one: ${sourceToken}`);
 		fail(
 			"The moved agent does not answer as much as the source. The source was left in place.\n" +
 				`  Check: ${created.url}/health · ${created.url}/threads\n` +
@@ -585,9 +542,6 @@ async function move(
 		(process.stdin.isTTY && (await confirmNo(`Delete the source ${origin.key} (${sourceUrl})?`)));
 	if (!answer) {
 		console.log(`  The source was left in place. To delete it later: ownagent delete ${name} --target ${origin.key}`);
-		if (replacedToken) {
-			console.log(`  The source Worker's AUTH_TOKEN is now ${sourceToken} — anything that still calls the source needs it.`);
-		}
 		return { code: 0, url: created.url, token: destinationToken };
 	}
 	const originValues: Values = { ...values, yes: true };
@@ -627,7 +581,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 	if (command === "create") return create(rest, values, targets);
 	if (command === "upgrade") return upgrade(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
-	if (command === "move") return move(rest, values, targets, calls, options.moveRetry ?? MOVE_RETRY);
+	if (command === "move") return move(rest, values, targets, calls);
 	console.error(`\nUnknown command: ${command}`);
 	console.log(usage(targets));
 	return { code: 1 };
