@@ -43,9 +43,9 @@ export interface Env {
 	/** The one Durable Object that hosts the agent: every conversation lives in it. */
 	AGENT: DurableObjectNamespace<Agent>;
 	/**
-	 * The bearer token the agent's routes require, set as a Worker secret so the
-	 * deployment is the owner's alone. Left unset (local dev, a preview) the
-	 * routes stay open.
+	 * The bearer token the agent's routes require. It is written as a Worker var
+	 * (`wrangler.jsonc` `vars`), so this CLI can read it back and keep it on an
+	 * upgrade or a move. Left unset (local dev, a preview) the routes stay open.
 	 */
 	AUTH_TOKEN?: string;
 	/** The name the chat page shows, set per deployment. */
