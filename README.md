@@ -10,7 +10,9 @@ completely.
 
 ```bash
 npx ownagent create mybot
-# → Where should it run? (cf · gcp · server) → Gemini key (gcp, server) → done
+# → Where should it run? (cf · gcp · server)
+# → API keys, one provider at a time (Gemini · OpenAI · Anthropic · OpenRouter)
+# → default model, by number or by id
 # → prints the URL and the AUTH_TOKEN
 ```
 
@@ -32,9 +34,14 @@ Cloud Run ↔ your server, in either direction.
 
 **3. Ultra-lightweight, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
-memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle under 4 MB,
-dependencies and all. Point any AG-UI client at it, or use the single-page web chat it serves
-at `/` — no build step, no CDN.
+memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.0 MB for the Worker,
+6.1 MB for the Node server, dependencies and all (870 KB / 1.1 MB gzipped). Point any AG-UI client at
+it, or use the single-page web chat it serves at `/` — no build step, no CDN.
+
+**5. Five providers, any number of keys, any model.**
+One agent can hold keys for Google, OpenAI, Anthropic and OpenRouter at once (Workers AI comes free
+with the `cf` target), and a conversation can switch between their models — or to a model id this
+build predates — on any turn.
 
 **4. Upgrade code without touching memory (`upgrade`).**
 `ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
@@ -78,13 +85,16 @@ the old one is deleted first.
 # Cloudflare — starts on the free tier, no card required (Workers AI models)
 ownagent create mybot --target cf
 
+# … plus other providers on the same agent: every key given is registered
+ownagent create mybot --target cf --openai-key "$OPENAI_API_KEY" --openrouter-key "$OPENROUTER_API_KEY"
+
 # GCP — Cloud Run plus this agent's own Firestore database, mybot-db
 ownagent create mybot --target gcp --project my-project --region us-central1
-#   without a Gemini key it issues one in the same project and injects it
+#   without any key it issues a Gemini key in the same project and injects it
 
 # Your server — this machine, or a remote host over SSH
 ownagent create mybot --target server --gemini-key "$GEMINI_API_KEY"
-ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
+ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000 --model anthropic/claude-sonnet-5.5
 
 # Move it, memory and all — the source target supplies the address and token
 ownagent move mybot --from cf --to gcp
@@ -95,6 +105,9 @@ ownagent move mybot --from cf --to gcp
 # New code, same memory
 ownagent upgrade mybot --target cf
 
+# Give a live agent one more provider (only what you name changes)
+ownagent upgrade mybot --target cf --openai-key "$OPENAI_API_KEY"
+
 # Gone, with its data
 ownagent delete mybot --target gcp --delete-data
 ```
@@ -103,16 +116,69 @@ ownagent delete mybot --target gcp --delete-data
 
 ```
 --target cf|gcp|server   Where it runs (asked with descriptions when omitted)
---model <id>             Default model for this agent (DEFAULT_MODEL)
+--model <id>             Default model (DEFAULT_MODEL) — any model id, listed or custom
 --prompt <text>          System prompt (--prompt-file <path> reads it from a file)
 --token <secret>         Use this as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)
---gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
+--gemini-key <key>       Google API key      (otherwise GEMINI_API_KEY, then a question)
+--openai-key <key>       OpenAI API key      (otherwise OPENAI_API_KEY, then a question)
+--anthropic-key <key>    Anthropic API key   (otherwise ANTHROPIC_API_KEY, then a question)
+--openrouter-key <key>   OpenRouter API key  (otherwise OPENROUTER_API_KEY, then a question)
 --dry-run                Print the plan only
 --yes                    Skip the type-the-name confirmation on delete
 --delete-data            Also delete the Firestore database (gcp)
 --project --region       gcp (region defaults to us-central1)
 --host --port --dir      server
 ```
+
+## Providers and models
+
+One agent can hold a key for several providers at once. `create` asks for one key at a time
+(`Add another provider key?`), `upgrade` adds or replaces one with a flag, and every provider with a
+key is registered in the same agent — so any conversation can use any of their models, and switch
+between them at any turn.
+
+| Provider | Key | `cf` | `gcp` · `server` |
+|---|---|---|---|
+| Workers AI | none — the Worker's `AI` binding | built in | — |
+| Google | `GEMINI_API_KEY` · `--gemini-key` | yes | yes (`gcp` issues one when no key at all is given) |
+| OpenAI | `OPENAI_API_KEY` · `--openai-key` | yes | yes |
+| Anthropic | `ANTHROPIC_API_KEY` · `--anthropic-key` | yes | yes |
+| OpenRouter | `OPENROUTER_API_KEY` · `--openrouter-key` | yes | yes |
+
+`GET /models` lists only the providers this deployment has (plus Workers AI on `cf`), each model with
+the provider that runs it:
+
+```json
+{ "default": "gemini-3.5-flash-lite",
+  "models": [
+    { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite", "provider": "google" },
+    { "id": "gpt-5.4-mini", "label": "GPT-5.4 mini", "provider": "openai" }
+  ] }
+```
+
+The lists come from pi-ai's own catalog, so a pi-ai upgrade brings new models along: Google, OpenAI
+and Anthropic list their whole chat catalog, Workers AI lists the models this agent ships with on the
+free plan, and OpenRouter shows a curated sixteen (its catalog is 417 models in 307 KB of JSON) while
+any other OpenRouter id can be typed. `--model` prints only each provider's head in the question, and
+takes any id when typed.
+
+**Any model id runs.** `--model`, `DEFAULT_MODEL` and `forwardedProps.model` each take:
+
+- a listed id — `gemini-3.5-flash-lite`, `@cf/qwen/qwen3.8-27b`, `anthropic/claude-sonnet-5.5`.
+  A listed id wins, so the picker always resolves to the model it shows;
+- `<provider>/<model-id>` — `openai/gpt-5.4-mini`, `openrouter/x-ai/grok-4.7`, `google/gemini-4-neon`;
+- anything else as a custom id — a model newer than this build. It runs on the provider it names, on
+  OpenRouter for a `vendor/model` shape, and otherwise on the deployment's default provider.
+
+A custom id keeps the provider's own transport but gets limits this build cannot know (128k context,
+8k output), zero cost and no reasoning options, so it runs without a release and without claiming a
+price it never read. The web chat groups the picker by provider and ends it with `Custom model…`,
+which takes an id of your own.
+
+A key lives in the platform's own configuration, not in the agent's memory: the `cf` target puts each
+one on the Worker as a secret, `gcp` in the service's environment, `server` in `agent.env`. A `move`
+therefore carries conversations and memory but not keys — give the destination the ones it should run
+with (`--openai-key …` on the `move` command, or in the environment).
 
 ## Configuration
 
@@ -122,7 +188,10 @@ The agent reads its settings from the environment; `create` writes them for you
 | Variable | Meaning |
 |---|---|
 | `STORAGE` | `memory`, `sqlite` or `firestore` |
-| `GEMINI_API_KEY` | Gemini API key (GCP and server targets) |
+| `GEMINI_API_KEY` | Google (Gemini) key — Google models |
+| `OPENAI_API_KEY` | OpenAI key — OpenAI models |
+| `ANTHROPIC_API_KEY` | Anthropic key — Claude models |
+| `OPENROUTER_API_KEY` | OpenRouter key — OpenRouter models |
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
 | `DEFAULT_MODEL` | Model a new session starts on |
@@ -130,7 +199,8 @@ The agent reads its settings from the environment; `create` writes them for you
 | `HOST` | Listen host (default `127.0.0.1`) |
 
 Leaving `AUTH_TOKEN` empty is development-only: the API then answers anyone who has the URL.
-Do not do that on a public address.
+Do not do that on a public address. Leaving every provider key unset is not: the server says which
+variables it accepts and stops, because it would have no model to answer with.
 
 ## HTTP surface
 
@@ -138,7 +208,7 @@ Do not do that on a public address.
 |---|---|
 | `GET /` | The single-page web chat. Enter `AUTH_TOKEN` once and the browser remembers it. |
 | `GET /health` | Liveness — no token needed |
-| `GET /models` | Models this deployment can use, with its default |
+| `GET /models` | Models this deployment can use, each with its provider, and its default |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
 | `GET /threads` | Recent threads (conversations), with each one's last answer |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
@@ -176,7 +246,7 @@ retry or remove either side by hand.
 
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
-| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
+| `cf` | Cloudflare Worker + `Agent` Durable Object; Workers AI plus any keyed provider | The object's SQLite | Goes with the Worker |
 | `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service, and the database with `--delete-data` |
 | `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | A SQLite file under that folder | Stops the process and removes the folder |
 
@@ -208,7 +278,9 @@ src/
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
 │   ├── routes.ts         /health · /models · /threads · /run · /_export · /_import · /mcp · /
-│   ├── models.ts         model catalogs (Workers AI · Gemini)
+│   ├── models.ts         the five providers and their model catalogs (from pi-ai)
+│   ├── providers.ts      the pi-ai provider factories a process builds
+│   ├── registry.ts       the pi Models registry: listed and custom model ids
 │   ├── mcp.ts            remote MCP servers and their tools
 │   └── ui.ts             the single-page web chat
 ├── runtimes/             where the agent rides
