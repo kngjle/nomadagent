@@ -8,7 +8,9 @@
  * and `Log out` at its foot, a slim header with the agent's name and the model
  * picker, a centered 760px conversation column, and a centered composer. Below
  * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
- * insets of a notched phone. Light and dark follow the system.
+ * insets of a notched phone. Light and dark follow the system. Picking a
+ * conversation loads its whole transcript from `GET /threads/:id` and continues
+ * that session on the next run.
  *
  * Answers are rendered as escaped markdown — headings, emphasis, inline and
  * fenced code (with a copy button per block), lists, quotes, tables and
@@ -669,6 +671,34 @@ function history(out,list){
   out.hist.summary.textContent="History ("+Object.keys(rows).length+")";
 }
 
+/* A stored conversation as the page shows a live one: the user's turns as
+   bubbles, the answers as rendered markdown, and tool results folded away.
+   Returns how many turns it drew, so an empty conversation can say so. */
+function showConversation(list){
+  var drawn=0;
+  (list||[]).forEach(function(m){
+    if(!m||typeof m!=="object")return;
+    var text=m.content===undefined||m.content===null?"":String(m.content);
+    if(m.role==="user"){
+      if(!text)return;
+      userTurn(text);drawn++;
+    }else if(m.role==="assistant"){
+      if(!text)return;
+      aiText(text);drawn++;
+    }else if(m.role==="tool"){
+      if(!text)return;
+      toolNote(text);drawn++;
+    }
+  });
+  return drawn;
+}
+function toolNote(text){
+  var box=document.createElement("details");box.className="tool";
+  var summary=document.createElement("summary");summary.textContent="Tool result";
+  var body=document.createElement("div");body.className="tool-result";body.textContent=text;
+  box.appendChild(summary);box.appendChild(body);column.appendChild(box);
+}
+
 /* RFC 6902's add/replace/remove over the paths a state delta uses. */
 function pointer(path){
   return String(path||"").split("/").slice(1).map(function(part){
@@ -894,18 +924,43 @@ function loadThreads(){
     });
   }).catch(function(){});
 }
-/* Pick an existing conversation: its pi session id becomes the threadId, so
-   the next run continues it. /threads only carries the last answer, so the
-   page shows that as context and lets the model's own history do the rest. */
+/* Pick an existing conversation: its whole transcript comes from
+   GET /threads/:id, its pi session id becomes the threadId so the next run
+   continues it, and the state it carries is the one the next run merges into.
+   A reply for a thread the page has left (another was picked, or New chat) is
+   dropped, so a slow fetch cannot draw into the wrong conversation. */
+function loadHistory(id){
+  return fetch("/threads/"+encodeURIComponent(id),{headers:headers()}).then(function(r){
+    if(r.status===401){
+      store.clear();
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return loadHistory(id)});
+    }
+    if(r.status===404)throw new Error("not found");
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+  });
+}
 function open(id){
-  var info=threads.filter(function(item){return item.id===id})[0];
   if(busy)stop();
   reset();
+  welcome.hidden=true;
   threadId=id;
   renderThreads();
-  if(info&&info.lastAnswer)aiText(info.lastAnswer);
-  columnNote("Continuing conversation #"+id+" \\u2014 the agent keeps the earlier messages.");
   if(!wide.matches)document.body.classList.remove("sb-open");
+  var note=columnNote("Loading conversation\\u2026");
+  loadHistory(id).then(function(data){
+    if(threadId!==id)return;
+    if(note.parentNode)note.parentNode.removeChild(note);
+    var list=(data&&data.messages)||[];
+    messages=list.slice();
+    state=data&&data.state&&typeof data.state==="object"?data.state:{};
+    if(showConversation(messages)===0)columnNote("This conversation has no messages yet.");
+    bottom(true);
+  }).catch(function(err){
+    if(threadId!==id)return;
+    if(note.parentNode)note.parentNode.removeChild(note);
+    columnNote("Could not load this conversation"+(err&&err.message?" ("+err.message+")":"")+".");
+  });
   input.focus();
 }
 function showWelcome(){

@@ -35,7 +35,7 @@ import type { AgentRun } from "../agent/agui.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type ThreadInfo } from "../agent/routes.ts";
+import { CORS, handle, type AgentApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -73,6 +73,7 @@ const INSTANCE = "agent";
  */
 interface AgentRpc {
 	listThreads(): Promise<ThreadInfo[]>;
+	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -117,6 +118,7 @@ function workerApi(env: Env): AgentApi {
 			return { default: model.id, models: MODELS };
 		},
 		listThreads: () => agentFor(env).listThreads(),
+		threadHistory: (id, limit) => agentFor(env).threadHistory(id, limit),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
 		toggleMcp: (id, enabled) => agentFor(env).toggleMcp(id, enabled),
@@ -255,6 +257,11 @@ export class Agent extends DurableObject<Env> {
 	/** `GET /threads`: the newest conversations. */
 	async listThreads(): Promise<ThreadInfo[]> {
 		return this.agent.listThreads();
+	}
+
+	/** `GET /threads/:id`: one conversation's transcript and state. */
+	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
+		return this.agent.threadHistory(id, limit);
 	}
 
 	/**

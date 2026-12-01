@@ -39,8 +39,8 @@ interface AgUiResume {
 	payload?: unknown;
 }
 
-/** An AG-UI message, as `MESSAGES_SNAPSHOT` sends it. */
-interface AgUiMessage {
+/** An AG-UI message, as `MESSAGES_SNAPSHOT` sends it and `GET /threads/:id` returns it. */
+export interface AgUiMessage {
 	id: string;
 	role: "developer" | "system" | "user" | "assistant" | "tool";
 	content?: string;

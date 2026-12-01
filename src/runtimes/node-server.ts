@@ -240,6 +240,7 @@ function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultMo
 	return {
 		modelList: () => ({ default: defaultModel, models }),
 		listThreads: () => agent.listThreads(),
+		threadHistory: (id, limit) => agent.threadHistory(id, limit),
 		mcpState: () => Promise.resolve(mcp.state()),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),

@@ -11,6 +11,7 @@ import {
 	stateDelta,
 	SESSION_ID
 } from "../src/agent/agui.ts";
+import { Agent } from "../src/agent/core.ts";
 import { handle } from "../src/agent/routes.ts";
 import { GEMINI_MODELS } from "../src/agent/models.ts";
 
@@ -118,10 +119,124 @@ const messages = agUiMessages([
 check("기록은 AG-UI 메시지가 된다", messages.length === 1 && messages[0].role === "user" && messages[0].content === "안녕", JSON.stringify(messages));
 check("세션 id 규칙은 숫자만", SESSION_ID.test("12") && !SESSION_ID.test("abc") && !SESSION_ID.test("0"));
 
+// ── Dialogue history (`GET /threads/:id`) ───────────────────────────────
+// A fake deployment over stored transcripts: the read finds a conversation by
+// session id and by mapped thread id, slices the newest `limit` entries,
+// carries the thread's state, and opens no session for an id it cannot find.
+function entry(id, role, text) {
+	return {
+		id,
+		conversationId: 1,
+		kind: role,
+		model: [{ role, content: [{ type: "text", text }], timestamp: id }]
+	};
+}
+
+function fakeSession(id, entries) {
+	return {
+		id,
+		exists: async () => entries !== undefined,
+		messages: async () => entries ?? [],
+		entries: async () => ({ items: entries ?? [] }),
+		settings: async () => ({}),
+		configure: async () => undefined,
+		setModel: async () => undefined,
+		watch: async () => ({ start: () => undefined, stop: async () => undefined }),
+		submit: async () => ({ operationId: "op" }),
+		wait: async () => ({ status: "unanswered" })
+	};
+}
+
+function fakeAgent(entriesBySession, mapped, states) {
+	const sessions = new Map(Object.entries(entriesBySession));
+	let created = 0;
+	const agent = new Agent({
+		sessions: {
+			create: async () => {
+				created += 1;
+				throw new Error("a read must not create a session");
+			},
+			get: (id) => fakeSession(id, sessions.get(id)),
+			list: async () => []
+		},
+		threads: {
+			session: async (threadId) => mapped[threadId],
+			link: async () => undefined,
+			list: async () => Object.keys(mapped),
+			state: async (threadId) => states[threadId] ?? {},
+			saveState: async () => undefined
+		},
+		models: [],
+		switchable: new Map(),
+		defaultModel: {},
+		systemPrompt: ""
+	});
+	return { agent, created: () => created };
+}
+
+const stored = [entry(11, "user", "first"), entry(12, "assistant", "second"), entry(13, "user", "third")];
+const deployment = fakeAgent({ "1": stored }, { "thr-a": "1" }, { "1": { count: 3 } });
+
+const bySession = await deployment.agent.threadHistory("1");
+check(
+	"history: a session id reads its transcript",
+	bySession !== undefined && bySession.id === "1" && bySession.messages.length === 3,
+	JSON.stringify(bySession)
+);
+check(
+	"history: roles and text survive",
+	bySession.messages.map((message) => `${message.role}:${message.content}`).join("|") ===
+		"user:first|assistant:second|user:third",
+	JSON.stringify(bySession.messages)
+);
+check("history: the thread's state comes along", bySession.state.count === 3, JSON.stringify(bySession.state));
+
+const byThread = await deployment.agent.threadHistory("thr-a");
+check(
+	"history: a mapped thread id reads the same conversation",
+	byThread !== undefined && byThread.id === "thr-a" && byThread.messages.length === 3,
+	JSON.stringify(byThread)
+);
+
+const sliced = await deployment.agent.threadHistory("1", 2);
+check(
+	"history: ?limit keeps the newest entries",
+	sliced.messages.map((message) => message.content).join("|") === "second|third",
+	JSON.stringify(sliced.messages)
+);
+
+const missing = await deployment.agent.threadHistory("99");
+check("history: an unknown id is not found", missing === undefined, JSON.stringify(missing));
+check("history: a miss creates no session", deployment.created() === 0, String(deployment.created()));
+
+const many = fakeAgent(
+	{ "2": Array.from({ length: 600 }, (_, index) => entry(100 + index, "user", `m${index}`)) },
+	{},
+	{}
+);
+const defaulted = await many.agent.threadHistory("2");
+check(
+	"history: the default is the newest 50 entries",
+	defaulted.messages.length === 50 && defaulted.messages[0].content === "m550",
+	String(defaulted.messages.length)
+);
+const capped = await many.agent.threadHistory("2", 10000);
+check(
+	"history: a large limit is capped at 500",
+	capped.messages.length === 500 && capped.messages[0].content === "m100",
+	String(capped.messages.length)
+);
+
 // ── 라우트 ──────────────────────────────────────────────────────────────
+const historyRequests = [];
 const agent = {
 	modelList: () => ({ default: GEMINI_MODELS[0].id, models: GEMINI_MODELS }),
 	listThreads: async () => [{ id: "1", busy: false }],
+	threadHistory: async (id, limit) => {
+		historyRequests.push({ id, limit });
+		if (id !== "2") return undefined;
+		return { id, messages: [{ id: "m-1-0", role: "user", content: "hi" }], state: { count: 1 } };
+	},
 	mcpState: async () => ({ servers: [], tools: [] }),
 	addMcp: async () => ({ servers: [], tools: [] }),
 	toggleMcp: async () => ({ servers: [], tools: [] }),
@@ -145,6 +260,40 @@ check("/models 는 기본 모델과 목록을 준다", models200.ok && modelBody
 
 const threads = await handle(new Request("https://a/threads", { headers: auth }), env, agent, ownership);
 check("/threads 는 대화 목록을 `threads` 로 준다", threads.ok && (await threads.json()).threads.length === 1);
+
+// One conversation's transcript: the token gate, the body, `?limit=`, and 404.
+const history401 = await handle(new Request("https://a/threads/2"), env, agent, ownership);
+check("history: 401 without the token", history401.status === 401, String(history401.status));
+
+const history200 = await handle(new Request("https://a/threads/2", { headers: auth }), env, agent, ownership);
+const historyBody = await history200.json();
+check(
+	"history: 200 with messages and state",
+	history200.ok && historyBody.id === "2" && historyBody.messages.length === 1 && historyBody.state.count === 1,
+	JSON.stringify(historyBody)
+);
+check("history: no ?limit means the agent's default", historyRequests.at(-1).limit === undefined, JSON.stringify(historyRequests.at(-1)));
+
+const historyLimit = await handle(
+	new Request("https://a/threads/2?limit=5", { headers: auth }),
+	env,
+	agent,
+	ownership
+);
+check("history: ?limit reaches the agent", historyLimit.ok && historyRequests.at(-1).limit === 5, JSON.stringify(historyRequests.at(-1)));
+
+for (const bad of ["0", "-3", "abc", "1.5"]) {
+	const refused = await handle(
+		new Request(`https://a/threads/2?limit=${bad}`, { headers: auth }),
+		env,
+		agent,
+		ownership
+	);
+	check(`history: ?limit=${bad} is 400`, refused.status === 400, String(refused.status));
+}
+
+const history404 = await handle(new Request("https://a/threads/99", { headers: auth }), env, agent, ownership);
+check("history: an unknown thread is 404", history404.status === 404, String(history404.status));
 
 const removedAsk = await handle(
 	new Request("https://a/ask", { method: "POST", headers: auth, body: JSON.stringify({ prompt: "안녕" }) }),
