@@ -315,7 +315,7 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     mcpForm=document.getElementById("mcp-form"),mcpName=document.getElementById("mcp-name"),
     mcpUrl=document.getElementById("mcp-url"),mcpHeaders=document.getElementById("mcp-headers"),
     mcpMessage=document.getElementById("mcp-msg"),mcpTools=document.getElementById("mcp-tools");
-var threadId=uuid(),messages=[],threads=[],busy=false,pending=null,state={},controller=null,stick=true;
+var threadId=uuid(),threads=[],busy=false,pending=null,state={},controller=null,stick=true;
 var TICK=String.fromCharCode(96);
 var wide=window.matchMedia("(min-width: 768px)");
 var ARROW='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M12 5l-6 6M12 5l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -850,7 +850,7 @@ function reset(){
     if(node!==welcome)column.removeChild(node);
   });
   welcome.hidden=false;
-  messages=[];state={};threadId=uuid();stick=true;
+  state={};threadId=uuid();stick=true;
   renderThreads();
 }
 function renderThreads(){
@@ -914,9 +914,8 @@ function open(id){
     if(threadId!==id)return;
     if(note.parentNode)note.parentNode.removeChild(note);
     var list=(data&&data.messages)||[];
-    messages=list.slice();
     state=data&&data.state&&typeof data.state==="object"?data.state:{};
-    if(showConversation(messages)===0)columnNote("This conversation has no messages yet.");
+    if(showConversation(list)===0)columnNote("This conversation has no messages yet.");
     bottom(true);
   }).catch(function(err){
     if(threadId!==id)return;
@@ -1050,13 +1049,16 @@ mcpForm.addEventListener("submit",function(e){
 
 /* ── One run ─────────────────────────────────────────────────────────── */
 /* AG-UI has no model field, so the picker rides in forwardedProps: the server
-   switches this thread's session to it before the turn, keeping the context. */
-function run(out){
-  /* The thread and message list this run belongs to, fixed when it starts: a
-     run that is still streaming while another conversation is picked keeps
-     writing into its own turn, not into the one now on screen. */
-  var thread=threadId,list=messages;
-  var payload={threadId:thread,runId:uuid(),messages:list,state:state};
+   switches this thread's session to it before the turn, keeping the context.
+
+   Only the message just submitted rides along: the conversation itself lives
+   in the agent's pi-durable storage, so the page never sends the transcript
+   back. The thread this run belongs to is fixed when it starts: a run that is
+   still streaming while another conversation is picked keeps writing into its
+   own turn, not into the one now on screen. */
+function run(out,message){
+  var thread=threadId;
+  var payload={threadId:thread,runId:uuid(),messages:[message],state:state};
   if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
   controller=new AbortController();
   return fetch("/run",{
@@ -1068,7 +1070,7 @@ function run(out){
     if(res.status===401){
       store.clear();
       resetPanel(out);
-      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return run(out)});
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return run(out,message)});
     }
     if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
       throw new Error(body.error||("HTTP "+res.status));
@@ -1109,20 +1111,16 @@ function submit(){
   grow();
   stick=true;
   userTurn(text);
-  var list=messages;
-  list.push({id:uuid(),role:"user",content:text});
   var out=panel();
   setStatus(out,"Working\\u2026");
   busyNow(true);
-  run(out).then(function(){
+  run(out,{id:uuid(),role:"user",content:text}).then(function(){
     settle(out);
-    if(out.text)list.push({id:uuid(),role:"assistant",content:out.text});
     if(!out.text&&!out.failed)line(out,"note","(no answer)");
   }).catch(function(err){
     if(err&&err.name==="AbortError"){
       settle(out);
       line(out,"note","Stopped");
-      if(out.text)list.push({id:uuid(),role:"assistant",content:out.text});
     }else{
       out.failed=true;
       line(out,"answer err","\\u26a0 "+(err&&err.message?err.message:String(err)));
