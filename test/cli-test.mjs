@@ -17,6 +17,7 @@
 //  - gcloud: 로그인한 계정이 없을 때의 "No credentialed accounts." 를 계정으로 읽지 않고 로그인하며,
 //    ~/google-cloud-sdk 에 이미 있는 gcloud 는 PATH 에 붙여 쓰고, 새 설치는 사용자가 직접 답하도록
 //    터미널을 붙여(runInteractive) 실행한다 (셸 rc 파일은 직접 읽거나 고치지 않는다).
+//    list 가 쓰는 gcloudProblem 도 같은 경로를 조용히 찾아 쓴다.
 //  - gcloud: 프로젝트 목록이 비면 어떤 계정으로 조회했는지와 gcloud auth login·projects create 를 안내한다.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,7 +30,7 @@ import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
 import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
-import { ensureGcloud, ensureGcloudAuth, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
+import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -1317,6 +1318,42 @@ check(
 check("이미 깔린 gcloud 때문에 다시 설치를 묻지 않는다", askedInstall === false, String(askedInstall));
 check("PATH 에서 찾았다고 알린다", sdkLines.some((line) => line.includes("Found gcloud at")), sdkLines.join(" | "));
 check("찾은 경로만으로는 셸 rc 를 건드리지 않는다", !existsSync(join(sdkHome, ".zshrc")));
+
+// list 가 쓰는 gcloudProblem() 도 같은 곳을 본다: PATH 에 gcloud 가 없어도
+// ~/google-cloud-sdk/bin 에 있으면 "gcloud is not installed" 로 건너뛰지 않는다.
+// 안내 문구는 list 출력을 지저분하게 하지 않도록 쓰지 않는다 (회귀).
+const quietHome = mkdtempSync(join(tmpdir(), "ownagent-sdk-quiet-"));
+mkdirSync(join(quietHome, "google-cloud-sdk", "bin"), { recursive: true });
+writeFileSync(join(quietHome, "google-cloud-sdk", "bin", "gcloud"), "#!/bin/sh\necho 'Google Cloud SDK 500.0.0'\n", { mode: 0o755 });
+const quietHomeSaved = process.env.HOME;
+const quietPathSaved = process.env.PATH;
+process.env.HOME = quietHome;
+process.env.PATH = "/usr/bin:/bin";
+let quietFoundOnPath = false;
+const quietCtx = gcloudCtx((command, args) => {
+	if (args[0] === "--version") {
+		quietFoundOnPath = (process.env.PATH ?? "").split(":").includes(sdkBin());
+		return quietFoundOnPath ? { code: 0, output: "Google Cloud SDK 500.0.0\n" } : { code: 1, output: "spawn gcloud ENOENT" };
+	}
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com\n" };
+	return { code: 0, output: "" };
+});
+let quietProblem = null;
+const quietLines = await withLogs(async () => {
+	quietProblem = await gcloudProblem(quietCtx.ctx);
+});
+restoreEnv("HOME", quietHomeSaved);
+restoreEnv("PATH", quietPathSaved);
+check(
+	"gcloudProblem 도 PATH 에 없는 ~/google-cloud-sdk/bin 의 gcloud 를 찾아 쓴다",
+	quietProblem === "" && quietFoundOnPath,
+	`${JSON.stringify(quietProblem)} ${JSON.stringify(quietLines)}`
+);
+check(
+	"gcloudProblem 은 찾은 경로를 list 출력에 남기지 않는다",
+	!quietLines.some((line) => line.includes("Found gcloud at")),
+	quietLines.join(" | ")
+);
 
 // 새 설치는 공식 설치 스크립트의 질문에 사용자가 답한다: --disable-prompts 없이, 터미널을 붙여.
 const freshHome = mkdtempSync(join(tmpdir(), "ownagent-gcloud-install-"));
