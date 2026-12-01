@@ -53,11 +53,17 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
-| `ownagent move <name> --from cf --to gcp` | Source `/_export` → create at the destination (same token) → `/_import` → health and thread check → delete the source. |
+| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (same token) → `/_import` → health and thread check → delete the source. The address and token are read from the source target unless `--url`/`--token` are given. |
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
-`move` takes the source `--url` and `--token` that `create` printed.
+`move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
+`--url` and `--token` are optional too: the source target is then asked for both — `server` reads
+`agent.env` (`PORT`, `AUTH_TOKEN`), `gcp` reads the Cloud Run service through
+`gcloud run services describe --format=json` (`status.url` and the container's `AUTH_TOKEN`), and
+`cf` reads the account's `workers.dev` subdomain through `wrangler auth token`. A Worker secret
+cannot be read back, so a `cf` source gets a new `AUTH_TOKEN`: the destination uses that same one
+and it is printed at the end. `--url`/`--token` always win when given, and then no secret is touched.
 
 `create` never lands on a name that is already taken on the chosen target: it stops before writing
 anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
@@ -78,8 +84,11 @@ ownagent create mybot --target gcp --project my-project --region us-central1
 ownagent create mybot --target server --gemini-key "$GEMINI_API_KEY"
 ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
 
-# Move it, memory and all
-ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <source token>
+# Move it, memory and all — the source target supplies the address and token
+ownagent move mybot --from cf --to gcp
+#   fully interactive (asks the name, then the two targets): ownagent move
+#   explicit, when the agent is not where its target expects it:
+#   ownagent move mybot --from server --to gcp --url http://10.0.0.5:9000 --token <token>
 
 # New code, same memory
 ownagent upgrade mybot --target cf

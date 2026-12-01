@@ -14,7 +14,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
-import { fail, type Target, type TargetContext, type TargetResult } from "../kit.ts";
+import {
+	fail,
+	type SourceFound,
+	type SourceLookup,
+	type Target,
+	type TargetContext,
+	type TargetResult
+} from "../kit.ts";
 import {
 	FIRESTORE_INDEXES,
 	databaseIdError,
@@ -515,6 +522,86 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	}
 }
 
+/**
+ * Find the agent that already runs as a Cloud Run service: `status.url` is where
+ * it answers, and the `AUTH_TOKEN` is one of the container's environment values
+ * (`--env-vars-file` is what `deploy` writes, so a `describe` reads it back).
+ */
+async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
+	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
+	await ensureGcloud(ctx);
+	await ensureGcloudAuth(ctx);
+	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
+	const projectArgs = project === "" ? [] : [`--project=${project}`];
+	const shown = `gcloud run services describe ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --format=json`;
+	const described = await ctx.capture(
+		"gcloud",
+		["run", "services", "describe", ctx.name, `--region=${region}`, ...projectArgs, "--format=json"],
+		shown
+	);
+	const missing = /could not be found|not found|not_found|does not exist/i.test(described.output);
+	if (described.code !== 0 || missing) {
+		if (!missing) gcpHint(described.output);
+		ctx.fail(
+			`Could not read the Cloud Run service ${ctx.name} in ${region}${project === "" ? "" : ` (project ${project})`}, so its URL and AUTH_TOKEN are unknown.\n` +
+				`  Pass them: ownagent move ${ctx.name} --from gcp --to <target> --url <url> --token <token>\n` +
+				"  (If it runs in another region or project, give --region or --project.)"
+		);
+	}
+	const start = described.output.indexOf("{");
+	let service: unknown;
+	try {
+		service = JSON.parse(start === -1 ? "" : described.output.slice(start));
+	} catch {
+		service = undefined;
+	}
+	const url = (at(service, ["status", "url"]) || at(service, ["status", "address", "url"])).replace(/\/+$/, "");
+	const token = envIn(service, "AUTH_TOKEN");
+	if (url === "" && want.url) {
+		ctx.fail(
+			`The Cloud Run service ${ctx.name} was read but has no URL in it.\n` +
+				`  Check it: ${shown}\n` +
+				`  Or pass: --url https://${ctx.name}-<hash>.${region}.run.app`
+		);
+	}
+	return { url, token: want.token ? token : "" };
+}
+
+/** One string field of a `--format=json` tree, by path; `""` when it is not there. */
+function at(tree: unknown, path: readonly string[]): string {
+	let node: unknown = tree;
+	for (const key of path) {
+		if (typeof node !== "object" || node === null) return "";
+		node = (node as Record<string, unknown>)[key];
+	}
+	return typeof node === "string" ? node : "";
+}
+
+/** A container environment `value` named `key`, wherever the describe JSON holds it. */
+function envIn(tree: unknown, key: string): string {
+	if (Array.isArray(tree)) {
+		for (const item of tree) {
+			const found = envIn(item, key);
+			if (found !== "") return found;
+		}
+		return "";
+	}
+	if (typeof tree !== "object" || tree === null) return "";
+	const record = tree as Record<string, unknown>;
+	if (Array.isArray(record.env)) {
+		for (const entry of record.env) {
+			if (typeof entry !== "object" || entry === null) continue;
+			const { name, value } = entry as { name?: unknown; value?: unknown };
+			if (name === key && typeof value === "string") return value;
+		}
+	}
+	for (const value of Object.values(record)) {
+		const found = envIn(value, key);
+		if (found !== "") return found;
+	}
+	return "";
+}
+
 export const gcp: Target = {
 	key: "gcp",
 	title: "GCP Cloud Run + Firestore",
@@ -524,5 +611,6 @@ export const gcp: Target = {
 	needsKey: true,
 	deploy,
 	upgrade,
-	destroy
+	destroy,
+	locate
 };

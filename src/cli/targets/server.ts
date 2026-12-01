@@ -15,7 +15,14 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
-import { fail, type Target, type TargetContext, type TargetResult } from "../kit.ts";
+import {
+	fail,
+	type SourceFound,
+	type SourceLookup,
+	type Target,
+	type TargetContext,
+	type TargetResult
+} from "../kit.ts";
 
 /** The Gemini models a plain server runs; the first is the default. */
 const MODELS = GEMINI_MODELS.map((model) => model.id);
@@ -65,12 +72,35 @@ function quote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** One `KEY=value` of an `agent.env`, quoted by `quote()` or plain, or `""`. */
+function envValue(text: string, key: string): string {
+	const match = new RegExp(`^${key}='((?:[^']|'\\\\'')*)'$`, "m").exec(text);
+	if (match?.[1] !== undefined) return match[1].replaceAll(`'\\''`, "'");
+	const plain = new RegExp(`^${key}=(.+)$`, "m").exec(text);
+	return plain?.[1]?.trim() ?? "";
+}
+
 /** The `AUTH_TOKEN` of an `agent.env`, or `""`. */
 function tokenOf(text: string): string {
-	const match = /^AUTH_TOKEN='((?:[^']|'\\'')*)'$/m.exec(text);
-	if (match?.[1] !== undefined) return match[1].replaceAll(`'\\''`, "'");
-	const plain = /^AUTH_TOKEN=(.+)$/m.exec(text);
-	return plain?.[1]?.trim() ?? "";
+	return envValue(text, "AUTH_TOKEN");
+}
+
+/**
+ * An agent's `agent.env` as text: on this machine, or over SSH on `--host`.
+ * `""` when it cannot be read.
+ */
+async function envOf(ctx: TargetContext, dir: string): Promise<string> {
+	const host = hostOf(ctx);
+	if (host === "") {
+		const path = join(dir, "agent.env");
+		return existsSync(path) ? readFileSync(path, "utf8") : "";
+	}
+	const got = await ctx.capture(
+		"ssh",
+		[host, `cat ${quote(join(dir, "agent.env"))} 2>/dev/null`],
+		`ssh ${host} cat agent.env`
+	);
+	return got.code === 0 ? got.output : "";
 }
 
 /** Wait for `GET /health` on a URL; `check` does the asking, so a remote one can run over SSH. */
@@ -122,13 +152,7 @@ async function writeRemote(ctx: TargetContext, host: string, dir: string, env: s
 
 /** The token an existing deployment already uses, so `upgrade` keeps it. */
 async function existingToken(ctx: TargetContext, dir: string): Promise<string> {
-	const host = hostOf(ctx);
-	if (host === "") {
-		const path = join(dir, "agent.env");
-		return existsSync(path) ? tokenOf(readFileSync(path, "utf8")) : "";
-	}
-	const got = await ctx.capture("ssh", [host, `cat ${quote(join(dir, "agent.env"))} 2>/dev/null`], `ssh ${host} cat agent.env`);
-	return got.code === 0 ? tokenOf(got.output) : "";
+	return tokenOf(await envOf(ctx, dir));
 }
 
 /**
@@ -290,6 +314,28 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	console.log(`\nDeleted: ${ctx.name}`);
 }
 
+/**
+ * Find the agent that already runs in its directory: `PORT` and `AUTH_TOKEN`
+ * are in the `agent.env` a deploy wrote there, on this machine or over SSH.
+ */
+async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
+	const dir = agentDir(ctx);
+	const host = hostOf(ctx);
+	const text = await envOf(ctx, dir);
+	if (text === "") {
+		ctx.fail(
+			`No agent.env at ${host === "" ? dir : `${host}:${dir}`}, so the agent's URL and AUTH_TOKEN could not be read.\n` +
+				`  Pass them: ownagent move ${ctx.name} --from server --to <target> --url <url> --token <token>\n` +
+				"  (If it was created with --dir, give the same --dir here.)"
+		);
+	}
+	const port = envValue(text, "PORT") || String(ctx.portOf(ctx.values));
+	return {
+		url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`,
+		token: want.token ? tokenOf(text) : ""
+	};
+}
+
 export const server: Target = {
 	key: "server",
 	title: "Your server (Node + SQLite)",
@@ -298,5 +344,6 @@ export const server: Target = {
 	needsKey: true,
 	deploy: (ctx) => install(ctx, false),
 	upgrade: (ctx) => install(ctx, true),
-	destroy
+	destroy,
+	locate
 };

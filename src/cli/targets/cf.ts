@@ -13,7 +13,15 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { WORKERS_AI_MODELS } from "../../agent/models.ts";
-import { fail, type Target, type TargetContext, type TargetResult } from "../kit.ts";
+import {
+	fail,
+	randomToken,
+	type SourceFound,
+	type SourceLookup,
+	type Target,
+	type TargetContext,
+	type TargetResult
+} from "../kit.ts";
 
 /** The models Workers AI runs on the free plan; the first is the default. */
 const MODELS = WORKERS_AI_MODELS.map((model) => model.id);
@@ -276,6 +284,99 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	console.log(`  - Check: ${wrangler.shown} deployments list  (gone from the list means deleted)`);
 }
 
+/** The JSON an output starts at: a command may print a banner before it. */
+function jsonOf(output: string): unknown {
+	const start = output.indexOf("{");
+	if (start === -1) return undefined;
+	try {
+		return JSON.parse(output.slice(start));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The account's `workers.dev` subdomain: `wrangler auth token` hands over the
+ * credentials wrangler already holds, and the Cloudflare API answers with the
+ * subdomain. `wrangler 4.166.0` has no `subdomain` command, and neither
+ * `deployments list` nor `deployments status --json` carries the Worker's URL,
+ * so this read-only API call is the stable way to the address.
+ */
+async function workersDevSubdomain(
+	ctx: TargetContext,
+	wrangler: ReturnType<typeof wranglerOf>
+): Promise<string> {
+	const shown = await ctx.capture(
+		wrangler.command,
+		[...wrangler.prefix, "auth", "token", "--json"],
+		`${wrangler.shown} auth token --json`
+	);
+	if (shown.code !== 0) return "";
+	const auth = jsonOf(shown.output) as { token?: unknown; key?: unknown; email?: unknown } | undefined;
+	const headers: Record<string, string> = {};
+	if (typeof auth?.token === "string" && auth.token !== "") headers.Authorization = `Bearer ${auth.token}`;
+	else if (typeof auth?.key === "string" && typeof auth.email === "string") {
+		headers["X-Auth-Key"] = auth.key;
+		headers["X-Auth-Email"] = auth.email;
+	} else return "";
+
+	const api = async (path: string): Promise<unknown> => {
+		try {
+			const response = await fetch(`https://api.cloudflare.com/client/v4${path}`, { headers });
+			if (!response.ok) return undefined;
+			return ((await response.json()) as { result?: unknown }).result;
+		} catch {
+			return undefined;
+		}
+	};
+	const accounts = await api("/accounts");
+	const list = Array.isArray(accounts) ? (accounts as { id?: unknown }[]) : [];
+	const wanted = (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
+	const account = list.find((entry) => entry.id === wanted) ?? list[0];
+	if (typeof account?.id !== "string") return "";
+	const subdomain = (await api(`/accounts/${account.id}/workers/subdomain`)) as { subdomain?: unknown } | undefined;
+	return typeof subdomain?.subdomain === "string" ? subdomain.subdomain : "";
+}
+
+/**
+ * Find the agent that already runs as this Worker. The URL comes from the
+ * account's `workers.dev` subdomain; the `AUTH_TOKEN` cannot be read (a Worker
+ * secret is write-only), so a new one is put on the source and reported.
+ */
+async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
+	const wrangler = wranglerOf(ctx);
+	let url = "";
+	if (want.url) {
+		const subdomain = await workersDevSubdomain(ctx, wrangler);
+		if (subdomain !== "") {
+			// The API answers with the account's label; the Worker's address is name + label.
+			const host = subdomain.endsWith(".workers.dev") ? subdomain : `${subdomain}.workers.dev`;
+			url = `https://${ctx.name}.${host}`;
+		}
+		if (url === "") {
+			ctx.fail(
+				"Could not find the Worker's address (the account's workers.dev subdomain).\n" +
+					`  Pass it: ownagent move ${ctx.name} --from cf --to <target> --url https://${ctx.name}.<subdomain>.workers.dev\n` +
+					`  (The subdomain is read through \`${wrangler.shown} auth token\`; --url skips that.)`
+			);
+		}
+	}
+	let token = "";
+	if (want.token) {
+		// A Worker secret can be written but never read, so a fresh token is put on
+		// the source and used for /_export, the destination and /_import alike.
+		token = randomToken();
+		const dir = ctx.stage(ctx.packageRoot, [], { "wrangler.jsonc": wranglerConfig(ctx.name) });
+		await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token);
+		console.log(
+			"  A Worker secret can be written but never read, so this new token replaces the source's AUTH_TOKEN.\n" +
+				`  Source AUTH_TOKEN: ${token}\n` +
+				"  It is the destination's token too; keep it if the source stays where it is."
+		);
+	}
+	return { url, token, replacedToken: want.token };
+}
+
 export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
@@ -284,5 +385,6 @@ export const cf: Target = {
 	needsKey: false,
 	deploy,
 	upgrade,
-	destroy
+	destroy,
+	locate
 };

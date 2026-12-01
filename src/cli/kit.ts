@@ -200,6 +200,9 @@ export async function askText(question: string): Promise<string> {
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	try {
 		return (await rl.question(question)).trim();
+	} catch {
+		// Ctrl+D (or a shell that closed the input) ends the questions instead of a stack trace.
+		fail("Cancelled — no answer was given, so nothing was changed.");
 	} finally {
 		rl.close();
 	}
@@ -346,6 +349,25 @@ export interface TargetContext {
 	ensureBundle: typeof ensureBundle;
 }
 
+/** What a `move` still needs from the target an agent already runs on. */
+export interface SourceLookup {
+	/** The agent's URL was left out and is to be found. */
+	url: boolean;
+	/** The agent's `AUTH_TOKEN` was left out and is to be found (or replaced). */
+	token: boolean;
+}
+
+/** An agent found on its own target: where it answers, and a token that opens it. */
+export interface SourceFound {
+	url: string;
+	token: string;
+	/**
+	 * Whether this run replaced the agent's `AUTH_TOKEN` to get in (`cf`: a
+	 * Worker secret can be written but never read back).
+	 */
+	replacedToken?: boolean;
+}
+
 /** What a target says it did: where the agent answers, and the token it runs behind. */
 export interface TargetResult {
 	url: string;
@@ -374,6 +396,12 @@ export interface Target {
 	upgrade(ctx: TargetContext): Promise<TargetResult>;
 	/** Delete the resources, and the agent's data with them. */
 	destroy(ctx: TargetContext): Promise<void>;
+	/**
+	 * Find an agent that already runs here, for a `move` whose `--url` or
+	 * `--token` was left out: where it answers, and a token that opens it. A
+	 * target that cannot read them stops and says what to pass instead.
+	 */
+	locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound>;
 }
 
 /**

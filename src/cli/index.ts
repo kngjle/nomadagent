@@ -89,6 +89,11 @@ export interface MoveTransport {
 export interface RunOptions {
 	targets?: readonly Target[];
 	move?: MoveTransport;
+	/**
+	 * How often to retry `/​_export` after `move` had to replace the source's
+	 * `AUTH_TOKEN`, and how long to wait between tries (a test sets 0).
+	 */
+	moveRetry?: { attempts: number; delayMs: number };
 }
 
 /**
@@ -161,7 +166,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"Usage (run 'npx ownagent …' when not installed)",
 		"  ownagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
 		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations and AUTH_TOKEN",
-		"  ownagent move <name> --from a --to b      Move it whole (source /_export → create → /_import → verify → delete source)",
+		"  ownagent move <name> [--from a] [--to b]  Move it whole (source /_export → create → /_import → verify → delete source)",
 		"  ownagent delete <name> [options]          Delete the agent and its data completely",
 		"  ownagent help                             This help (-h, --help)",
 		"  ownagent --version                        Version (-v)",
@@ -191,10 +196,14 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  server   --port <port> --host <user@host> --dir <agent folder root>",
 		"",
 		"Move",
-		"  ownagent move mybot --from cf --to gcp --url https://mybot.xxx.workers.dev --token <source token>",
+		"  ownagent move mybot                       Ask which target holds it and where to move it",
+		"  ownagent move mybot --from cf --to gcp    Move it, reading the address and token from cf",
 		"  The source hands over its memory through /_export; the destination is created with the same token and receives it through /_import.",
+		"  Without --from/--to the target is asked for; without --url/--token the source target is asked for them:",
+		"    server reads agent.env, gcp reads the service's environment, cf reads the account's workers.dev address",
+		"    (cf secrets cannot be read, so a new AUTH_TOKEN replaces the Worker's — it is the one printed at the end).",
 		"  Health and threads are then checked, and the source is deleted with --yes or after you confirm.",
-		"  No local cache file — the source URL and token come from --url and --token.",
+		"  No local cache file — --url and --token still win when given.",
 		"",
 		"Delete",
 		"  --yes               Proceed without typing the name again",
@@ -342,13 +351,24 @@ async function call(url: string, token: string, init: RequestInit = {}): Promise
 	return fetch(url, { ...init, headers });
 }
 
+/** An agent's refusal, with the HTTP status `move` looks at (a 401 right after a secret was set). */
+export class HttpStatusError extends Error {
+	readonly status: number;
+
+	constructor(message: string, status: number) {
+		super(message);
+		this.name = "HttpStatusError";
+		this.status = status;
+	}
+}
+
 /** The real transport `move` uses: the two agents' own HTTP surface. */
 const transport: MoveTransport = {
 	async export(url, token) {
 		const response = await call(`${url}/_export`, token);
 		if (!response.ok) {
 			const body = (await response.json().catch(() => ({}))) as { error?: string };
-			throw new Error(`Source /_export failed: HTTP ${response.status} ${body.error ?? ""}`.trim());
+			throw new HttpStatusError(`Source /_export failed: HTTP ${response.status} ${body.error ?? ""}`.trim(), response.status);
 		}
 		return (await response.json()) as Snapshot;
 	},
@@ -360,7 +380,7 @@ const transport: MoveTransport = {
 		});
 		if (!response.ok) {
 			const body = (await response.json().catch(() => ({}))) as { error?: string };
-			throw new Error(`Destination /_import failed: HTTP ${response.status} ${body.error ?? ""}`.trim());
+			throw new HttpStatusError(`Destination /_import failed: HTTP ${response.status} ${body.error ?? ""}`.trim(), response.status);
 		}
 		return (await response.json()) as ImportResult;
 	},
@@ -380,75 +400,176 @@ const transport: MoveTransport = {
 	}
 };
 
+/** One target picked from a numbered list; a shell that cannot answer is told what to pass. */
+async function pickTarget(
+	targets: readonly Target[],
+	question: string,
+	flag: "--from" | "--to"
+): Promise<Target> {
+	if (!process.stdin.isTTY) {
+		const first = targets[0]?.key ?? "cf";
+		const second = targets[1]?.key ?? "gcp";
+		fail(
+			`${flag} is required: ${flag === "--from" ? "which target holds the agent" : "where to move it"}.\n` +
+				`  Example: ownagent move my-agent --from ${first} --to ${second}\n` +
+				`  Available: ${targets.map((target) => target.key).join(", ")}`
+		);
+	}
+	console.log(`\n${question}`);
+	for (const [index, target] of targets.entries()) {
+		console.log(`\n  ${index + 1}) ${target.title} (${target.key})`);
+		console.log(`     ${target.detail}`);
+	}
+	const answer = (await askText("\nNumber [1]: ")) || "1";
+	const picked = targets[Number(answer) - 1];
+	if (picked === undefined) fail(`Choose a number from 1 to ${targets.length}: ${answer}`);
+	return picked;
+}
+
+/** The target the agent runs on now: `--from`, or one chosen from every target. */
+async function fromTarget(targets: readonly Target[], values: Values): Promise<Target> {
+	const given = values.from;
+	const keys = targets.map((target) => target.key).join(" | ");
+	if (given === true) fail(`--from needs a target: ${keys}`);
+	if (typeof given === "string") {
+		const found = targets.find((target) => target.key === given);
+		if (found === undefined) fail(`--from must be one of ${keys}: ${given}`);
+		return found;
+	}
+	return pickTarget(targets, "Which target holds this agent now?", "--from");
+}
+
+/** The target to move it to: `--to`, or one chosen from the targets other than the source. */
+async function toTarget(targets: readonly Target[], values: Values, origin: Target): Promise<Target> {
+	const given = values.to;
+	const keys = targets.map((target) => target.key).join(" | ");
+	if (given === true) fail(`--to needs a target: ${keys}`);
+	if (typeof given === "string") {
+		const found = targets.find((target) => target.key === given);
+		if (found === undefined) fail(`--to must be one of ${keys}: ${given}`);
+		if (found.key === origin.key) fail("--from and --to are the same target — there is nowhere to move.");
+		return found;
+	}
+	return pickTarget(
+		targets.filter((target) => target.key !== origin.key),
+		`Where should ${origin.key} move it to?`,
+		"--to"
+	);
+}
+
+/** The tries `move` makes when the source's token was just replaced: a secret takes a moment to reach the edge. */
+const MOVE_RETRY = { attempts: 6, delayMs: 2000 };
+
+/**
+ * `/_export`, waiting out the moment a just-replaced `AUTH_TOKEN` takes to reach
+ * the edge: only a 401 is retried, and only when `retry` is given.
+ */
+async function exportSnapshot(
+	calls: MoveTransport,
+	url: string,
+	token: string,
+	retry?: { attempts: number; delayMs: number }
+): Promise<Snapshot> {
+	const attempts = retry === undefined ? 1 : Math.max(1, retry.attempts);
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await calls.export(url, token);
+		} catch (error) {
+			const status = error instanceof HttpStatusError ? error.status : 0;
+			if (status !== 401 || attempt >= attempts) throw error;
+			const delay = retry?.delayMs ?? 0;
+			console.log(
+				`  /_export answered 401 — the new AUTH_TOKEN may not have reached the edge yet; retrying in ${delay / 1000}s (${attempt}/${attempts - 1})`
+			);
+			await new Promise((settle) => setTimeout(settle, delay));
+		}
+	}
+}
+
 async function move(
 	positionals: readonly string[],
 	values: Values,
 	targets: readonly Target[],
-	calls: MoveTransport
+	calls: MoveTransport,
+	retry: { attempts: number; delayMs: number }
 ): Promise<CommandResult> {
 	const name = await nameOf("move", positionals);
-	const fromKey = values.from;
-	const toKey = values.to;
-	if (typeof fromKey !== "string" || typeof toKey !== "string") {
-		fail("--from and --to are required.\n  Example: ownagent move mybot --from cf --to gcp --url https://… --token <source token>");
-	}
-	const origin = targets.find((target) => target.key === fromKey);
-	const destination = targets.find((target) => target.key === toKey);
-	if (origin === undefined) fail(`--from must be one of ${targets.map((target) => target.key).join(" | ")}: ${fromKey}`);
-	if (destination === undefined) fail(`--to must be one of ${targets.map((target) => target.key).join(" | ")}: ${toKey}`);
-	if (origin.key === destination.key) fail("--from and --to are the same target — there is nowhere to move.");
-	const sourceUrl = textOf(values, "url", "--url").replace(/\/+$/, "");
-	const sourceToken = textOf(values, "token", "--token");
-	if (sourceUrl === "") {
-		fail(
-			"The source agent's URL is required: --url https://<name>.xxx.workers.dev\n" +
-				"  (ownagent keeps no local cache — use the URL and token printed when it was deployed.)"
-		);
-	}
-	if (sourceToken === "" && values["dry-run"] !== true) {
-		fail("The source agent's AUTH_TOKEN is required: --token <token>");
-	}
-
+	const origin = await fromTarget(targets, values);
+	const destination = await toTarget(targets, values, origin);
 	const dryRun = values["dry-run"] === true;
+	let sourceUrl = textOf(values, "url", "--url").replace(/\/+$/, "");
+	let sourceToken = textOf(values, "token", "--token");
+	const want = { url: sourceUrl === "", token: sourceToken === "" };
+
 	console.log("\nMove plan");
 	console.log(`  - Agent: ${name}`);
-	console.log(`  - From: ${origin.key} (${sourceUrl}) → to: ${destination.key}`);
+	console.log(
+		`  - From: ${origin.key} (${want.url ? "its URL is read from the target" : sourceUrl}) → to: ${destination.key}`
+	);
 	console.log("  - Order: source /_export → create destination (same AUTH_TOKEN) → destination /_import → health and threads check → delete source");
-	console.log("  - Token: the destination uses the same token as the source — bookmarks and clients carry over");
+	console.log(
+		`  - Token: ${
+			want.token
+				? "read from the source target — the destination uses the same token (a platform that keeps a secret write-only, like cf, gets a new one there, printed below)"
+				: "given — the destination uses the same token"
+		}`
+	);
 
 	if (dryRun) {
-		console.log("\nDry run. Nothing was exported, created or deleted.");
+		console.log("\nDry run. Nothing was looked up, exported, created or deleted.");
 		return { code: 0, url: sourceUrl };
 	}
 
+	let replacedToken = false;
+	if (want.url || want.token) {
+		console.log(`\nReading the agent from the ${origin.key} target…`);
+		const found = await origin.locate(contextFor(origin, name, values, ""), want);
+		if (want.url) sourceUrl = found.url.replace(/\/+$/, "");
+		if (want.token) sourceToken = found.token;
+		replacedToken = found.replacedToken === true;
+	}
+	if (sourceUrl === "") {
+		fail(
+			"The source agent's URL is unknown: --url https://<name>.xxx.workers.dev\n" +
+				"  (ownagent keeps no local cache — pass --url, or choose a source target that can tell its own address.)"
+		);
+	}
+	if (sourceToken === "" && want.token) {
+		console.log("\nThe source runs without AUTH_TOKEN — the destination gets a generated one, printed below.");
+	}
+
 	console.log(`\nExporting memory from the source: ${sourceUrl}/_export`);
-	const snapshot = await calls.export(sourceUrl, sourceToken);
+	const snapshot = await exportSnapshot(calls, sourceUrl, sourceToken, replacedToken ? retry : undefined);
 	console.log(
 		`  conversations ${snapshot.conversations.length} · entries ${snapshot.entries.length} · documents ${snapshot.documents.length} · MCP ${snapshot.mcp.length}`
 	);
 
 	// The destination is created with the source's token, so the agent the owner
 	// already bookmarked keeps opening with what they have.
-	const valuesForTarget: Values = { ...values, token: sourceToken };
+	const valuesForTarget: Values = { ...values };
+	if (sourceToken !== "") valuesForTarget.token = sourceToken;
+	else delete valuesForTarget.token;
 	delete valuesForTarget.from;
 	delete valuesForTarget.to;
 	delete valuesForTarget.url;
 	const geminiKey = destination.needsKey ? await geminiKeyFor(valuesForTarget, false) : "";
 	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, geminiKey));
+	const destinationToken = created.token !== undefined && created.token !== "" ? created.token : sourceToken;
 
 	console.log(`\nImporting memory into the destination: ${created.url}/_import`);
-	const imported = await calls.import(created.url, sourceToken, snapshot);
+	const imported = await calls.import(created.url, destinationToken, snapshot);
 	console.log(
 		`  conversations ${imported.conversations} · entries ${imported.entries} · documents ${imported.documents} · MCP ${imported.mcp} (${imported.skipped} already present, untouched)`
 	);
 
 	const healthy = await calls.health(created.url);
-	const threads = await calls.threads(created.url, sourceToken);
+	const threads = await calls.threads(created.url, destinationToken);
 	const verified = healthy && (threads < 0 || threads >= snapshot.conversations.length);
 	console.log(
 		`\nCheck: /health ${healthy ? "responded" : "no response"} · /threads ${threads < 0 ? "unreadable" : `${threads}`} (source had ${snapshot.conversations.length} conversations) — ${verified ? "move complete" : "verification failed"}`
 	);
 	if (!verified) {
+		if (replacedToken) console.log(`\nThe source Worker's AUTH_TOKEN is now the new token: ${sourceToken}`);
 		fail(
 			"The moved agent does not answer as much as the source. The source was left in place.\n" +
 				`  Check: ${created.url}/health · ${created.url}/threads\n` +
@@ -456,7 +577,7 @@ async function move(
 		);
 	}
 
-	announce(name, destination, { url: created.url, token: sourceToken });
+	announce(name, destination, { url: created.url, token: destinationToken, generated: created.generated });
 
 	console.log("\nDelete the source?");
 	const answer =
@@ -464,14 +585,17 @@ async function move(
 		(process.stdin.isTTY && (await confirmNo(`Delete the source ${origin.key} (${sourceUrl})?`)));
 	if (!answer) {
 		console.log(`  The source was left in place. To delete it later: ownagent delete ${name} --target ${origin.key}`);
-		return { code: 0, url: created.url, token: sourceToken };
+		if (replacedToken) {
+			console.log("  The source Worker's AUTH_TOKEN is now the token above — anything that still calls the source needs it.");
+		}
+		return { code: 0, url: created.url, token: destinationToken };
 	}
 	const originValues: Values = { ...values, yes: true };
 	delete originValues.from;
 	delete originValues.to;
 	delete originValues.url;
 	await origin.destroy(contextFor(origin, name, originValues, ""));
-	return { code: 0, url: created.url, token: sourceToken };
+	return { code: 0, url: created.url, token: destinationToken };
 }
 
 /**
@@ -504,7 +628,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 	if (command === "create") return create(rest, values, targets);
 	if (command === "upgrade") return upgrade(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
-	if (command === "move") return move(rest, values, targets, calls);
+	if (command === "move") return move(rest, values, targets, calls, options.moveRetry ?? MOVE_RETRY);
 	console.error(`\nUnknown command: ${command}`);
 	console.log(usage(targets));
 	return { code: 1 };
