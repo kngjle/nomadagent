@@ -24,6 +24,7 @@ import {
 } from "../kit.ts";
 import {
 	FIRESTORE_INDEXES,
+	type IndexResult,
 	databaseIdError,
 	databaseIdFor,
 	deleteDatabase,
@@ -99,8 +100,9 @@ function plannedSteps(input: { name: string; project: string; region: string; da
 		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)  (first: stops if the service already exists)`,
 		`gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com${flag}`,
 		`gcloud firestore databases create --database=${input.database} --location=${input.region} --type=firestore-native${flag}  (only when missing)`,
-		`GET/POST ${indexes}  (${FIRESTORE_INDEXES.length} × __name__ DESCENDING · wait until READY)`,
-		`gcloud run deploy ${input.name} --source . --region=${input.region}${flag} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi --env-vars-file=<temp file>`,
+		`POST ${indexes}  (${FIRESTORE_INDEXES.length} × __name__ DESCENDING · ask for them, do not wait)`,
+		`gcloud run deploy ${input.name} --source . --region=${input.region}${flag} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi --env-vars-file=<temp file>  (builds while the indexes build)`,
+		`GET ${indexes}  (only the ones still building · wait until READY)`,
 		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)`
 	];
 }
@@ -157,11 +159,11 @@ async function waitForHealth(url: string): Promise<boolean> {
 	return false;
 }
 
-/** Create the API services, the agent's database, and its indexes; report each. */
+/** Create the API services and the agent's database, and ask for its indexes; report each. */
 async function prepareProject(
 	ctx: TargetContext,
 	input: { project: string; region: string; database: string }
-): Promise<{ created: string[]; kept: string[]; failed: { collection: string; reason: string }[]; pending: string[] }> {
+): Promise<IndexResult> {
 	const gcloud = ctx.run;
 	const services = await gcloud(
 		"gcloud",
@@ -210,29 +212,69 @@ async function prepareProject(
 		console.log(`Created the ${input.database} database (${input.region}, FIRESTORE_NATIVE).`);
 	}
 
-	console.log(`\nChecking the Firestore indexes… (__name__ descending in ${input.database})`);
+	// Ask for the indexes and go straight on to the deploy: building them takes a
+	// few minutes, and the Cloud Run build takes about as long, so the two run in
+	// the same time. `finishIndexes` looks at what is left once the deploy is done.
+	console.log(`\nRequesting the Firestore indexes… (__name__ descending in ${input.database})`);
 	const indexes = await ensureIndexes({
 		project: input.project,
 		database: input.database,
 		token: await accessToken(ctx),
+		log: (line) => console.log(line),
+		waitMs: 0
+	});
+	if (indexes.created.length > 0) {
+		console.log(`  ${indexes.created.length} new indexes — building while the Cloud Run build runs`);
+	}
+	if (indexes.kept.length > 0) console.log(`  ${indexes.kept.length} indexes already present — skipped`);
+	reportIndexFailures({ project: input.project, database: input.database, failed: indexes.failed });
+	return indexes;
+}
+
+/** Which indexes could not be made, and where to make them by hand. */
+function reportIndexFailures(input: {
+	project: string;
+	database: string;
+	failed: { collection: string; reason: string }[];
+}): void {
+	if (input.failed.length === 0) return;
+	console.log("  Indexes that could not be created:");
+	for (const { collection, reason } of input.failed) console.log(`    - ${collection}: ${reason}`);
+	console.log("  Without them, newest-first reads fail with 400. You can create them in the console:");
+	console.log(`    https://console.cloud.google.com/firestore/databases/${input.database}/indexes?project=${input.project}`);
+	console.log("  (Needed role: Cloud Datastore Index Admin roles/datastore.indexAdmin, or Editor)");
+}
+
+/**
+ * Check the indexes whose build overlapped the deploy. `prepareProject` only
+ * asked for them; the Cloud Run build took about as long as they need, so most
+ * are `READY` by now. Whatever is not is waited for — an index that is there
+ * but still building is not "done" — and a failure is reported with the console
+ * link, as before.
+ */
+async function finishIndexes(ctx: TargetContext, input: { project: string; database: string } & IndexResult): Promise<void> {
+	if (input.pending.length === 0) {
+		reportIndexFailures(input);
+		return;
+	}
+	console.log(`\nChecking the ${input.pending.length} indexes the deploy left building…`);
+	const checked = await ensureIndexes({
+		project: input.project,
+		database: input.database,
+		token: await accessToken(ctx),
+		collections: input.pending,
+		// Already asked for: wait for the ones that are not `READY`, do not skip them.
+		waitForReady: true,
 		log: (line) => console.log(line)
 	});
-	if (indexes.created.length > 0) console.log(`  ${indexes.created.length} new indexes`);
-	if (indexes.kept.length > 0) console.log(`  ${indexes.kept.length} indexes already present — skipped`);
-	if (indexes.pending.length > 0) {
+	if (checked.kept.length > 0) console.log(`  ${checked.kept.length} indexes READY`);
+	if (checked.pending.length > 0) {
 		console.log(
-			`  Still building: ${indexes.pending.join(", ")} — usually a few minutes.\n` +
-				"  The deploy continues while they build. Until then, newest-first reads can fail with 400."
+			`  Still building: ${checked.pending.join(", ")} — usually a few minutes.\n` +
+				"  The agent is deployed either way. Until they are READY, newest-first reads in those collections can fail with 400."
 		);
 	}
-	if (indexes.failed.length > 0) {
-		console.log("  Indexes that could not be created:");
-		for (const { collection, reason } of indexes.failed) console.log(`    - ${collection}: ${reason}`);
-		console.log("  Without them, newest-first reads fail with 400. You can create them in the console:");
-		console.log(`    https://console.cloud.google.com/firestore/databases/${input.database}/indexes?project=${input.project}`);
-		console.log("  (Needed role: Cloud Datastore Index Admin roles/datastore.indexAdmin, or Editor)");
-	}
-	return indexes;
+	reportIndexFailures({ project: input.project, database: input.database, failed: [...input.failed, ...checked.failed] });
 }
 
 /** `gcloud run deploy` from a staged source tree. The env file is written outside it under mode 0600. */
@@ -336,7 +378,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log("  - Runtime: 1 Cloud Run instance (max-instances=1) · 3600 s request timeout · 512Mi memory");
 	console.log(`  - Storage: Firestore database ${database} (${region}, FIRESTORE_NATIVE) — documents at the database root`);
 	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's <name>-db");
-	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · wait until READY)`);
+	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · asked for before the deploy, READY checked after it)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
 	console.log(`  - Default model: ${model}`);
 	console.log(
@@ -386,8 +428,9 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		console.log("Issued a Gemini key in the same project and injected it (never printed).");
 	}
 
-	await prepareProject(ctx, { project, region, database });
+	const prepared = await prepareProject(ctx, { project, region, database });
 	const url = await runDeploy(ctx, { project, region, model, prompt, token, geminiKey, withEnv: true });
+	await finishIndexes(ctx, { project, database, ...prepared });
 
 	console.log(`\nDeployed: ${ctx.name}`);
 	console.log(`  - URL: ${url}`);

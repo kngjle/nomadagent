@@ -158,12 +158,19 @@ const CREATE_INDEX_BODY = { queryScope: "COLLECTION", fields: INDEX_FIELDS };
  * (a 409 `ALREADY_EXISTS` counts as there), wait for what was just made to be
  * `READY` (up to `waitMs`), and report rather than throw, so the caller decides
  * what to say.
+ *
+ * `waitMs: 0` only sends the create requests and returns at once: the caller
+ * has other work to do while the indexes build and comes back to them later
+ * with `collections: pending` and `waitForReady: true`, which waits for an
+ * index that is there but not `READY` instead of counting it as present.
  */
 export async function ensureIndexes(input: {
 	project: string;
 	database: string;
 	token: string;
 	collections?: readonly string[];
+	/** Wait for an index that is already there but not `READY` (a later pass over `pending`). */
+	waitForReady?: boolean;
 	base?: string;
 	log?: (line: string) => void;
 	request?: (input: { method: string; url: string; token: string; body?: unknown }) => Promise<RestResponse>;
@@ -184,6 +191,8 @@ export async function ensureIndexes(input: {
 	const created: string[] = [];
 	const kept: string[] = [];
 	const failed: { collection: string; reason: string }[] = [];
+	/** Indexes that are not `READY` yet — what the wait below looks at. */
+	const pending = new Set<string>();
 
 	for (const collection of collections) {
 		const url = urlOf(collection);
@@ -196,8 +205,15 @@ export async function ensureIndexes(input: {
 		const indexes = (Array.isArray(listed.body.indexes) ? listed.body.indexes : []).filter((index) =>
 			isCollectionIndex(index, collection)
 		);
-		if (indexes.some((index) => isDescendingNameIndex(index))) {
-			kept.push(collection);
+		const present = indexes.find((index) => isDescendingNameIndex(index)) as { state?: unknown } | undefined;
+		if (present !== undefined) {
+			if (input.waitForReady !== true || present.state === "READY") {
+				kept.push(collection);
+				continue;
+			}
+			// Asked for earlier (by a pass that did not wait) and still building.
+			pending.add(collection);
+			log(`  - ${collection}: there, not READY yet — waiting`);
 			continue;
 		}
 
@@ -212,14 +228,15 @@ export async function ensureIndexes(input: {
 			continue;
 		}
 		created.push(collection);
-		log(`  - ${collection}: created — waiting for READY`);
+		pending.add(collection);
+		log(`  - ${collection}: created${waitMs === 0 ? "" : " — waiting for READY"}`);
 	}
 
-	const pending = new Set(created);
-	if (pending.size > 0) {
+	if (pending.size > 0 && waitMs > 0) {
 		const deadline = Date.now() + waitMs;
+		// Look before sleeping: a later pass over `pending` usually finds them READY
+		// already, and sleeping a full interval to learn that is pure delay.
 		while (pending.size > 0 && Date.now() < deadline) {
-			await sleep(intervalMs);
 			for (const collection of [...pending]) {
 				const listed = await request({ method: "GET", url: urlOf(collection), token: input.token });
 				const index = (Array.isArray(listed.body.indexes) ? listed.body.indexes : [])
@@ -230,6 +247,8 @@ export async function ensureIndexes(input: {
 					log(`  - ${collection}: READY`);
 				}
 			}
+			if (pending.size === 0) break;
+			await sleep(intervalMs);
 		}
 	}
 
