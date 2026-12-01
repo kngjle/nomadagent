@@ -7,7 +7,6 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	createRegistry,
 	Harness,
@@ -33,7 +32,10 @@ import {
 } from "../agent/core.ts";
 import type { AgentRun } from "../agent/agui.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
-import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
+import type { ModelInfo } from "../agent/models.ts";
+import { configuredProviders } from "../agent/models.ts";
+import { keyedProvider } from "../agent/providers.ts";
+import { ModelCatalog, type AuthContext } from "../agent/registry.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
 import { CORS, handle, type AgentApi, type ThreadInfo } from "../agent/routes.ts";
 
@@ -50,14 +52,20 @@ export interface Env {
 	AUTH_TOKEN?: string;
 	/** The name the chat page shows, set per deployment. */
 	AGENT_NAME?: string;
-	/** The model a new session starts on, one of `WORKERS_AI_MODELS`' ids. */
+	/** The model a new session starts on, one of `GET /models`' ids (a custom id works too). */
 	DEFAULT_MODEL?: string;
 	/** The agent's own instructions, written as pi's `agent.instructions`. */
 	SYSTEM_PROMPT?: string;
+	/**
+	 * Provider keys, put on the Worker as secrets by `ownagent create` and
+	 * `ownagent upgrade`. Workers AI needs none; each key there adds that
+	 * provider's models to `GET /models`, and any of them can answer a turn.
+	 */
+	GEMINI_API_KEY?: string;
+	OPENAI_API_KEY?: string;
+	ANTHROPIC_API_KEY?: string;
+	OPENROUTER_API_KEY?: string;
 }
-
-/** The models a session can switch to; every id is on the `cloudflare` provider's list. */
-const MODELS: readonly ModelInfo[] = WORKERS_AI_MODELS;
 
 /**
  * The name of the one Durable Object that hosts the agent. Every request goes
@@ -72,6 +80,7 @@ const INSTANCE = "agent";
  * snapshot's records nest deeply enough to exhaust the compiler there.
  */
 interface AgentRpc {
+	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
 	listThreads(): Promise<ThreadInfo[]>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
@@ -112,10 +121,9 @@ export default {
  */
 function workerApi(env: Env): AgentApi {
 	return {
-		modelList: () => {
-			const model = defaultModelFor(env.DEFAULT_MODEL, MODELS);
-			return { default: model.id, models: MODELS };
-		},
+		// Read from the object, not recomputed here: a custom `DEFAULT_MODEL` is part
+		// of the list, and only the object knows which providers it registered.
+		modelList: () => agentFor(env).modelList(),
 		listThreads: () => agentFor(env).listThreads(),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
@@ -143,16 +151,24 @@ export class Agent extends DurableObject<Env> {
 	ai = createAI({ binding: this.env.AI });
 	// One registry per object: pi keeps every Harness subscribed to it until close.
 	registry = createRegistry();
-	/** The model a new session starts on: this deployment's `DEFAULT_MODEL`, else the built-in one. */
-	defaultModel = this.ai(defaultModelFor(this.env.DEFAULT_MODEL, MODELS).id);
-
 	/**
-	 * The models a session can switch to, built once per object: `PiHarness`
-	 * stores a session's model as provider and id and resolves it against the
-	 * `Models` registry the factory opens pi with, so every id here is one that
-	 * registry lists.
+	 * Workers AI (through the `AI` binding) plus every provider a key was set
+	 * for: one registry, so a session's model — provider and id — resolves on
+	 * every turn and a conversation may move between providers.
 	 */
-	switchable = new Map(MODELS.map((model) => [model.id, this.ai(model.id)] as const));
+	catalog = new ModelCatalog(
+		configuredProviders(this.bindings(), ["cloudflare-workers-ai"]).map((id) => ({
+			id,
+			provider: id === "cloudflare-workers-ai" ? this.ai.provider : keyedProvider(id)
+		})),
+		{
+			authContext: this.authContext(),
+			...(this.env.DEFAULT_MODEL === undefined ? {} : { defaultModel: this.env.DEFAULT_MODEL })
+		}
+	);
+
+	/** The model a new session starts on: this deployment's `DEFAULT_MODEL`, else the first offered. */
+	defaultModel = this.catalog.defaultModel;
 
 	/** pi's storage over this object's SQLite, kept so a snapshot can read it. */
 	storage: Storage | undefined;
@@ -160,9 +176,7 @@ export class Agent extends DurableObject<Env> {
 	harness = new PiHarness({
 		harness: ({ storage, context, onWake }) => {
 			this.storage = storage as unknown as Storage;
-			const models = createModels();
-			models.setProvider(this.ai.provider);
-			return Harness.open(storage, { models, registry: this.registry, onWake }, context);
+			return Harness.open(storage, { models: this.catalog.registry, registry: this.registry, onWake }, context);
 		},
 		defaults: { model: this.defaultModel }
 	});
@@ -179,8 +193,8 @@ export class Agent extends DurableObject<Env> {
 	agent = new CoreAgent({
 		sessions: new HarnessSessions(this.harness),
 		threads: this.threads,
-		models: MODELS,
-		switchable: this.switchable,
+		models: this.catalog.models,
+		resolveModel: (value) => this.catalog.resolve(value),
 		defaultModel: this.defaultModel,
 		systemPrompt: this.env.SYSTEM_PROMPT ?? ""
 	});
@@ -252,9 +266,36 @@ export class Agent extends DurableObject<Env> {
 		return this.mcp.refresh(id);
 	}
 
+	/** `GET /models`: the models this deployment offers, and the one it starts on. */
+	modelList(): { default: string; models: readonly ModelInfo[] } {
+		return this.agent.modelList();
+	}
+
 	/** `GET /threads`: the newest conversations. */
 	async listThreads(): Promise<ThreadInfo[]> {
 		return this.agent.listThreads();
+	}
+
+	/**
+	 * This object's bindings as the env vars the providers read a key from: a
+	 * Worker's `vars` and secrets both arrive as string bindings here, while
+	 * pi-ai's default context reads `process.env`, which workerd does not fill.
+	 */
+	private bindings(): Record<string, string | undefined> {
+		const values: Record<string, string | undefined> = {};
+		for (const [name, value] of Object.entries(this.env as unknown as Record<string, unknown>)) {
+			if (typeof value === "string") values[name] = value;
+		}
+		return values;
+	}
+
+	/** The bindings above as the auth context pi-ai resolves a provider key through. */
+	private authContext(): AuthContext {
+		const bindings = this.bindings();
+		return {
+			env: async (name) => bindings[name],
+			fileExists: async () => false
+		};
 	}
 
 	/**

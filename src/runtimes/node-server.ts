@@ -21,9 +21,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import type { Api, Model, Provider } from "@earendil-works/pi-ai";
-import { createModels } from "@earendil-works/pi-ai/models";
-import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai/utils/text";
 import {
 	createRegistry,
@@ -49,7 +47,9 @@ import {
 	type SessionSummary
 } from "../agent/core.ts";
 import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
-import { GEMINI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
+import { KEYED_PROVIDERS, configuredProviders, type ProviderId } from "../agent/models.ts";
+import { keyedProvider, isKeyedProvider } from "../agent/providers.ts";
+import { ModelCatalog } from "../agent/registry.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
 import { CORS, handle, type AgentApi, type OwnershipApi } from "../agent/routes.ts";
 import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
@@ -98,11 +98,9 @@ export async function openSqliteRuntime(dataDir: string): Promise<Runtime> {
 export interface AgentServerOptions {
 	/** Where the agent keeps its conversations. */
 	runtime: Runtime;
-	/** The provider the models run on (Gemini, Workers AI via a local shim, …). */
-	provider: Provider;
-	/** The models this deployment offers, in picker order. */
-	models: readonly ModelInfo[];
-	/** `DEFAULT_MODEL`: the model a new session starts on. Unknown keeps `models[0]`. */
+	/** The providers this deployment holds a key for; every one is registered. */
+	providers: readonly ProviderId[];
+	/** `DEFAULT_MODEL`: the model a new session starts on. Unknown keeps the first offered one. */
 	defaultModel?: string;
 	/** The agent's own instructions; `""` keeps pi's prompt. */
 	systemPrompt: string;
@@ -129,19 +127,17 @@ export interface AgentServer {
  * is open, or throws if it cannot listen.
  */
 export async function startAgentServer(options: AgentServerOptions): Promise<AgentServer> {
-	const models = createModels();
-	models.setProvider(options.provider);
-
-	const model = (id: string): Model<Api> => {
-		const found = models.getModel(options.provider.id, id);
-		if (found === undefined) throw new Error(`${options.provider.id} has no model ${id}.`);
-		return found;
-	};
-	const defaultModel = model(defaultModelFor(options.defaultModel, options.models).id);
-	const switchable = new Map(options.models.map((entry) => [entry.id, model(entry.id)] as const));
+	// One registry for every keyed provider: a session stores its model as
+	// provider and id, so each turn resolves it here and a conversation may move
+	// from Gemini to GPT to Claude between turns.
+	const catalog = new ModelCatalog(
+		options.providers.filter(isKeyedProvider).map((id) => ({ id, provider: keyedProvider(id) })),
+		options.defaultModel === undefined ? {} : { defaultModel: options.defaultModel }
+	);
+	const defaultModel = catalog.defaultModel;
 
 	const registry = createRegistry();
-	const harness = await Harness.open(options.runtime.storage, { models, registry }, BACKGROUND_CONTEXT);
+	const harness = await Harness.open(options.runtime.storage, { models: catalog.registry, registry }, BACKGROUND_CONTEXT);
 	// Work the last process left — a run cut off by a restart — continues now.
 	harness.resume();
 
@@ -154,13 +150,13 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 			model: { provider: defaultModel.provider, modelId: defaultModel.id }
 		}),
 		threads: options.runtime.threads,
-		models: options.models,
-		switchable,
+		models: catalog.models,
+		resolveModel: (value) => catalog.resolve(value),
 		defaultModel,
 		systemPrompt: options.systemPrompt
 	});
 
-	const api = nodeApi(agent, mcp, options.models, defaultModel.id);
+	const api = nodeApi(agent, mcp, catalog);
 	const ownership: OwnershipApi = {
 		export: () =>
 			exportSnapshot(options.runtime, {
@@ -181,7 +177,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 
 	console.log(`OwnAgent (Node ${process.versions.node})`);
 	console.log(`  url:     http://${options.host}:${options.port}`);
-	console.log(`  model:   ${defaultModel.id} (${options.models.map((entry) => entry.id).join(", ")})`);
+	console.log(`  model:   ${defaultModel.id} (default) — ${catalog.models.length} models from ${options.providers.join(", ")}`);
 	console.log(`  storage: ${options.storageLabel}`);
 	console.log(
 		options.authToken === ""
@@ -236,9 +232,9 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 }
 
 /** The routes' view of the agent, over one `Agent` in this process. */
-function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultModel: string): AgentApi {
+function nodeApi(agent: Agent, mcp: Mcp, catalog: ModelCatalog): AgentApi {
 	return {
-		modelList: () => ({ default: defaultModel, models }),
+		modelList: () => Promise.resolve(catalog.modelList()),
 		listThreads: () => agent.listThreads(),
 		mcpState: () => Promise.resolve(mcp.state()),
 		addMcp: (input) => mcp.add(input),
@@ -598,12 +594,20 @@ function storageBackend(): StorageBackend {
 }
 
 async function main(): Promise<void> {
-	const key = (process.env.GEMINI_API_KEY ?? "").trim();
-	if (key === "") {
+	// Every provider with a key is registered: the agent may then switch model —
+	// and provider — per conversation and per turn.
+	const providers = configuredProviders(process.env);
+	if (providers.length === 0) {
+		const lines = KEYED_PROVIDERS.map(
+			(provider) => `    ${provider.env.padEnd(18)} ${provider.label.padEnd(11)} ${provider.keyUrl}`
+		);
 		console.error(
-			"\nGEMINI_API_KEY is not set.\n" +
-				"  Create a free key at Google AI Studio (https://aistudio.google.com/apikey),\n" +
-				"  then start with GEMINI_API_KEY=... or let `ownagent create` set it."
+			"\nNo provider API key is set, so there is no model to answer with.\n" +
+				"  Set at least one of these and start again:\n" +
+				`${lines.join("\n")}\n` +
+				"  Any other provider key can be added later — every configured one is registered at once,\n" +
+				"  and a conversation can switch between them by model.\n" +
+				"  (A Cloudflare Worker needs none: `ownagent create <name> --target cf` runs Workers AI.)"
 		);
 		process.exit(1);
 	}
@@ -625,8 +629,7 @@ async function main(): Promise<void> {
 
 	const server = await startAgentServer({
 		runtime,
-		provider: googleProvider(),
-		models: GEMINI_MODELS,
+		providers,
 		defaultModel: process.env.DEFAULT_MODEL,
 		systemPrompt: systemPromptText(),
 		authToken: process.env.AUTH_TOKEN?.trim() ?? "",
