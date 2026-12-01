@@ -10,8 +10,8 @@
  * the environment file are copied, the process starts there, and the health
  * check runs there.
  */
-import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
@@ -103,13 +103,39 @@ async function envOf(ctx: TargetContext, dir: string): Promise<string> {
 	return got.code === 0 ? got.output : "";
 }
 
-/** Wait for `GET /health` on a URL; `check` does the asking, so a remote one can run over SSH. */
-async function waitForHealth(check: () => Promise<boolean>): Promise<boolean> {
-	for (let attempt = 0; attempt < 20; attempt++) {
-		if (await check()) return true;
-		await new Promise((settle) => setTimeout(settle, 500));
-	}
-	return false;
+/** Whether a TCP connect to `127.0.0.1:port` is answered: another process already listens there. */
+function inUseHere(port: number): Promise<boolean> {
+	return new Promise((settle) => {
+		const socket = createConnection({ host: "127.0.0.1", port });
+		let answered = false;
+		const answer = (open: boolean): void => {
+			if (answered) return;
+			answered = true;
+			socket.destroy();
+			settle(open);
+		};
+		socket.on("connect", () => answer(true));
+		socket.on("error", () => answer(false));
+		socket.setTimeout(1000, () => answer(false));
+	});
+}
+
+/** Whether `port` on the `--host` machine is taken: a listening socket there, as `ss`/`netstat` lists it. */
+async function inUseRemote(ctx: TargetContext, host: string, port: number): Promise<boolean> {
+	const probe = `{ ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null; } | grep -qE "[:.]${port}[[:space:]]"`;
+	const got = await ctx.capture("ssh", [host, probe], `ssh ${host} ss -ltn`);
+	return got.code === 0;
+}
+
+/**
+ * Whether `port` is already taken: on this machine, or on the `--host` machine.
+ * `create` asks this before it writes anything, so a deploy does not land in a
+ * directory that can never serve.
+ */
+async function portInUse(ctx: TargetContext, port: number): Promise<boolean> {
+	const host = hostOf(ctx);
+	if (host === "") return inUseHere(port);
+	return inUseRemote(ctx, host, port);
 }
 
 /** Start the process in a directory and write its pid: the same command locally and over SSH. */
@@ -177,6 +203,92 @@ async function shellOn(ctx: TargetContext, shown: string): Promise<{ code: numbe
 	const line = startCommand(agentDir(ctx));
 	if (host === "") return ctx.run("bash", ["-c", line], shown);
 	return ctx.run("ssh", [host, line], `ssh ${host} ${shown}`);
+}
+
+/**
+ * Whether `pid` is a running process. A process that exited but was never reaped
+ * (`Z`) is not running: a machine whose init does not reap would otherwise see
+ * its own crashed agent as alive.
+ */
+function stillRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+	} catch {
+		return false;
+	}
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return !stat.slice(stat.lastIndexOf(")") + 1).trim().startsWith("Z");
+	} catch {
+		// No `/proc` (macOS): the signal was answered, so it is running.
+		return true;
+	}
+}
+
+/** The pid in `dir/pid`, while that process is still there; `null` when it is gone or was never written. */
+async function runningPid(ctx: TargetContext, dir: string): Promise<number | null> {
+	const host = hostOf(ctx);
+	if (host === "") {
+		const path = join(dir, "pid");
+		if (!existsSync(path)) return null;
+		const pid = Number(readFileSync(path, "utf8").trim());
+		if (!Number.isInteger(pid) || pid <= 0) return null;
+		return stillRunning(pid) ? pid : null;
+	}
+	const got = await ctx.capture(
+		"ssh",
+		[host, `pid=$(cat ${quote(join(dir, "pid"))} 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"`],
+		`ssh ${host} cat ${dir}/pid`
+	);
+	if (got.code !== 0) return null;
+	const pid = Number(got.output.trim());
+	return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/** The last lines of the agent's `ownagent.log` (as much as a failure message shows). */
+async function logTail(ctx: TargetContext, dir: string): Promise<string> {
+	const host = hostOf(ctx);
+	let text = "";
+	if (host === "") {
+		const path = join(dir, "ownagent.log");
+		if (existsSync(path)) text = readFileSync(path, "utf8");
+	} else {
+		const got = await ctx.capture(
+			"ssh",
+			[host, `tail -n 10 ${quote(join(dir, "ownagent.log"))} 2>/dev/null`],
+			`ssh ${host} tail -n 10 ${dir}/ownagent.log`
+		);
+		if (got.code === 0) text = got.output;
+	}
+	return text
+		.trimEnd()
+		.split("\n")
+		.filter((line) => line.trim() !== "")
+		.slice(-10)
+		.join("\n");
+}
+
+/** What came of starting the process: serving, gone, or still coming up without an answer. */
+type StartState = "up" | "down" | "slow";
+
+/**
+ * Wait until the process this run started answers `GET /health`, watching its pid
+ * at the same time. Another server on the same port answers `/health` just as
+ * happily, so a pid that died on its way up — a port it could not take, a key it
+ * could not use — ends the wait instead of passing it.
+ */
+async function waitForStart(ctx: TargetContext, dir: string, port: number): Promise<StartState> {
+	for (let attempt = 0; attempt < 20; attempt++) {
+		if ((await runningPid(ctx, dir)) === null) return "down";
+		if (await healthy(ctx, port)) {
+			// Something answered, but only the pid says whether it is this agent: a
+			// process that cannot take the port is still alive for a moment while it dies.
+			await new Promise((settle) => setTimeout(settle, 300));
+			return (await runningPid(ctx, dir)) === null ? "down" : "up";
+		}
+		await new Promise((settle) => setTimeout(settle, 500));
+	}
+	return (await runningPid(ctx, dir)) === null ? "down" : "slow";
 }
 
 /** Ask the process for `/health`: on this machine with fetch, on a remote one over SSH. */
@@ -255,6 +367,17 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
 	}
 
+	// A port another process already holds would leave a written directory that
+	// can never serve, and that process' `/health` would answer for it. So a new
+	// deployment asks before it writes `agent.env` and `data/`.
+	if (!keepToken && (await portInUse(ctx, port))) {
+		ctx.fail(
+			`Port ${port} is already in use. Stop the other process or pass --port <port>.\n` +
+				"  Nothing was written and no process was started.\n" +
+				`  To see what holds it: ${host === "" ? `lsof -nP -iTCP:${port} -sTCP:LISTEN` : `ssh ${host} ss -ltnp`}`
+		);
+	}
+
 	if (given.token === "" && !keepToken) {
 		// A server on the owner's own machine is reachable to whoever it is opened
 		// to; without a token the API is open, so say so rather than lock it silently.
@@ -268,10 +391,27 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 
 	const started = await shellOn(ctx, `cd ${dir} && nohup node node-server.mjs >> ownagent.log 2>&1 & echo $! > pid`);
 	if (started.code !== 0) ctx.fail("Could not start the agent. Check the output above.");
-	const up = await waitForHealth(() => healthy(ctx, port));
+	const state = await waitForStart(ctx, dir, port);
+	if (state === "down") {
+		// The process this run started is gone, so a `/health` that answered on the
+		// port belongs to someone else and says nothing about this agent.
+		const tail = await logTail(ctx, dir);
+		const conflict = tail.includes("EADDRINUSE");
+		ctx.fail(
+			`The agent ${ctx.name} exited right after it started, so it is not running.\n` +
+				(conflict ? `  Port ${port} was already in use (EADDRINUSE). Stop the other process or pass --port <port>.\n` : "") +
+				(tail === ""
+					? `  Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -n 10 ${dir}/ownagent.log`} (empty)\n`
+					: `  Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -n 10 ${dir}/ownagent.log`} (last lines):\n${tail
+							.split("\n")
+							.map((line) => `    ${line}`)
+							.join("\n")}\n`) +
+				`  What holds the port: ${host === "" ? `lsof -nP -iTCP:${port} -sTCP:LISTEN` : `ssh ${host} ss -ltnp`}`
+		);
+	}
 	console.log(`\n${keepToken ? "Upgraded" : "Deployed"}: ${ctx.name}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
-	console.log(`  - Check: ${up ? "GET /health responded" : "no response yet — check ownagent.log"}`);
+	console.log(`  - Check: ${state === "up" ? "GET /health responded" : "no response yet — check ownagent.log"}`);
 	console.log(`  - Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -f ${dir}/ownagent.log`}`);
 	if (given.token !== "") console.log(`  - API: curl -H "Authorization: Bearer <token>" http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/threads`);
 	return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };

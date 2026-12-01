@@ -72,6 +72,13 @@ anything and prints the `ownagent upgrade <name> --target <target>` command, whi
 code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
 the old one is deleted first.
 
+The `server` target also keeps off a port another process already holds: the port is checked before
+`agent.env` and `data/` are written (over SSH too, with `--host`), so a deploy does not leave a
+directory that can never serve. And once it starts, the process it launched has to be the one that
+answers `GET /health`; a process that died on its way up (a port it could not take, a key it could
+not use) is reported with the last lines of `ownagent.log` rather than passing on another server's
+answer.
+
 ### Examples
 
 ```bash

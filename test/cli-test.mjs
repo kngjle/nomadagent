@@ -8,9 +8,12 @@
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
+//  - server 는 포트가 이미 쓰이면 파일을 쓰기 전에 멈추고, 시작 직후 방금 띄운 pid 가 죽었으면
+//    다른 프로세스가 /health 에 답해도 배포 성공으로 넘기지 않는다.
 //  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -725,6 +728,8 @@ check(
 // server: upgrade 는 그대로 진행하되 기존 AUTH_TOKEN 을 지킨다.
 const realFetch = globalThis.fetch;
 globalThis.fetch = async () => ({ ok: true });
+// startCommand 가 하는 일처럼 pid 를 적어 둔다: 방금 띄운 프로세스가 살아 있어야 성공이다.
+writeFileSync(join(dupDir, "pid"), `${process.pid}\n`);
 const allowedServer = recordingCtx("dupbot", { dir: dupRoot }, () => ({ code: 0, output: "" }));
 const upgradeError = await errorOf(() => realServer.upgrade(allowedServer.ctx));
 globalThis.fetch = realFetch;
@@ -737,6 +742,92 @@ check(
 	JSON.stringify(allowedServer.ran.map((entry) => entry.command))
 );
 rmSync(dupRoot, { recursive: true, force: true });
+
+// ── server: 포트 충돌을 파일을 쓰기 전에 막고, 시작 직후 죽은 프로세스를 성공으로 넘기지 않는다 (회귀) ──
+// 다른 프로세스가 /health 에 200 을 주는 포트로 새 에이전트를 띄우면, 새 프로세스는 EADDRINUSE 로
+// 죽었는데도 “/health 가 대답했다”는 이유로 배포가 성공한 것처럼 보였다(그 뒤 /_import 는 401).
+// 그래서 (1) create·move 목적지는 파일을 쓰기 전에 포트를 확인하고, (2) 시작 뒤에는 방금 띄운
+// pid 가 살아 있는지 본다.
+
+// (1) 로컬에서 포트가 이미 쓰이고 있으면 아무것도 쓰지 않는다.
+const busyHttp = createServer((_request, response) => {
+	response.writeHead(200, { "Content-Type": "application/json" });
+	response.end('{"ok":true}');
+});
+await new Promise((settle) => busyHttp.listen(0, "127.0.0.1", settle));
+const busyPort = busyHttp.address().port;
+const busyRoot = mkdtempSync(join(tmpdir(), "ownagent-busy-"));
+const busyCtx = recordingCtx("busybot", { dir: busyRoot }, () => ({ code: 1, output: "" }));
+busyCtx.ctx.portOf = () => busyPort;
+const busyError = await errorOf(() => realServer.deploy(busyCtx.ctx));
+await new Promise((settle) => busyHttp.close(settle));
+check(
+	"server create 는 포트가 이미 쓰이면 멈춘다",
+	busyError !== null && busyError.message.includes(`Port ${busyPort} is already in use`) && busyError.message.includes("--port"),
+	String(busyError?.message)
+);
+check("포트 충돌이면 파일을 쓰지 않는다 (agent.env·data·디렉터리)", !existsSync(join(busyRoot, "agents")), join(busyRoot, "agents"));
+check("포트 충돌이면 프로세스를 띄우지 않는다", busyCtx.ran.length === 0, JSON.stringify(busyCtx.ran.map((entry) => entry.command)));
+rmSync(busyRoot, { recursive: true, force: true });
+
+// (2) 방금 띄운 pid 가 이미 죽었으면, 그 포트에서 대답하는 다른 프로세스의 /health 에 속지 않는다.
+const dead = spawnSync(process.execPath, ["-e", ""]);
+const ghostRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const ghostDir = join(ghostRoot, "agents", "ghostbot");
+const ghostCtx = recordingCtx("ghostbot", { dir: ghostRoot }, () => ({ code: 1, output: "" }));
+ghostCtx.ctx.portOf = () => 8787;
+ghostCtx.ctx.run = async (command, args, shown) => {
+	// startCommand 가 하는 일: pid 를 적는다. 다만 그 프로세스는 곧바로 죽는다.
+	mkdirSync(ghostDir, { recursive: true });
+	writeFileSync(join(ghostDir, "pid"), `${dead.pid}\n`);
+	writeFileSync(join(ghostDir, "ownagent.log"), "Error: listen EADDRINUSE: address already in use 0.0.0.0:8787\n");
+	ghostCtx.ran.push({ command, args, shown });
+	return { code: 0, output: "" };
+};
+const ghostFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ ok: true }); // 8787 에서 다른 프로세스가 /health 에 답한다
+const ghostError = await errorOf(() => realServer.deploy(ghostCtx.ctx));
+globalThis.fetch = ghostFetch;
+check(
+	"server 는 시작 직후 죽은 프로세스를 배포 성공으로 넘기지 않는다",
+	ghostError !== null && ghostError.message.includes("not running"),
+	String(ghostError?.message)
+);
+check(
+	"그 실패가 EADDRINUSE 와 --port 를 알려 준다",
+	ghostError !== null && ghostError.message.includes("EADDRINUSE") && ghostError.message.includes("--port"),
+	String(ghostError?.message)
+);
+check(
+	"그 실패가 ownagent.log 마지막 줄을 보여 준다",
+	ghostError !== null && ghostError.message.includes("listen EADDRINUSE: address already in use 0.0.0.0:8787"),
+	String(ghostError?.message)
+);
+rmSync(ghostRoot, { recursive: true, force: true });
+
+// (3) --host 면 SSH 로 그 머신의 포트를 본다.
+const remoteRoot = mkdtempSync(join(tmpdir(), "ownagent-remotebusy-"));
+let remoteProbe = null;
+const remoteCtx = recordingCtx("remotebot", { dir: remoteRoot, host: "me@box" }, (command, args, shown) => {
+	if (String(shown).includes("ss -ltn")) {
+		remoteProbe = args;
+		return { code: 0, output: "" }; // 그 포트를 듣는 소켓이 있다
+	}
+	return { code: 1, output: "" }; // agent.env·pid 는 없다
+});
+remoteCtx.ctx.portOf = () => 8787;
+const remoteError = await errorOf(() => realServer.deploy(remoteCtx.ctx));
+check(
+	"server --host 는 SSH 로 포트 점유를 확인한다 (ss, 그 포트)",
+	remoteProbe !== null && String(remoteProbe[1] ?? "").includes("ss -ltn") && String(remoteProbe[1] ?? "").includes("8787"),
+	JSON.stringify(remoteProbe)
+);
+check(
+	"server --host 도 포트 충돌이면 파일을 쓰기 전에 멈춘다",
+	remoteError !== null && remoteError.message.includes("Port 8787 is already in use") && remoteCtx.ran.length === 0,
+	String(remoteError?.message)
+);
+rmSync(remoteRoot, { recursive: true, force: true });
 
 // cf: deployments list 가 0 이면 배포·시크릿 설정을 하지 않는다.
 const blockedCf = recordingCtx("dupbot", {}, () => ({ code: 0, output: "" }));
