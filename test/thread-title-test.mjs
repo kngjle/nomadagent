@@ -284,7 +284,8 @@ class FakeFirestore {
 			const held = this.docs.get(write.path);
 			if (write.create && held !== undefined) throw new FirestoreError(409, `${write.path} already exists`);
 			if (write.precondition?.updateTime !== undefined && held?.updateTime !== write.precondition.updateTime) {
-				throw new FirestoreError(409, `${write.path} changed`);
+				// 실서버는 읽은 판이 바뀌면 400 FAILED_PRECONDITION("the stored version … does not match")로 거절한다.
+				throw new FirestoreError(400, `the stored version does not match the required base version`);
 			}
 			// updateMask 가 있으면 그 필드만 바꾼다 — 덮어쓰기(마스크 없음)만 문서를 갈아 끼운다.
 			const fields = write.updateMask === undefined ? { ...write.fields } : { ...(held?.fields ?? {}), ...write.fields };
@@ -363,6 +364,23 @@ check("Firestore: 첫 제목은 지킨다", firestore.docs.get("aguiThreads/7")?
 await store.saveTitle("8", "제목만 있는 스레드");
 const listed = await store.list();
 const listQuery = firestore.queries.filter((spec) => spec.collection === "aguiThreads").at(-1);
+// 읽은 뒤 다른 쪽이 먼저 써서 판이 바뀌면(400 FAILED_PRECONDITION) 조용히 넘긴다.
+class RacingFirestore extends FakeFirestore {
+	async get(relative) {
+		const document = await super.get(relative);
+		// 제목이 아직 없다고 본 그 순간, 다른 쪽이 먼저 쓴 것으로 둔다.
+		return document === undefined ? undefined : { ...document, fields: {}, updateTime: "stale" };
+	}
+}
+const racing = new RacingFirestore();
+await new FirestoreThreads(racing).saveTitle("9", "먼저 쓴 제목");
+await new FirestoreThreads(racing).saveTitle("9", "늦은 제목");
+check(
+	"Firestore: 판이 바뀌면 늦은 제목은 조용히 버린다",
+	racing.docs.get("aguiThreads/9")?.fields.title === "먼저 쓴 제목",
+	JSON.stringify(racing.docs.get("aguiThreads/9")?.fields)
+);
+
 check("Firestore: list() 는 이어진 스레드만 준다", JSON.stringify(listed) === '["7"]', JSON.stringify(listed));
 check(
 	"Firestore: list() 질의는 state 를 빼고 고른다",

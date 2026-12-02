@@ -68,7 +68,7 @@ function fakeFirestore() {
 				if (relative === "") continue;
 				if (write.currentDocument?.exists === false && documents.has(relative)) return answer(409, {});
 				// `updateMask` 가 있으면 그 필드만 바꾼다(없던 문서면 그 필드만 가진 문서를 만든다).
-				const paths = write.update?.updateMask?.fieldPaths;
+				const paths = write.updateMask?.fieldPaths;
 				const fields =
 					Array.isArray(paths) && paths.length > 0
 						? { ...(documents.get(relative) ?? {}), ...write.update.fields }
@@ -294,12 +294,21 @@ try {
 	const maskedWrites = fake.calls
 		.filter((call) => call.path.endsWith(":commit"))
 		.flatMap((call) => call.body?.writes ?? [])
-		.filter((write) => typeof write.update?.name === "string" && write.update.name.includes("/aguiThreads/") && Array.isArray(write.update?.updateMask?.fieldPaths))
-		.map((write) => write.update.updateMask.fieldPaths.join(","));
+		.filter((write) => typeof write.update?.name === "string" && write.update.name.includes("/aguiThreads/") && Array.isArray(write.updateMask?.fieldPaths))
+		.map((write) => write.updateMask.fieldPaths.join(","));
 	check(
 		"스레드 쓰기는 updateMask 로 자기 필드만 쓴다",
 		["sessionId", "title", "state", "state", "title", "sessionId"].every((field) => maskedWrites.includes(field)),
 		JSON.stringify(maskedWrites)
+	);
+	const maskedWrite = fake.calls
+		.filter((call) => call.path.endsWith(":commit"))
+		.flatMap((call) => call.body?.writes ?? [])
+		.find((write) => write.updateMask !== undefined);
+	check(
+		"updateMask 는 update 옆에 붙는다 (Document 안이 아니다)",
+		maskedWrite !== undefined && maskedWrite.update?.updateMask === undefined && Array.isArray(maskedWrite.updateMask.fieldPaths),
+		JSON.stringify(maskedWrite)
 	);
 	check(
 		"제목은 state 를 내려받지 않고 읽는다",

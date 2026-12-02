@@ -323,7 +323,12 @@ interface RawDocument {
 type FsPrecondition = { exists?: boolean; updateTime?: string };
 
 type FsWrite =
-	| { update: { name: string; fields: FsFields; updateMask?: { fieldPaths: string[] } }; currentDocument?: FsPrecondition }
+	| {
+			update: { name: string; fields: FsFields };
+			/** 이 write 가 바꿀 필드 — `Write` 의 `updateMask`(update 옆)다. */
+			updateMask?: { fieldPaths: string[] };
+			currentDocument?: FsPrecondition;
+	  }
 	| { delete: string };
 
 /* ── 접속 ──────────────────────────────────────────────────────────────── */
@@ -487,11 +492,8 @@ export class FirestoreClient {
 	 */
 	patch(relative: string, fields: Record<string, unknown>, precondition?: FsPrecondition): FsWrite {
 		return {
-			update: {
-				name: this.full(relative),
-				fields: encodeFields(fields),
-				updateMask: { fieldPaths: Object.keys(fields) }
-			},
+			update: { name: this.full(relative), fields: encodeFields(fields) },
+			updateMask: { fieldPaths: Object.keys(fields) },
 			...(precondition === undefined ? {} : { currentDocument: precondition })
 		};
 	}
@@ -1885,7 +1887,7 @@ export class FirestoreThreads implements AgentThreads {
 			await this.client.commit([this.client.create(pathOf(threadId), { threadId, sessionId })]);
 			return;
 		} catch (error) {
-			if (!(error instanceof FirestoreError && error.status === 409)) throw error;
+			if (!isConflict(error)) throw error;
 		}
 		// 문서는 있는데 아직 세션이 없으면(`POST /_import` 가 상태를 먼저 썼다) 그 필드만 채운다.
 		const document = await this.client.get(pathOf(threadId), ["sessionId"]);
@@ -1893,7 +1895,7 @@ export class FirestoreThreads implements AgentThreads {
 		await this.client
 			.commit([this.client.patch(pathOf(threadId), { sessionId }, preconditionOf(document))])
 			.catch((error: unknown) => {
-				if (!(error instanceof FirestoreError && error.status === 409)) throw error;
+				if (!isConflict(error)) throw error;
 			});
 	}
 
@@ -1937,8 +1939,15 @@ export class FirestoreThreads implements AgentThreads {
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
-		// `state` 만 쓴다: 세션·제목 필드는 그대로 남는다.
-		await this.client.commit([this.client.patch(pathOf(threadId), { state: JSON.stringify(state) })]);
+		// `state` 만 쓴다: 세션·제목 필드는 그대로 남는다. 아직 문서가 없는 스레드
+		// (세션 id 로 온 실행의 첫 상태)면 그 필드만 가진 문서를 만든다.
+		const stored = JSON.stringify(state);
+		try {
+			await this.client.commit([this.client.patch(pathOf(threadId), { state: stored })]);
+		} catch (error) {
+			if (!(error instanceof FirestoreError && error.status === 404)) throw error;
+			await this.client.commit([this.client.create(pathOf(threadId), { threadId, state: stored })]);
+		}
 	}
 
 	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
@@ -1969,7 +1978,7 @@ export class FirestoreThreads implements AgentThreads {
 		try {
 			await this.client.commit([write]);
 		} catch (error) {
-			if (!(error instanceof FirestoreError && error.status === 409)) throw error;
+			if (!isConflict(error)) throw error;
 		}
 	}
 }
@@ -1979,7 +1988,15 @@ function pathOf(threadId: string): string {
 	return `aguiThreads/${keyOf(threadId)}`;
 }
 
-/** 이미 읽은 문서를 그대로 쓸 때의 선조건: 그 사이에 바뀌었으면 409 로 거절된다. */
+/**
+ * 먼저 쓴 쪽과 부딪혔다는 응답인지: 문서가 이미 있다는 `409`(ALREADY_EXISTS) 또는
+ * 읽은 판이 바뀌었다는 `400`(FAILED_PRECONDITION, "the stored version … does not match").
+ */
+function isConflict(error: unknown): boolean {
+	return error instanceof FirestoreError && (error.status === 409 || error.status === 400);
+}
+
+/** 이미 읽은 문서를 그대로 쓸 때의 선조건: 그 사이에 바뀌었으면 FAILED_PRECONDITION 으로 거절된다. */
 function preconditionOf(document: FsDocument): FsPrecondition {
 	return document.updateTime === undefined ? { exists: true } : { updateTime: document.updateTime };
 }
