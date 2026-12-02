@@ -54,6 +54,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
+| `ownagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
 | `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
@@ -71,6 +72,14 @@ platform and issues its own `AUTH_TOKEN`: that is the token printed at the end.
 anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
 code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
 the old one is deleted first.
+
+`list` asks each target where its own agents are, so it needs no local state: `cf` reads the
+account's Workers through the Cloudflare API and keeps the ones whose settings bind the `AGENT`
+Durable Object, `gcp` lists Cloud Run services and keeps the ones whose container uses an agent's
+Firestore database (`<name>-db`, or `agent-<name>`), and `server` reads `agents/<name>/agent.env`
+under `--dir` (default `~/.ownagent`), over SSH with `--host`. A target that cannot be read at all
+(no Wrangler login, no `gcloud`, an SSH host that is down) is one `skipped:` line and the other
+targets still answer — unless `--target` named that target, in which case the command fails.
 
 ### Examples
 
@@ -94,6 +103,11 @@ ownagent move mybot --from cf --to gcp
 
 # New code, same memory
 ownagent upgrade mybot --target cf
+
+# What is out there now — every target, or one of them
+ownagent list
+ownagent list --target gcp --project my-project
+ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # Gone, with its data
 ownagent delete mybot --target gcp --delete-data
@@ -224,7 +238,7 @@ src/
 │   ├── gcp-cloudrun.ts   Firestore runtime for Cloud Run
 │   └── firestore.ts      pi Storage on Firestore
 └── cli/
-    ├── index.ts          create · upgrade · move · delete
+    ├── index.ts          create · upgrade · list · move · delete
     ├── kit.ts            shared helpers and the target contract
     ├── targets/          cf.ts · gcp.ts · server.ts (the only platform-aware code)
     └── lib/              gcloud · Firestore Admin REST
