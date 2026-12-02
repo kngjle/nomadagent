@@ -92,6 +92,35 @@ function tokenOf(text: string): string {
 	return envValue(text, "AUTH_TOKEN");
 }
 
+/** The `PORT` an `agent.env` carried, or `fallback` when it has none that a port can be. */
+function portOfEnv(text: string, fallback: number): number {
+	const raw = envValue(text, "PORT");
+	if (!/^\d+$/.test(raw)) return fallback;
+	const port = Number(raw);
+	return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallback;
+}
+
+/**
+ * How the plan marks a value an upgrade carries over from the existing
+ * `agent.env`: `" (kept)"` when it is the same, `" (updated)"` when this run
+ * replaces it, and nothing when there was no such value before.
+ */
+function mark(previous: string, now: string): string {
+	if (previous === "") return "";
+	return previous === now ? " (kept)" : " (updated)";
+}
+
+/** The plan's `Auth token` value: where the token comes from, and whether it changed. */
+function authLine(
+	given: { token: string; generated: boolean },
+	state: { keepToken: boolean; tokenGiven: boolean; previousToken: string }
+): string {
+	if (given.token === "") return "none (anyone with the URL can use it)";
+	if (!state.keepToken) return given.generated ? "generated" : `given (…${given.token.slice(-4)})`;
+	if (!state.tokenGiven) return `kept (…${given.token.slice(-4)})`;
+	return `${given.generated ? "generated" : `given (…${given.token.slice(-4)})`}${mark(state.previousToken, given.token)}`;
+}
+
 /**
  * An agent's `agent.env` as text: on this machine, or over SSH on `--host`.
  * `""` when it cannot be read.
@@ -224,11 +253,6 @@ async function writeRemote(ctx: TargetContext, host: string, dir: string, env: s
 		rmSync(local, { recursive: true, force: true });
 	}
 	await ctx.run("ssh", [host, `chmod 600 ${quote(join(dir, "agent.env"))}`], `ssh ${host} chmod 600 agent.env`);
-}
-
-/** The token an existing deployment already uses, so `upgrade` keeps it. */
-async function existingToken(ctx: TargetContext, dir: string): Promise<string> {
-	return tokenOf(await envOf(ctx, dir));
 }
 
 /**
@@ -367,15 +391,41 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	}
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
-	const wanted = ctx.portOf(ctx.values);
-	const named = ctx.values.port !== undefined;
+
+	// `upgrade` replaces only the code of an agent that is already there, so its
+	// `agent.env` is read before anything is planned: PORT, the model, the prompt,
+	// the Gemini key and AUTH_TOKEN are carried over, and only an option given on
+	// this command line (--port, --model, --prompt/--prompt-file, --gemini-key,
+	// --token) replaces one. Rewriting the file from this run's defaults would
+	// reset a running agent's port, model, prompt, key and token.
+	const previous = keepToken ? await envOf(ctx, dir) : "";
+	if (keepToken && previous === "" && !ctx.dryRun) {
+		const at = host === "" ? dir : `${host}:${dir}`;
+		ctx.fail(
+			`No agent named ${ctx.name} at ${at}.\n` +
+				`  To create it: ownagent create ${ctx.name} --target server\n` +
+				"  (If it was created with --dir or --host, give the same --dir or --host here.)"
+		);
+	}
+	const portGiven = ctx.values.port !== undefined;
+	const givenPort = ctx.portOf(ctx.values);
+	// A --port given here replaces the old one; without it an upgrade keeps the
+	// port the agent already listens on, rather than resetting it to the default.
+	const wanted = !portGiven && previous !== "" ? portOfEnv(previous, givenPort) : givenPort;
 	// `upgrade` keeps the port it runs on, and a dry run writes nothing, so only a
-	// new agent of a real run looks for the free port it will listen on.
-	const chosen = keepToken || ctx.dryRun ? { port: wanted, shifted: false } : await portFor(ctx, wanted, named);
+	// new agent of a real run looks for the free port it will listen on: an
+	// explicit --port is only checked, a default one may step up to 20 ports.
+	const chosen = keepToken || ctx.dryRun ? { port: wanted, shifted: false } : await portFor(ctx, wanted, portGiven);
 	const port = chosen.port;
-	const model = ctx.modelText(ctx.values, MODELS) ?? MODELS[0];
-	const prompt = ctx.promptText(ctx.values);
+	const givenModel = ctx.modelText(ctx.values, MODELS);
+	const model = givenModel ?? (envValue(previous, "DEFAULT_MODEL") || MODELS[0]);
+	const promptGiven = ctx.values.prompt !== undefined || ctx.values["prompt-file"] !== undefined;
+	const prompt = promptGiven || previous === "" ? ctx.promptText(ctx.values) : envValue(previous, "SYSTEM_PROMPT");
+	const previousKey = envValue(previous, "GEMINI_API_KEY");
+	const geminiKey = ctx.geminiKey !== "" || previous === "" ? ctx.geminiKey : previousKey;
 	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
+	const tokenGiven = ctx.values.token !== undefined || ctx.values["generate-token"] === true;
+	if (keepToken && given.token === "") given = { token: tokenOf(previous), generated: false };
 
 	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
 	console.log("  - Target: server (Node + SQLite)");
@@ -383,17 +433,25 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
 	if (chosen.shifted) console.log(`  - Port: ${wanted} is already in use, so the first free one is taken: ${port}`);
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
-	console.log(`  - Default model: ${model}`);
+	console.log(`  - Port: ${port}${mark(envValue(previous, "PORT"), String(port))}`);
+	console.log(`  - Default model: ${model}${mark(envValue(previous, "DEFAULT_MODEL"), model)}`);
 	console.log(
-		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
+		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}` +
+			mark(envValue(previous, "SYSTEM_PROMPT"), prompt)
 	);
-	const existing = ctx.dryRun ? "" : await existingToken(ctx, dir);
-	if (keepToken && given.token === "") given = { token: existing, generated: false };
-	console.log(
-		`  - Auth token: ${
-			given.token === "" ? "none (anyone with the URL can use it)" : given.generated ? "generated" : `given (…${given.token.slice(-4)})`
-		}`
-	);
+	if (keepToken) {
+		console.log(
+			`  - Gemini key: ${
+				geminiKey === "" ? "none" : geminiKey === previousKey ? "kept" : "updated"
+			}`
+		);
+	} else {
+		console.log(`  - Gemini key: ${geminiKey === "" ? "none" : "given (--gemini-key or GEMINI_API_KEY)"}`);
+	}
+	console.log(`  - Auth token: ${authLine(given, { keepToken, tokenGiven, previousToken: tokenOf(previous) })}`);
+	if (keepToken && previous === "" && ctx.dryRun) {
+		console.log(`  - Note: no agent.env at ${dir} — a real upgrade stops there (ownagent create ${ctx.name} --target server)`);
+	}
 
 	// `create` stops on an agent that is already there: writing its `agent.env`
 	// would replace the token and the prompt that agent runs with. Replacing only
@@ -430,7 +488,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	}
 
 	const bundle = await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
-	const env = envText({ port, geminiKey: ctx.geminiKey, token: given.token, model, prompt, name: ctx.name });
+	const env = envText({ port, geminiKey, token: given.token, model, prompt, name: ctx.name });
 	if (host === "") writeLocal(ctx, dir, env, bundle);
 	else await writeRemote(ctx, host, dir, env, bundle);
 
