@@ -1,19 +1,30 @@
 /**
  * One agent's Firestore database, as the CLI makes and removes it: the name
- * rule (`<이름>-db`), the `__name__` descending indexes the Firestore storage
+ * rule (`agent-<이름>`), the `__name__` descending indexes the Firestore storage
  * reads with, and deleting the whole database.
  *
  * An agent owns a database, so removing the agent removes documents and
  * indexes in one operation, and nothing of another agent's database — or the
  * project's `(default)` — is touched. Only the Admin REST API is used: no
  * package, no client library.
+ *
+ * The `agent-` prefix is what makes every agent name an agent can have a usable
+ * database: Firestore wants a lowercase letter first, and an agent name may
+ * start with a digit. It also names the owner of a database in the project's
+ * list, beside the other `agent-*` ones.
  */
 
 /** The Firestore Admin v1 REST root. */
 export const FIRESTORE_ADMIN = "https://firestore.googleapis.com/v1";
 
-/** What an agent's database is called: its name plus this. */
-export const DATABASE_SUFFIX = "-db";
+/** What an agent's database is called: this, then the agent's name. */
+export const DATABASE_PREFIX = "agent-";
+
+/** Firestore's longest database name. */
+const MAX_DATABASE_ID = 63;
+
+/** The longest agent name whose database (`agent-` + name) still fits Firestore's 63. */
+export const MAX_AGENT_NAME = MAX_DATABASE_ID - DATABASE_PREFIX.length;
 
 /** How long deleting a database is waited for, and how often it is checked. */
 export const DELETE_WAIT_MS = 10 * 60 * 1000;
@@ -24,25 +35,27 @@ export const INDEX_WAIT_MS = 10 * 60 * 1000;
 export const INDEX_POLL_MS = 10 * 1000;
 
 /**
- * The collections read newest-first, so each needs a `__name__ DESCENDING`
+ * The pi collections read newest-first, so each needs a `__name__ DESCENDING`
  * index: `src/runtimes/firestore.ts` reads the first three that way, and pi's
- * storage contract scans the last three newest-first too.
+ * storage contract scans the last three newest-first too. The names carry the
+ * `pi_` prefix pi's collections have there, and the agent's own collections
+ * (`mcp`, `threads`) need none: they are only read ascending.
  */
 export const FIRESTORE_INDEXES = [
-	{ collection: "documents", usedBy: "findDocument · findLatestRevision (latest revision)" },
-	{ collection: "convHeads", usedBy: "findLatestHeadMarker (last head)" },
-	{ collection: "entries", usedBy: "entrySegment (order descending) — reading the latest answer" },
-	{ collection: "conversations", usedBy: "scanRecords (order descending)" },
-	{ collection: "tasks", usedBy: "scanRecords (order descending)" },
-	{ collection: "submissions", usedBy: "scanRecords (order descending)" }
+	{ collection: "pi_documents", usedBy: "findDocument · findLatestRevision (latest revision)" },
+	{ collection: "pi_convHeads", usedBy: "findLatestHeadMarker (last head)" },
+	{ collection: "pi_entries", usedBy: "entrySegment (order descending) — reading the latest answer" },
+	{ collection: "pi_conversations", usedBy: "scanRecords (order descending)" },
+	{ collection: "pi_tasks", usedBy: "scanRecords (order descending)" },
+	{ collection: "pi_submissions", usedBy: "scanRecords (order descending)" }
 ];
 
 /** Every index has the same shape: `__name__`, descending. */
 export const INDEX_FIELDS = [{ fieldPath: "__name__", order: "DESCENDING" }];
 
-/** The database an agent's name makes. */
+/** The database an agent's name makes (`agent-<name>`). */
 export function databaseIdFor(agentName: string): string {
-	return `${agentName}${DATABASE_SUFFIX}`;
+	return `${DATABASE_PREFIX}${agentName}`;
 }
 
 /**
@@ -52,12 +65,18 @@ export function databaseIdFor(agentName: string): string {
  * letter, lowercase letters, digits and hyphens only, ends with a letter or
  * digit, 4 to 63 characters. `(default)` is the project's own database and is
  * never an agent's. Names starting `goog` are reserved by Google.
+ *
+ * `databaseIdFor` puts `agent-` in front, so the rule lands on the agent's name:
+ * it may start with a digit or read `goog…` (the prefix does), it may not end
+ * with a hyphen, and it is at most `MAX_AGENT_NAME` (57) characters.
  */
 export function databaseIdError(database: string): string | null {
 	if (typeof database !== "string" || database === "") return "the database name is empty.";
-	if (database === "(default)") return "`(default)` is not an agent's own database — an agent uses `<name>-db`.";
+	if (database === "(default)") return "`(default)` is not an agent's own database — an agent uses `agent-<name>`.";
 	if (database.length < 4) return `it must be at least 4 characters starting with a lowercase letter (currently ${database.length}).`;
-	if (database.length > 63) return `it must be at most 63 characters (currently ${database.length}).`;
+	if (database.length > MAX_DATABASE_ID) {
+		return `it must be at most ${MAX_DATABASE_ID} characters (currently ${database.length}) — an agent name of at most ${MAX_AGENT_NAME}.`;
+	}
 	if (!/^[a-z]/.test(database)) return "it must start with a lowercase letter.";
 	if (!/^[a-z0-9-]+$/.test(database)) return "only lowercase letters, digits and hyphens (-) are allowed.";
 	if (!/[a-z0-9]$/.test(database)) return "it must end with a lowercase letter or digit.";
@@ -158,12 +177,19 @@ const CREATE_INDEX_BODY = { queryScope: "COLLECTION", fields: INDEX_FIELDS };
  * (a 409 `ALREADY_EXISTS` counts as there), wait for what was just made to be
  * `READY` (up to `waitMs`), and report rather than throw, so the caller decides
  * what to say.
+ *
+ * `waitMs: 0` only sends the create requests and returns at once: the caller
+ * has other work to do while the indexes build and comes back to them later
+ * with `collections: pending` and `waitForReady: true`, which waits for an
+ * index that is there but not `READY` instead of counting it as present.
  */
 export async function ensureIndexes(input: {
 	project: string;
 	database: string;
 	token: string;
 	collections?: readonly string[];
+	/** Wait for an index that is already there but not `READY` (a later pass over `pending`). */
+	waitForReady?: boolean;
 	base?: string;
 	log?: (line: string) => void;
 	request?: (input: { method: string; url: string; token: string; body?: unknown }) => Promise<RestResponse>;
@@ -184,6 +210,8 @@ export async function ensureIndexes(input: {
 	const created: string[] = [];
 	const kept: string[] = [];
 	const failed: { collection: string; reason: string }[] = [];
+	/** Indexes that are not `READY` yet — what the wait below looks at. */
+	const pending = new Set<string>();
 
 	for (const collection of collections) {
 		const url = urlOf(collection);
@@ -196,8 +224,15 @@ export async function ensureIndexes(input: {
 		const indexes = (Array.isArray(listed.body.indexes) ? listed.body.indexes : []).filter((index) =>
 			isCollectionIndex(index, collection)
 		);
-		if (indexes.some((index) => isDescendingNameIndex(index))) {
-			kept.push(collection);
+		const present = indexes.find((index) => isDescendingNameIndex(index)) as { state?: unknown } | undefined;
+		if (present !== undefined) {
+			if (input.waitForReady !== true || present.state === "READY") {
+				kept.push(collection);
+				continue;
+			}
+			// Asked for earlier (by a pass that did not wait) and still building.
+			pending.add(collection);
+			log(`  - ${collection}: there, not READY yet — waiting`);
 			continue;
 		}
 
@@ -212,14 +247,15 @@ export async function ensureIndexes(input: {
 			continue;
 		}
 		created.push(collection);
-		log(`  - ${collection}: created — waiting for READY`);
+		pending.add(collection);
+		log(`  - ${collection}: created${waitMs === 0 ? "" : " — waiting for READY"}`);
 	}
 
-	const pending = new Set(created);
-	if (pending.size > 0) {
+	if (pending.size > 0 && waitMs > 0) {
 		const deadline = Date.now() + waitMs;
+		// Look before sleeping: a later pass over `pending` usually finds them READY
+		// already, and sleeping a full interval to learn that is pure delay.
 		while (pending.size > 0 && Date.now() < deadline) {
-			await sleep(intervalMs);
 			for (const collection of [...pending]) {
 				const listed = await request({ method: "GET", url: urlOf(collection), token: input.token });
 				const index = (Array.isArray(listed.body.indexes) ? listed.body.indexes : [])
@@ -230,6 +266,8 @@ export async function ensureIndexes(input: {
 					log(`  - ${collection}: READY`);
 				}
 			}
+			if (pending.size === 0) break;
+			await sleep(intervalMs);
 		}
 	}
 
