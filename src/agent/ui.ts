@@ -27,6 +27,17 @@
  * custom events without breaking the stream. Kept to plain HTML/CSS/JS so the
  * page stays small and the worker bundle barely moves.
  *
+ * The `Extensions` drawer holds both kinds of extension as one list of cards:
+ * package extensions bundled at deploy time (`ownagent create --ext`), switched
+ * on or off through `/extensions/:name/toggle`, and MCP servers, added,
+ * reconnected and deleted through `/mcp*`. A card carries the name, a
+ * Package/MCP badge, a switch and the tool names folded behind a `N tools`
+ * pill; an MCP server adds its status pill, one-line URL and error line. The
+ * `+ Add server` form stays closed until asked for, so browsing the list stays
+ * compact, and asks for authentication as None, a Bearer token or custom
+ * header rows rather than a JSON blob while still posting
+ * `{ name, url, headers }`.
+ *
  * When the worker has `AUTH_TOKEN` set, `/models`, `/threads` and `/run` answer 401
  * until the page carries it: the token is kept in `localStorage` (`own_token`)
  * and sent as `Authorization: Bearer …`, and a 401 opens a one-field prompt for
@@ -46,6 +57,7 @@ const PAGE = `<!doctype html>
  --bg:#ffffff;--panel:#f9f9f9;--fg:#0d0d0d;--dim:#6b6b6b;--line:#e6e6e6;--hover:#ececec;
  --bubble:#f4f4f4;--accent:#0d0d0d;--accent-fg:#ffffff;--code:#f7f7f7;--inline:#f0f0f0;
  --link:#2563eb;--err:#b91c1c;--shadow:0 2px 12px rgba(0,0,0,.07);
+ --ok:#15803d;--ok-bg:#e8f6ee;--warn:#a16207;--warn-bg:#fdf4e3;--err-bg:#fdeeee;--err-line:#f6d4d4;
  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
 }
@@ -54,6 +66,7 @@ const PAGE = `<!doctype html>
  --bg:#212121;--panel:#171717;--fg:#ececec;--dim:#a8a8a8;--line:#333333;--hover:#2a2a2a;
  --bubble:#2f2f2f;--accent:#ffffff;--accent-fg:#0d0d0d;--code:#171717;--inline:#2f2f2f;
  --link:#7aa7ff;--err:#f87171;--shadow:0 2px 12px rgba(0,0,0,.4);
+ --ok:#4ade80;--ok-bg:#16301f;--warn:#fbbf24;--warn-bg:#33280f;--err-bg:#3a1c1c;--err-line:#5a2a2a;
 }
 }
 *{box-sizing:border-box}
@@ -209,16 +222,95 @@ details[open]>summary{margin-bottom:8px}
 .stack input:focus{outline:2px solid var(--line)}
 .primary{border:0;border-radius:10px;padding:10px 12px;background:var(--accent);color:var(--accent-fg);
  font-weight:600;cursor:pointer}
-.ext-list{display:flex;flex-direction:column}
-.ext-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line)}
-.ext-row:first-child{border-top:0}
-.ext-row .grow{flex:1;min-width:0}
-.ext-row b{font-size:14px}
-.ext-row p{margin:2px 0 0;font-size:12px;color:var(--dim);word-break:break-word;white-space:pre-wrap}
-.badge{display:inline-block;font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;
- color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 7px;vertical-align:1px}
-.ext-row input[type=checkbox]{flex:none;width:18px;height:18px;margin:3px 0 0;accent-color:var(--fg)}
-.ext-row .actions{flex:none;display:flex;gap:6px}
+/* The Extensions drawer: one card per extension — name with its Package/MCP
+   badge, an MCP server's status pill and one-line URL, a switch, a collapsible
+   tool list and, for an MCP server, its reconnect and delete buttons. */
+.mcp-card{padding:0;gap:0;max-width:600px}
+.mcp-card .card-head{padding:13px 16px;border-bottom:1px solid var(--line);gap:8px;
+ position:sticky;top:0;background:var(--bg);z-index:1}
+.mcp-body{padding:14px 16px 16px;display:flex;flex-direction:column;gap:10px}
+.mcp-body #ext-msg:empty{display:none}
+.mcp-addbtn{flex:none;border:1px solid var(--line);border-radius:999px;background:transparent;
+ color:var(--fg);font-size:12.5px;font-weight:500;padding:5px 11px;cursor:pointer}
+.mcp-addbtn:hover{background:var(--hover)}
+.mcp-addbtn[aria-expanded=true]{background:var(--hover)}
+.mcp-list{display:flex;flex-direction:column;gap:8px}
+.mcp-item{border:1px solid var(--line);border-radius:14px;padding:11px 12px;
+ display:flex;flex-direction:column;gap:2px;min-width:0}
+.mcp-top{display:flex;align-items:center;gap:8px;min-width:0}
+.mcp-name{font-size:14px;font-weight:600;min-width:0;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis}
+.pill{flex:none;display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;
+ padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:var(--panel);
+ color:var(--dim);white-space:nowrap}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.ok{color:var(--ok);background:var(--ok-bg);border-color:transparent}
+.pill.warn{color:var(--warn);background:var(--warn-bg);border-color:transparent}
+.pill.bad{color:var(--err);background:var(--err-bg);border-color:transparent}
+.pill.tools{margin:0;font-weight:500;background:transparent}
+.pill.tools::before{display:none}
+.mcp-top .switch{margin-left:auto}
+.switch{flex:none;position:relative;width:36px;height:20px;padding:0;border:0;border-radius:999px;
+ background:var(--line);cursor:pointer;transition:background .15s ease}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;
+ background:var(--bg);box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s ease}
+.switch[aria-checked=true]{background:var(--accent)}
+.switch[aria-checked=true]::after{transform:translateX(16px);background:var(--accent-fg)}
+.switch:disabled{opacity:.45;cursor:default}
+.mcp-url{margin:0;font-family:var(--mono);font-size:11.5px;color:var(--dim);
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mcp-err{margin:8px 0 0;font-size:12px;line-height:1.5;color:var(--err);background:var(--err-bg);
+ border:1px solid var(--err-line);border-radius:9px;padding:6px 9px;word-break:break-word}
+.mcp-foot{display:flex;align-items:center;gap:8px;margin-top:9px;min-height:26px}
+.mcp-actions{flex:none;display:flex;gap:4px;margin-left:auto}
+.mcp-icon{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;
+ color:var(--dim);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.mcp-icon:hover{background:var(--hover);color:var(--fg)}
+.mcp-icon.danger:hover{background:var(--err-bg);color:var(--err)}
+.mcp-icon:disabled{opacity:.45;cursor:default}
+.mcp-tools{font-size:12px;min-width:0}
+.mcp-tools>summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:6px;
+ color:var(--dim);user-select:none;border-radius:999px}
+.mcp-tools>summary::-webkit-details-marker{display:none}
+.mcp-tools>summary:hover .pill{background:var(--hover)}
+.mcp-tools>summary::after{content:"\\25BE";font-size:9px;transition:transform .15s ease}
+.mcp-tools[open]>summary::after{transform:rotate(180deg)}
+.mcp-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{font-family:var(--mono);font-size:11.5px;color:var(--dim);background:var(--code);
+ border:1px solid var(--line);border-radius:7px;padding:2px 7px;word-break:break-all}
+.mcp-empty{border:1px dashed var(--line);border-radius:14px;padding:22px 14px;text-align:center}
+.mcp-empty strong{display:block;font-size:14px;font-weight:600;margin-bottom:4px}
+.mcp-empty p{margin:0;font-size:12.5px;color:var(--dim)}
+.mcp-add{display:none;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:14px;
+ padding:12px;background:var(--panel)}
+.mcp-add.on{display:flex;animation:mcp-in .16s ease}
+@keyframes mcp-in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.mcp-field{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim)}
+.mcp-field em{font-style:normal;opacity:.7}
+.mcp-add input{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);
+ color:inherit;font:inherit;font-size:14px;min-width:0}
+.mcp-add input:focus,.mcp-select:focus{outline:2px solid var(--link);outline-offset:-1px}
+.mcp-add input::placeholder{color:var(--dim);opacity:.75}
+.mcp-add [hidden]{display:none}
+.mcp-select{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);
+ color:inherit;font:inherit;font-size:14px;min-width:0;cursor:pointer}
+.mcp-hrows{display:flex;flex-direction:column;gap:6px}
+.mcp-hrows:empty{display:none}
+.mcp-hrow{display:flex;align-items:center;gap:6px}
+.mcp-hrow input{flex:1}
+.mcp-hrow .mcp-hkey{flex:0 0 38%}
+.mcp-hdel{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;
+ color:var(--dim);cursor:pointer;font-size:14px;line-height:1}
+.mcp-hdel:hover{background:var(--hover);color:var(--err)}
+.mcp-addheader{align-self:flex-start;border:1px dashed var(--line);border-radius:8px;background:transparent;
+ color:var(--dim);font-size:12px;padding:5px 10px;cursor:pointer}
+.mcp-addheader:hover{background:var(--hover);color:var(--fg)}
+.mcp-add-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.mcp-add-actions .primary{padding:8px 14px;font-size:13.5px}
+.mcp-hint{margin:0;font-size:11.5px;line-height:1.5;color:var(--dim)}
+.mcp-hint code{font-family:var(--mono);font-size:11px;background:var(--inline);padding:1px 4px;border-radius:4px}
+.badge{flex:none;font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;
+ color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 7px}
 #auth .card{max-width:340px}
 #auth strong{font-size:16px}
 
@@ -280,18 +372,41 @@ details[open]>summary{margin-bottom:8px}
  </main>
 </div>
 <div id="ext-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="ext-title">
- <div class="card">
-  <header class="card-head"><strong id="ext-title">Extensions</strong><button id="ext-close" type="button" class="ghost-btn">Close</button></header>
-  <div id="ext-list" class="ext-list"></div>
-  <form id="ext-form" class="stack">
-   <input id="ext-name" placeholder="MCP server name (optional)" autocomplete="off">
-   <input id="ext-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url">
-   <input id="ext-headers" placeholder='Headers JSON (optional), e.g. {"Authorization":"Bearer ..."}' autocapitalize="off" autocomplete="off">
-   <button type="submit" class="primary">Add MCP server</button>
-  </form>
-  <p class="meta">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here. An MCP server that needs auth takes an Authorization header in the headers JSON.</p>
-  <p id="ext-msg" class="status"></p>
-  <p id="ext-tools" class="meta"></p>
+ <div class="card mcp-card">
+  <header class="card-head">
+   <strong id="ext-title">Extensions</strong>
+   <button id="ext-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="ext-form">+ Add server</button>
+   <button id="ext-close" type="button" class="icon" aria-label="Close" title="Close">&#10005;</button>
+  </header>
+  <div class="mcp-body">
+   <form id="ext-form" class="mcp-add" aria-label="Add MCP server">
+    <label class="mcp-field"><span>Name <em>optional</em></span>
+     <input id="ext-name" placeholder="DeepWiki" autocomplete="off"></label>
+    <label class="mcp-field"><span>Server URL</span>
+     <input id="ext-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url"></label>
+    <label class="mcp-field"><span>Authentication</span>
+     <select id="ext-auth" class="mcp-select">
+      <option value="none">None</option>
+      <option value="bearer">Bearer token</option>
+      <option value="custom">Custom headers</option>
+     </select></label>
+    <label id="ext-token-row" class="mcp-field" hidden><span>Token</span>
+     <input id="ext-token" type="password" placeholder="Paste token" autocomplete="off" autocapitalize="off"></label>
+    <div id="ext-headers-box" class="mcp-field" role="group" aria-label="Headers" hidden><span>Headers</span>
+     <div id="ext-header-rows" class="mcp-hrows"></div>
+     <button id="ext-add-header" type="button" class="mcp-addheader">+ Add header</button></div>
+    <div class="mcp-add-actions">
+     <button id="ext-cancel" type="button" class="ghost-btn">Cancel</button>
+     <button type="submit" class="primary">Add server</button>
+    </div>
+   </form>
+   <div id="ext-list" class="mcp-list"></div>
+   <p id="ext-msg" class="status"></p>
+   <p id="ext-tools" class="mcp-hint"></p>
+   <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here. Authentication is stored with the server and sent as request headers when the agent connects.</p>
+  </div>
+ </div>
+</div>
  </div>
 </div>
 <div id="auth" class="sheet" role="dialog" aria-modal="true" aria-labelledby="auth-title">
@@ -315,7 +430,12 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extSheet=document.getElementById("ext-sheet"),extOpenButton=document.getElementById("ext-open"),
     extCloseButton=document.getElementById("ext-close"),extBox=document.getElementById("ext-list"),
     extForm=document.getElementById("ext-form"),extName=document.getElementById("ext-name"),
-    extUrl=document.getElementById("ext-url"),extHeaders=document.getElementById("ext-headers"),
+    extUrl=document.getElementById("ext-url"),
+    extAuth=document.getElementById("ext-auth"),extTokenRow=document.getElementById("ext-token-row"),
+    extToken=document.getElementById("ext-token"),extHeadersBox=document.getElementById("ext-headers-box"),
+    extHeaderRows=document.getElementById("ext-header-rows"),
+    extAddHeaderButton=document.getElementById("ext-add-header"),
+    extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
     extMessage=document.getElementById("ext-msg"),extTools=document.getElementById("ext-tools");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},controller=null,stick=true;
 var TICK=String.fromCharCode(96);
@@ -966,7 +1086,13 @@ function loadAll(){loadModels();loadThreads()}
 
 /* ── The Extensions drawer ──────────────────────────────────────────── */
 /* One list of both kinds: package extensions (bundled at deploy time, switched
-   on or off here) and MCP servers (added, reconnected and deleted here). */
+   on or off here) and MCP servers (added, reconnected and deleted here). Each
+   is a card — name, a Package/MCP badge, a switch and the tool names folded
+   behind a 'N tools' pill; an MCP server adds its status, one-line URL, error
+   line and its own reconnect and delete buttons. The '+ Add server' form stays
+   closed until asked for, so browsing the list stays compact, and asks for
+   authentication as None, a Bearer token or custom header rows rather than a
+   JSON blob while still posting { name, url, headers }. */
 function extMsg(text,error){
   extMessage.textContent=text||"";
   extMessage.className=error?"status err":"status";
@@ -985,63 +1111,112 @@ function api(method,path,body){
     return r.json();
   });
 }
-function extButton(text,title,onClick){
+var EXT_REFRESH='<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+var EXT_TRASH='<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+function extIcon(label,svg,danger,onClick){
   var button=document.createElement("button");button.type="button";
-  button.className="ghost-btn";button.textContent=text;
-  if(title)button.title=title;
+  button.className=danger?"mcp-icon danger":"mcp-icon";
+  button.setAttribute("aria-label",label);button.title=label;button.innerHTML=svg;
   button.addEventListener("click",onClick);
   return button;
+}
+function extStatusLabel(status){
+  return status==="connected"?"Connected":status==="cached"?"Cached":status==="error"?"Error":"Off";
+}
+function extStatusClass(status){
+  return status==="connected"?"pill ok":status==="cached"?"pill warn":status==="error"?"pill bad":"pill";
+}
+/* The switch posts to the route of its kind — a package extension's own name,
+   an MCP server's id — and keeps the guard: disabled while the request is out,
+   and put back when it fails. The list is read again afterwards, because the
+   two routes answer with their own state and only /extensions carries both. */
+function extSwitch(ext){
+  var box=document.createElement("button");box.type="button";box.className="switch";
+  box.setAttribute("role","switch");
+  box.setAttribute("aria-checked",ext.enabled?"true":"false");
+  box.setAttribute("aria-label",ext.name+" enabled");
+  box.title=ext.enabled?"Turn off":"Turn on";
+  box.addEventListener("click",function(){
+    var next=!ext.enabled;
+    var path=ext.kind==="package"
+      ?"/extensions/"+encodeURIComponent(ext.name)+"/toggle"
+      :"/mcp/"+encodeURIComponent(ext.id)+"/toggle";
+    box.disabled=true;box.setAttribute("aria-checked",next?"true":"false");extMsg("",false);
+    api("POST",path,{enabled:next}).then(loadExtensions).catch(function(err){
+      box.setAttribute("aria-checked",ext.enabled?"true":"false");extMsg(err.message,true);
+    }).then(function(){box.disabled=false});
+  });
+  return box;
+}
+/* Tools fold into one pill per extension; with none the pill is plain text. */
+function extToolList(ext){
+  var names=ext.tools||[];
+  if(!names.length){
+    var none=document.createElement("span");none.className="pill tools";
+    none.textContent="No tools";return none;
+  }
+  var details=document.createElement("details");details.className="mcp-tools";
+  var summary=document.createElement("summary");
+  var pill=document.createElement("span");pill.className="pill tools";
+  pill.textContent=names.length+(names.length===1?" tool":" tools");
+  summary.appendChild(pill);details.appendChild(summary);
+  var chips=document.createElement("div");chips.className="mcp-chips";
+  names.forEach(function(name){
+    var chip=document.createElement("span");chip.className="chip";chip.textContent=name;chips.appendChild(chip);
+  });
+  details.appendChild(chips);
+  return details;
 }
 function renderExtensions(data){
   var items=(data&&data.extensions)||[];
   extBox.textContent="";
   if(!items.length){
-    var empty=document.createElement("p");empty.className="meta";
-    empty.textContent="No extensions. Bundle one at deploy time (ownagent create --ext) or add an MCP server below.";
-    extBox.appendChild(empty);
+    var empty=document.createElement("div");empty.className="mcp-empty";
+    var title=document.createElement("strong");title.textContent="No extensions yet";
+    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";
+    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
   }
   items.forEach(function(ext){
     var packaged=ext.kind==="package";
-    var row=document.createElement("div");row.className="ext-row";
-    var box=document.createElement("input");box.type="checkbox";box.checked=!!ext.enabled;
-    box.setAttribute("aria-label",ext.name+" enabled");
-    box.addEventListener("change",function(){
-      box.disabled=true;extMsg("",false);
-      var path=packaged?"/extensions/"+encodeURIComponent(ext.name)+"/toggle":"/mcp/"+encodeURIComponent(ext.id)+"/toggle";
-      api("POST",path,{enabled:box.checked}).then(renderExtensions).catch(function(err){
-        box.checked=!box.checked;extMsg(err.message,true);
-      }).then(function(){box.disabled=false});
-    });
-    var grow=document.createElement("div");grow.className="grow";
-    var title=document.createElement("b");
-    title.appendChild(document.createTextNode(ext.name+(packaged?"":" \\u00b7 "+ext.status)+" "));
+    var item=document.createElement("div");item.className="mcp-item";
+    var top=document.createElement("div");top.className="mcp-top";
+    var name=document.createElement("span");name.className="mcp-name";
+    name.textContent=ext.name;name.title=ext.name;
     var badge=document.createElement("span");badge.className="badge";
-    badge.textContent=packaged?"Package":"MCP";title.appendChild(badge);
-    grow.appendChild(title);
-    var detail=document.createElement("p");
-    var tools=ext.tools&&ext.tools.length?ext.tools.join(", "):"none";
-    if(packaged){
-      detail.textContent="Tools: "+tools;
-    }else{
-      detail.textContent=ext.url+(ext.error?"\\nError: "+ext.error:"")+"\\nTools: "+tools;
-    }
-    grow.appendChild(detail);
-    row.appendChild(box);row.appendChild(grow);
+    badge.textContent=packaged?"Package":"MCP";
+    top.appendChild(name);top.appendChild(badge);
     if(!packaged){
-      var controls=document.createElement("div");controls.className="actions";
-      controls.appendChild(extButton("\\u21bb","Reconnect",function(){
-        extMsg("Reconnecting\\u2026",false);
-        api("POST","/mcp/"+encodeURIComponent(ext.id)+"/refresh",{}).then(function(next){
-          extMsg("",false);renderExtensions(next);
+      var status=document.createElement("span");status.className=extStatusClass(ext.status);
+      status.textContent=extStatusLabel(ext.status);top.appendChild(status);
+    }
+    top.appendChild(extSwitch(ext));
+    item.appendChild(top);
+    if(!packaged){
+      var url=document.createElement("p");url.className="mcp-url";
+      url.textContent=ext.url;url.title=ext.url;item.appendChild(url);
+      if(ext.error){
+        var error=document.createElement("p");error.className="mcp-err";
+        error.textContent=ext.error;item.appendChild(error);
+      }
+    }
+    var foot=document.createElement("div");foot.className="mcp-foot";
+    foot.appendChild(extToolList(ext));
+    if(!packaged){
+      var actions=document.createElement("div");actions.className="mcp-actions";
+      actions.appendChild(extIcon("Reconnect "+ext.name,EXT_REFRESH,false,function(){
+        extMsg("Reconnecting...",false);
+        api("POST","/mcp/"+encodeURIComponent(ext.id)+"/refresh",{}).then(function(){
+          extMsg("",false);loadExtensions();
         }).catch(function(err){extMsg(err.message,true)});
       }));
-      controls.appendChild(extButton("Delete","Delete this MCP server",function(){
+      actions.appendChild(extIcon("Delete "+ext.name,EXT_TRASH,true,function(){
         if(!confirm("Delete the MCP server "+ext.name+"?"))return;
-        api("DELETE","/mcp/"+encodeURIComponent(ext.id)).then(renderExtensions).catch(function(err){extMsg(err.message,true)});
+        api("DELETE","/mcp/"+encodeURIComponent(ext.id)).then(loadExtensions).catch(function(err){extMsg(err.message,true)});
       }));
-      row.appendChild(controls);
+      foot.appendChild(actions);
     }
-    extBox.appendChild(row);
+    item.appendChild(foot);
+    extBox.appendChild(item);
   });
   extTools.textContent="Tools: "+(((data&&data.tools)||[]).join(", ")||"none");
 }
@@ -1049,8 +1224,67 @@ function loadExtensions(){
   extMsg("",false);
   api("GET","/extensions").then(renderExtensions).catch(function(err){extMsg(err.message,true)});
 }
+function addHeaderRow(key,value){
+  var row=document.createElement("div");row.className="mcp-hrow";
+  var name=document.createElement("input");name.className="mcp-hkey";
+  name.placeholder="Header";name.setAttribute("aria-label","Header name");name.autocomplete="off";name.value=key||"";
+  var val=document.createElement("input");val.className="mcp-hval";
+  val.placeholder="Value";val.setAttribute("aria-label","Header value");val.autocomplete="off";val.value=value||"";
+  var remove=document.createElement("button");remove.type="button";remove.className="mcp-hdel";
+  remove.setAttribute("aria-label","Remove header");remove.textContent="\u00d7";
+  remove.addEventListener("click",function(){row.parentNode.removeChild(row)});
+  row.appendChild(name);row.appendChild(val);row.appendChild(remove);
+  extHeaderRows.appendChild(row);
+  return name;
+}
+function setAuthMode(mode){
+  extAuth.value=mode;
+  extTokenRow.hidden=mode!=="bearer";
+  extHeadersBox.hidden=mode!=="custom";
+  if(mode==="custom"&&!extHeaderRows.children.length)addHeaderRow("","");
+}
+function authHeaders(){
+  var mode=extAuth.value;
+  if(mode==="none")return {};
+  if(mode==="bearer"){
+    var token=extToken.value.trim();
+    if(!token){extMsg("Enter a token for Bearer authentication.",true);extToken.focus();return null}
+    return {Authorization:token.slice(0,7).toLowerCase()==="bearer "?token:"Bearer "+token};
+  }
+  var headers={},rows=extHeaderRows.children;
+  for(var i=0;i<rows.length;i++){
+    var key=rows[i].children[0].value.trim();
+    var value=rows[i].children[1].value.trim();
+    if(!key&&!value)continue;
+    if(!key){extMsg("Every header value needs a header name.",true);rows[i].children[0].focus();return null}
+    headers[key]=value;
+  }
+  return headers;
+}
+function resetAdd(){
+  extName.value="";extUrl.value="";extToken.value="";
+  extHeaderRows.textContent="";
+  setAuthMode("none");
+  extMsg("",false);
+}
+function setAddOpen(open){
+  extForm.classList.toggle("on",open);
+  extAddButton.setAttribute("aria-expanded",open?"true":"false");
+  if(open)extUrl.focus();
+}
+extAuth.addEventListener("change",function(){
+  setAuthMode(extAuth.value);
+  if(extAuth.value==="bearer")extToken.focus();
+});
+extAddHeaderButton.addEventListener("click",function(){addHeaderRow("","").focus()});
+extAddButton.addEventListener("click",function(){
+  var open=!extForm.classList.contains("on");
+  if(open)setAddOpen(true);else{resetAdd();setAddOpen(false)}
+});
+extCancelButton.addEventListener("click",function(){resetAdd();setAddOpen(false)});
 extOpenButton.addEventListener("click",function(){
   document.body.classList.remove("sb-open");
+  resetAdd();setAddOpen(false);
   extSheet.classList.add("on");loadExtensions();
 });
 extCloseButton.addEventListener("click",function(){extSheet.classList.remove("on")});
@@ -1058,19 +1292,15 @@ extSheet.addEventListener("click",function(e){if(e.target===extSheet)extSheet.cl
 extForm.addEventListener("submit",function(e){
   e.preventDefault();
   var url=extUrl.value.trim();
-  if(!url)return;
+  if(!url){extMsg("Enter the server URL.",true);extUrl.focus();return}
+  var headers=authHeaders();
+  if(headers===null)return;
   var body={url:url};
   if(extName.value.trim())body.name=extName.value.trim();
-  var raw=extHeaders.value.trim();
-  if(raw){
-    var parsed;
-    try{parsed=JSON.parse(raw)}catch(err){extMsg("Headers must be a JSON object.",true);return}
-    if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)){extMsg("Headers must be a JSON object.",true);return}
-    body.headers=parsed;
-  }
-  extMsg("Connecting\\u2026",false);
-  api("POST","/mcp",body).then(function(data){
-    extName.value="";extUrl.value="";extHeaders.value="";extMsg("",false);renderExtensions(data);
+  if(Object.keys(headers).length)body.headers=headers;
+  extMsg("Connecting...",false);
+  api("POST","/mcp",body).then(function(){
+    resetAdd();setAddOpen(false);loadExtensions();
   }).catch(function(err){extMsg(err.message,true)});
 });
 
@@ -1193,6 +1423,7 @@ sbClose.addEventListener("click",function(){document.body.classList.remove("sb-o
 scrim.addEventListener("click",function(){document.body.classList.remove("sb-open")});
 newButton.addEventListener("click",showWelcome);
 
+setAuthMode("none");
 reset();
 busyNow(false);
 grow();

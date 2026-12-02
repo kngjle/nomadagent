@@ -544,36 +544,39 @@ try {
 		const rows = byId.get("ext-list").children;
 		check("두 확장을 두 줄로 그린다", rows.length === 2, String(rows.length));
 		const [packaged, server] = rows;
-		const badge = (row) => {
-			const title = row.children[1].children[0];
-			return title.children[1];
-		};
+		const top = (row) => row.children[0];
+		const badge = (row) => top(row).children[1];
+		const switchOf = (row) => top(row).children.find((one) => one.className === "switch");
+		const footOf = (row) => row.children[row.children.length - 1];
 		check("패키지 줄에 Package 배지가 붙는다", badge(packaged).textContent === "Package", badge(packaged).textContent);
 		check("MCP 줄에 MCP 배지가 붙는다", badge(server).textContent === "MCP", badge(server).textContent);
-		check("패키지 줄은 스위치·이름·도구만 보여 준다", packaged.children[0].getAttribute("aria-label") === "hello enabled" && packaged.children[1].className === "grow", JSON.stringify(packaged.children.map((one) => one.getAttribute("aria-label"))));
-		check("패키지 줄에는 삭제·재연결이 없다", packaged.children.length === 2, String(packaged.children.length));
-		check("MCP 줄에는 재연결·삭제 버튼이 있다", server.children.length === 3 && server.children[2].children.length === 2, String(server.children[2]?.children.length));
-		check("MCP 줄이 주소를 보여 준다", server.children[1].children[1].textContent.includes("https://mcp.example/mcp"), "");
+		check("패키지 줄은 이름·배지·스위치만 있다", top(packaged).children.length === 3 && top(packaged).children[0].textContent === "hello", String(top(packaged).children.length));
+		check("패키지 줄에는 주소·상태·재연결이 없다", packaged.children.length === 2 && footOf(packaged).children.length === 1, String(packaged.children.length));
+		check("MCP 줄에는 상태·주소와 재연결·삭제가 있다", top(server).children.length === 4 && footOf(server).children.length === 2 && footOf(server).children[1].children.length === 2, String(footOf(server).children.length));
+		check("MCP 줄이 주소를 보여 준다", server.children[1].textContent.includes("https://mcp.example/mcp"), "");
 		check("전체 도구 목록을 아래에 적는다", byId.get("ext-tools").textContent === "Tools: hello_tool, mcp__srv_1__search", byId.get("ext-tools").textContent);
 
 		// The switch under a package row posts to its own route.
+		const selected = [];
 		context.fetch = (path, init) => {
-			asked.push({ path, body: init?.body === undefined ? null : JSON.parse(init.body) });
+			selected.push({ path, body: init?.body === undefined ? null : JSON.parse(init.body) });
 			return Promise.resolve({ status: 200, ok: true, json: async () => ({ extensions: [], tools: [] }) });
 		};
-		const toggle = packaged.children[0];
-		toggle.checked = false;
-		toggle.listeners.change[0]?.();
+		const toggle = switchOf(packaged);
+		check("패키지 스위치는 role=switch 이고 이름을 aria-label 로 갖는다", toggle.getAttribute("role") === "switch" && toggle.getAttribute("aria-label") === "hello enabled" && toggle.getAttribute("aria-checked") === "true", JSON.stringify(toggle.attributes));
+		toggle.listeners.click[0]?.();
 		await sleep(10);
-		check("패키지 스위치가 /extensions/:name/toggle 로 간다", asked[0]?.path === "/extensions/hello/toggle", JSON.stringify(asked[0]));
-		check("스위치가 꺼짐을 보낸다", asked[0]?.body?.enabled === false, JSON.stringify(asked[0]));
+		const packageCall = selected.find((one) => one.path === "/extensions/hello/toggle");
+		check("패키지 스위치가 /extensions/:name/toggle 로 간다", packageCall !== undefined, JSON.stringify(selected));
+		check("스위치가 꺼짐을 보낸다", packageCall?.body?.enabled === false, JSON.stringify(packageCall));
+		check("토글 뒤 목록을 다시 읽는다", selected.some((one) => one.path === "/extensions" && one.body === null), JSON.stringify(selected));
 
 		// And the switch under an MCP row keeps the MCP route.
-		const mcpToggle = server.children[0];
-		mcpToggle.checked = false;
-		mcpToggle.listeners.change[0]?.();
+		const mcpToggle = switchOf(server);
+		mcpToggle.listeners.click[0]?.();
 		await sleep(10);
-		check("MCP 스위치는 /mcp/:id/toggle 로 간다", asked[1]?.path === "/mcp/srv_1/toggle", JSON.stringify(asked[1]));
+		const mcpCall = selected.find((one) => one.path === "/mcp/srv_1/toggle");
+		check("MCP 스위치는 /mcp/:id/toggle 로 간다", mcpCall !== undefined && mcpCall.body.enabled === false, JSON.stringify(mcpCall));
 	}
 }
 

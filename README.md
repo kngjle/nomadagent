@@ -191,7 +191,7 @@ both, each with a switch.
 | Kind | Where it comes from | What the UI does |
 |---|---|---|
 | **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
-| **MCP** | A remote HTTP MCP server | Add one (URL, optional headers JSON), switch, reconnect, delete |
+| **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete |
 
 A module given to `--ext` exports its extension as `default` or as `extension`, and its tools are
 named as it declares them. The bundle is built around the deployment's own runtime, so the target
@@ -257,7 +257,7 @@ process writes a store. Requests get a 3600 s timeout and 512 MiB.
 npm install
 npm run check     # tsc for the Node side and for the Worker side
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
-npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), extensions, CLI
+npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), extensions, web UI, CLI
 GEMINI_API_KEY=... npm run dev
 ```
 
