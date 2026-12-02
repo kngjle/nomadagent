@@ -46,7 +46,7 @@ import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { FIRESTORE_INDEXES, ensureIndexes } from "../src/cli/lib/firestore-admin.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { capture, cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
+import { capture, cleanStages, ensureBundle, modelText, portOf, promptText, runInteractive, stage, textOf, tokenText } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
 import { DATABASE_PREFIX, MAX_AGENT_NAME, databaseIdError, databaseIdFor } from "../src/cli/lib/firestore-admin.ts";
 
@@ -1212,6 +1212,140 @@ check(
 );
 rmSync(dupRoot, { recursive: true, force: true });
 
+// ── server upgrade 는 기존 agent.env 을 그대로 둔다 (회귀) ────────────
+// upgrade 가 agent.env 를 이번 실행의 기본값(PORT 8787·첫 모델·빈 키)으로 다시 쓰면,
+// 옵션 없이 코드만 올린 것만으로 실행 중이던 에이전트의 포트·모델·프롬프트가 바뀌고
+// GEMINI_API_KEY 가 지워져 답을 못 하게 된다. CLI 로 명시한 항목만 새 값이 되어야 한다.
+const keepRoot = mkdtempSync(join(tmpdir(), "ownagent-upgrade-"));
+const keepDir = join(keepRoot, "agents", "keepbot");
+mkdirSync(keepDir, { recursive: true });
+const keepEnvPath = join(keepDir, "agent.env");
+const keepPrompt = "You are careful.\nKeep answers short.";
+const keepEnv = [
+	"STORAGE=sqlite",
+	"HOST=0.0.0.0",
+	"PORT=9123",
+	"AGENT_NAME=keepbot",
+	"DEFAULT_MODEL=gemini-2.5-flash",
+	"DATA_DIR=./data",
+	"GEMINI_API_KEY='keep-gemini-key'",
+	"AUTH_TOKEN='keep-token-1234'",
+	`SYSTEM_PROMPT='${keepPrompt}'`
+].join("\n");
+writeFileSync(keepEnvPath, `${keepEnv}\n`);
+
+/** A context for the real server target: the kit's own option parsers, and no real platform. */
+function upgradeCtx(name, values) {
+	return {
+		name,
+		values,
+		dryRun: values["dry-run"] === true,
+		cwd: packageRoot,
+		packageRoot,
+		geminiKey: typeof values["gemini-key"] === "string" ? values["gemini-key"] : "",
+		// startCommand 가 하는 일처럼 pid 를 적어 둔다: 방금 띄운 프로세스가 살아 있어야
+		// 시작 확인이 성공한다(다른 프로세스의 /health 에 속지 않기 위한 검사).
+		run: async () => {
+			const started = join(values.dir, "agents", name);
+			mkdirSync(started, { recursive: true });
+			writeFileSync(join(started, "pid"), `${process.pid}\n`);
+			return { code: 0, output: "" };
+		},
+		capture: async () => ({ code: 1, output: "" }),
+		fail: (message) => {
+			throw new Error(message);
+		},
+		askText: async () => "",
+		confirm: async () => true,
+		confirmNo: async () => false,
+		approveDestroy: async () => false,
+		findBinary: () => null,
+		promptText,
+		tokenText,
+		modelText,
+		portOf,
+		textOf,
+		stage,
+		ensureBundle
+	};
+}
+
+/** Run the real upgrade with `GET /health` answering, and collect what it printed. */
+async function upgradeKeeping(name, values) {
+	globalThis.fetch = async () => ({ ok: true });
+	try {
+		return await withLogs(() => realServer.upgrade(upgradeCtx(name, values)));
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+}
+
+const keptLogs = await upgradeKeeping("keepbot", { dir: keepRoot });
+const keptEnv = readFileSync(keepEnvPath, "utf8");
+check("server upgrade 는 옵션이 없으면 PORT 를 지킨다 (8787 로 되돌리지 않는다)", keptEnv.includes("PORT=9123\n"), keptEnv);
+check("server upgrade 는 옵션이 없으면 DEFAULT_MODEL 을 지킨다", keptEnv.includes("DEFAULT_MODEL=gemini-2.5-flash\n"), keptEnv);
+check("server upgrade 는 옵션이 없으면 GEMINI_API_KEY 를 지킨다", keptEnv.includes("GEMINI_API_KEY='keep-gemini-key'"), keptEnv);
+check("server upgrade 는 옵션이 없으면 AUTH_TOKEN 을 지킨다", keptEnv.includes("AUTH_TOKEN='keep-token-1234'"), keptEnv);
+check(
+	"server upgrade 는 옵션이 없으면 여러 줄 SYSTEM_PROMPT 를 지킨다",
+	keptEnv.includes(`SYSTEM_PROMPT='${keepPrompt}'`),
+	keptEnv
+);
+check(
+	"Upgrade plan 이 지킨 값을 kept 로 보여준다",
+	["Port: 9123 (kept)", "Default model: gemini-2.5-flash (kept)", "Gemini key: kept", "Auth token: kept (…1234)"].every((line) =>
+		keptLogs.some((text) => text.includes(line))
+	),
+	keptLogs.filter((text) => text.startsWith("  - ")).join(" | ")
+);
+
+const modelLogs = await upgradeKeeping("keepbot", { dir: keepRoot, model: "gemini-2.5-flash-lite" });
+const modelEnv = readFileSync(keepEnvPath, "utf8");
+check(
+	"--model 만 주면 모델만 바뀐다",
+	modelEnv.includes("DEFAULT_MODEL=gemini-2.5-flash-lite\n") && !modelEnv.includes("DEFAULT_MODEL=gemini-2.5-flash\n"),
+	modelEnv
+);
+check(
+	"--model 만 줘도 PORT·키·토큰·프롬프트는 지킨다",
+	modelEnv.includes("PORT=9123\n") &&
+		modelEnv.includes("GEMINI_API_KEY='keep-gemini-key'") &&
+		modelEnv.includes("AUTH_TOKEN='keep-token-1234'") &&
+		modelEnv.includes(`SYSTEM_PROMPT='${keepPrompt}'`),
+	modelEnv
+);
+check(
+	"Upgrade plan 이 바뀐 모델만 updated 로 보여준다",
+	modelLogs.some((text) => text.includes("Default model: gemini-2.5-flash-lite (updated)")) &&
+		modelLogs.some((text) => text.includes("Gemini key: kept")) &&
+		modelLogs.some((text) => text.includes("Port: 9123 (kept)")),
+	modelLogs.filter((text) => text.startsWith("  - ")).join(" | ")
+);
+
+await upgradeKeeping("keepbot", { dir: keepRoot, port: "9999" });
+const portEnv = readFileSync(keepEnvPath, "utf8");
+check(
+	"--port 를 주면 포트만 바뀐다",
+	portEnv.includes("PORT=9999\n") && portEnv.includes("GEMINI_API_KEY='keep-gemini-key'") && portEnv.includes("AUTH_TOKEN='keep-token-1234'"),
+	portEnv
+);
+
+const ghostRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const ghostError = await errorOf(() => realServer.upgrade(upgradeCtx("ghostbot", { dir: ghostRoot })));
+check(
+	"server upgrade 는 agent.env 이 없으면 멈춘다",
+	ghostError !== null && ghostError.message.includes("No agent named ghostbot at"),
+	String(ghostError?.message)
+);
+check(
+	"server upgrade 안내가 create 명령이다",
+	ghostError !== null && ghostError.message.includes("ownagent create ghostbot --target server"),
+	String(ghostError?.message)
+);
+check("server upgrade 는 없는 에이전트에 아무것도 쓰지 않는다", !existsSync(join(ghostRoot, "agents", "ghostbot")));
+rmSync(keepRoot, { recursive: true, force: true });
+rmSync(ghostRoot, { recursive: true, force: true });
+
 // ── server: 포트 충돌을 파일을 쓰기 전에 막고, 시작 직후 죽은 프로세스를 성공으로 넘기지 않는다 (회귀) ──
 // 다른 프로세스가 /health 에 200 을 주는 포트로 새 에이전트를 띄우면, 새 프로세스는 EADDRINUSE 로
 // 죽었는데도 “/health 가 대답했다”는 이유로 배포가 성공한 것처럼 보였다(그 뒤 /_import 는 401).
@@ -1246,38 +1380,38 @@ rmSync(busyRoot, { recursive: true, force: true });
 
 // (2) 방금 띄운 pid 가 이미 죽었으면, 그 포트에서 대답하는 다른 프로세스의 /health 에 속지 않는다.
 const dead = spawnSync(process.execPath, ["-e", ""]);
-const ghostRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
-const ghostDir = join(ghostRoot, "agents", "ghostbot");
-const ghostCtx = recordingCtx("ghostbot", { dir: ghostRoot }, () => ({ code: 1, output: "" }));
-ghostCtx.ctx.portOf = () => 8787;
-ghostCtx.ctx.run = async (command, args, shown) => {
+const crashRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const crashDir = join(crashRoot, "agents", "ghostbot");
+const crashCtx = recordingCtx("ghostbot", { dir: crashRoot }, () => ({ code: 1, output: "" }));
+crashCtx.ctx.portOf = () => 8787;
+crashCtx.ctx.run = async (command, args, shown) => {
 	// startCommand 가 하는 일: pid 를 적는다. 다만 그 프로세스는 곧바로 죽는다.
-	mkdirSync(ghostDir, { recursive: true });
-	writeFileSync(join(ghostDir, "pid"), `${dead.pid}\n`);
-	writeFileSync(join(ghostDir, "ownagent.log"), "Error: listen EADDRINUSE: address already in use 0.0.0.0:8787\n");
-	ghostCtx.ran.push({ command, args, shown });
+	mkdirSync(crashDir, { recursive: true });
+	writeFileSync(join(crashDir, "pid"), `${dead.pid}\n`);
+	writeFileSync(join(crashDir, "ownagent.log"), "Error: listen EADDRINUSE: address already in use 0.0.0.0:8787\n");
+	crashCtx.ran.push({ command, args, shown });
 	return { code: 0, output: "" };
 };
-const ghostFetch = globalThis.fetch;
+const crashFetch = globalThis.fetch;
 globalThis.fetch = async () => ({ ok: true }); // 8787 에서 다른 프로세스가 /health 에 답한다
-const ghostError = await errorOf(() => realServer.deploy(ghostCtx.ctx));
-globalThis.fetch = ghostFetch;
+const crashError = await errorOf(() => realServer.deploy(crashCtx.ctx));
+globalThis.fetch = crashFetch;
 check(
 	"server 는 시작 직후 죽은 프로세스를 배포 성공으로 넘기지 않는다",
-	ghostError !== null && ghostError.message.includes("not running"),
-	String(ghostError?.message)
+	crashError !== null && crashError.message.includes("not running"),
+	String(crashError?.message)
 );
 check(
 	"그 실패가 EADDRINUSE 와 --port 를 알려 준다",
-	ghostError !== null && ghostError.message.includes("EADDRINUSE") && ghostError.message.includes("--port"),
-	String(ghostError?.message)
+	crashError !== null && crashError.message.includes("EADDRINUSE") && crashError.message.includes("--port"),
+	String(crashError?.message)
 );
 check(
 	"그 실패가 ownagent.log 마지막 줄을 보여 준다",
-	ghostError !== null && ghostError.message.includes("listen EADDRINUSE: address already in use 0.0.0.0:8787"),
-	String(ghostError?.message)
+	crashError !== null && crashError.message.includes("listen EADDRINUSE: address already in use 0.0.0.0:8787"),
+	String(crashError?.message)
 );
-rmSync(ghostRoot, { recursive: true, force: true });
+rmSync(crashRoot, { recursive: true, force: true });
 
 // (3) --host 면 SSH 로 그 머신의 LISTEN 소켓을 한 번 읽어 포트 점유를 판단한다.
 const ssListing = (ports) =>
