@@ -4,6 +4,7 @@
  *
  *   ownagent create <name>   where it runs, the key, the token — then the URL and token
  *   ownagent upgrade <name>  replace the code, keep the conversations and the token
+ *   ownagent ext <cmd> <name>  the package extensions it bundles: list, install, remove
  *   ownagent list            what each target holds now: name, URL, state
  *   ownagent move <name>     export there, create here, import here, delete there
  *   ownagent delete <name>   remove the agent and its data completely
@@ -17,6 +18,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ImportResult, Snapshot } from "../agent/ownership.ts";
+import { carriedSpecs } from "./lib/extensions.ts";
 import {
 	NAME,
 	approveDestroy,
@@ -39,6 +41,7 @@ import {
 	stage,
 	textOf,
 	tokenText,
+	type StoredExtensions,
 	type Target,
 	type TargetContext,
 	type TargetList,
@@ -65,6 +68,7 @@ const BOOLEAN_FLAGS = new Set([
 	"dry-run",
 	"yes",
 	"generate-token",
+	"no-ext",
 	"help",
 	"version",
 	"emit-secret"
@@ -192,6 +196,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"Usage (run 'npx ownagent …' when not installed)",
 		"  ownagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
 		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations, settings and AUTH_TOKEN",
+		"  ownagent ext <list|install|remove> <name>  Package extensions: show them, add one, remove one (re-bundles and redeploys)",
 		"  ownagent list [--target a] [options]      Show the agents that run now (every target when --target is left out)",
 		"  ownagent move <name> [--from a] [--to b]  Move it whole (source /_export → create → /_import → verify → delete source)",
 		"  ownagent delete <name> [options]          Delete the agent and its data completely",
@@ -208,8 +213,10 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"",
 		"Common options",
 		"  --model <id>        Default model for this agent (DEFAULT_MODEL)",
-		"  --ext <pkg|path>    Bundle a pi-durable extension into the agent (repeatable; create, upgrade)",
+		"  --ext <pkg|path>    Bundle a pi-durable extension into the agent (repeatable; create, upgrade, ext, move)",
 		"                      A package name or a .ts/.js/.mjs file; switch it on or off in the web UI",
+		"                      create records the list; upgrade keeps it when --ext is left out; --ext replaces it",
+		"  --no-ext            Bundle none: upgrade drops the recorded list, create starts without one",
 		"  --prompt <text>     System prompt (SYSTEM_PROMPT)",
 		"  --prompt-file <p>   Read the system prompt from a file",
 		"  --token <secret>    Use this value as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)",
@@ -245,7 +252,15 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  ownagent list                     Ask every target what it holds and print name, URL and state",
 		"  ownagent list --target gcp        Only that target — an unusable one is an error there, not a skip",
 		"  A target tells its own agents apart without a local cache: cf by the AGENT Durable Object binding,",
-		"    gcp by FIRESTORE_DATABASE (<name>-db or agent-<name>), server by agents/<name>/agent.env (--dir, --host)"
+		"    gcp by FIRESTORE_DATABASE (<name>-db or agent-<name>), server by agents/<name>/agent.env (--dir, --host)",
+		"",
+		"Extensions (--ext)",
+		"  ownagent ext list mybot                   What it bundles now: package extensions (on/off, tools) and MCP servers",
+		"  ownagent ext install mybot ./my-ext.ts    Add to the recorded list and redeploy (the upgrade path)",
+		"  ownagent ext remove mybot my-ext          Remove one, by package, path or extension name",
+		"  Every deployment records its list as PACKAGE_EXTENSIONS beside its settings (cf vars, gcp env, server agent.env),",
+		"    so an upgrade with no --ext keeps it; --ext replaces it and --no-ext clears it. A move carries it.",
+		"  ext asks which target when --target is left out, like create and upgrade; --dry-run plans without deploying."
 	];
 	return `${lines.join("\n")}\n`;
 }
@@ -269,7 +284,6 @@ function toolsFor(values: Values, geminiKey: string): TargetListContext {
 		findBinary,
 		promptText,
 		tokenText,
-		extensionSpecs,
 		modelText,
 		portOf,
 		textOf,
@@ -462,6 +476,258 @@ async function listAgents(targets: readonly Target[], values: Values): Promise<C
 		printList(target.key, target.title, found);
 	}
 	return { code: 0 };
+}
+
+/** One extension (or MCP server) as the running agent reports it on `GET /extensions`. */
+interface LiveExtension {
+	kind: string;
+	name: string;
+	enabled?: boolean;
+	tools?: string[];
+	specifier?: string;
+	url?: string;
+	status?: string;
+}
+
+/**
+ * What the deployment records about its `--ext` list: the target reads it back
+ * from the platform (cf vars, gcp environment, server `agent.env`). A target
+ * that has no such read answers with no record, which is not an error: an
+ * agent made before the record existed has none.
+ */
+async function storedExtensions(ctx: TargetContext, target: Target): Promise<StoredExtensions> {
+	if (target.installedExtensions === undefined) return { specs: [], from: `${target.key} does not record it` };
+	return target.installedExtensions(ctx);
+}
+
+/**
+ * The agent's own `GET /extensions`: every package extension with its switch and
+ * tools, and every MCP server. `--token` is used when given, otherwise the
+ * target's own record (cf vars, Cloud Run environment, `agent.env`).
+ */
+async function liveExtensions(
+	ctx: TargetContext,
+	target: Target,
+	values: Values
+): Promise<{ extensions?: LiveExtension[]; error?: string }> {
+	if (target.reach === undefined) return { error: `this target cannot say where ${ctx.name} answers` };
+	const found = await target.reach(ctx);
+	let token = textOf(values, "token", "--token");
+	if (token === "") token = found.token;
+	if (found.url === "") return { error: found.error ?? "the agent's address is unknown" };
+	if (token === "" && found.error !== undefined) return { error: found.error };
+	try {
+		const response = await call(`${found.url}/extensions`, token);
+		if (!response.ok) {
+			return {
+				error:
+					response.status === 401
+						? `GET /extensions answered 401 — the agent is locked; pass --token <AUTH_TOKEN>`
+						: `GET /extensions answered HTTP ${response.status}`
+			};
+		}
+		const body = (await response.json()) as { extensions?: LiveExtension[] };
+		return { extensions: Array.isArray(body.extensions) ? body.extensions : [] };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+/** The `ext list` report: the record the deployment keeps, then what the running agent answers. */
+function printExtensions(
+	name: string,
+	key: string,
+	stored: StoredExtensions,
+	live: { extensions?: LiveExtension[]; error?: string }
+): void {
+	console.log(`\n${name} · ${key}`);
+	const record =
+		stored.error === undefined
+			? `${stored.from}: ${stored.specs.length === 0 ? "no package extensions recorded" : `${stored.specs.length} recorded`}`
+			: `${stored.from} could not be read — ${stored.error}`;
+	console.log(`  Record: ${record}`);
+
+	const packages = (live.extensions ?? []).filter((extension) => extension.kind === "package");
+	const servers = (live.extensions ?? []).filter((extension) => extension.kind === "mcp");
+	console.log("\n  Package extensions");
+	if (live.error !== undefined) {
+		if (stored.specs.length === 0) console.log("    (none recorded)");
+		for (const spec of stored.specs) console.log(`    ${spec}`);
+		console.log(`    switch and tools unknown: ${live.error}`);
+	} else if (packages.length === 0) {
+		console.log("    (none)");
+	} else {
+		const width = Math.min(24, Math.max(...packages.map((extension) => extension.name.length)));
+		for (const extension of packages) {
+			const tools = (extension.tools ?? []).length === 0 ? "—" : (extension.tools ?? []).join(", ");
+			const specifier = (extension.specifier ?? "").padEnd(24);
+			console.log(
+				`    ${extension.name.padEnd(width)}  ${extension.enabled === true ? "on " : "off"}  ${specifier}  tools: ${tools}`
+			);
+		}
+		// A specifier the record names but the running bundle does not report: the
+		// deployment on the platform and the code it runs disagree, which is worth
+		// saying instead of hiding behind a count.
+		const running = new Set(packages.map((extension) => extension.specifier ?? "").filter((specifier) => specifier !== ""));
+		for (const spec of stored.specs) {
+			if (!running.has(spec)) console.log(`    ${spec}  (recorded, not in the running agent — the next upgrade bundles it)`);
+		}
+	}
+	console.log("\n  MCP servers");
+	if (live.error !== undefined) console.log("    (unknown: the agent could not be asked)");
+	else if (servers.length === 0) console.log("    (none)");
+	else {
+		const width = Math.min(24, Math.max(...servers.map((server) => server.name.length)));
+		for (const server of servers) {
+			const tools = (server.tools ?? []).length === 0 ? "—" : (server.tools ?? []).join(", ");
+			const state = `${server.enabled === true ? "on" : "off"}${server.status === undefined ? "" : ` (${server.status})`}`;
+			console.log(`    ${server.name.padEnd(width)}  ${state}  ${server.url ?? ""}  tools: ${tools}`);
+		}
+	}
+}
+
+/** One `ext install` / `ext remove` item, and whether it names something installed. */
+interface ExtChange {
+	/** The list after the change. */
+	next: string[];
+	/** The items that changed nothing: already there, or not installed. */
+	unchanged: string[];
+}
+
+/**
+ * `ext install`: the old list with each new spec appended once. A spec already
+ * in the list is left as it is, so running the same command twice changes nothing.
+ */
+function installInto(current: readonly string[], items: readonly string[]): ExtChange {
+	const next = [...current];
+	const unchanged: string[] = [];
+	for (const item of items) {
+		if (next.includes(item)) unchanged.push(item);
+		else next.push(item);
+	}
+	return { next, unchanged };
+}
+
+/**
+ * `ext remove`: drop every spec an item names — the spec itself (`./my-ext.ts`,
+ * `some-pkg`), its bare file name (`my-ext.ts`), or the extension name the
+ * running agent reports for it (`my_ext`), which is what a person sees in the UI.
+ */
+function removeFrom(current: readonly string[], items: readonly string[], live: readonly LiveExtension[]): ExtChange {
+	const names = new Map<string, string>();
+	for (const extension of live) {
+		if (extension.kind === "package" && extension.specifier !== undefined && extension.specifier !== "") {
+			names.set(extension.name, extension.specifier);
+		}
+	}
+	const drop = new Set<string>();
+	const unchanged: string[] = [];
+	for (const item of items) {
+		const matched: string[] = [];
+		for (const spec of current) {
+			const bare = spec.replace(/^.*[/\\]/, "");
+			const stem = bare.replace(/\.(?:[cm]?[jt]sx?)$/, "");
+			const byName = names.get(item);
+			if (spec === item || bare === item || stem === item || byName === spec) matched.push(spec);
+		}
+		if (matched.length === 0) unchanged.push(item);
+		for (const spec of matched) drop.add(spec);
+	}
+	return { next: current.filter((spec) => !drop.has(spec)), unchanged };
+}
+
+/** Whether two extension lists say the same thing, in the same order. */
+function sameSpecs(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((spec, index) => spec === right[index]);
+}
+
+/**
+ * `ownagent ext list|install|remove`: the package extensions an agent bundles,
+ * kept as `PACKAGE_EXTENSIONS` in its deployment and read back from it. `install`
+ * and `remove` change that record and redeploy through `upgrade`, so the code
+ * bundle and the record always agree; with nothing to change, nothing is
+ * deployed.
+ */
+async function extCommand(
+	positionals: readonly string[],
+	values: Values,
+	targets: readonly Target[]
+): Promise<CommandResult> {
+	const [sub, name, ...items] = positionals;
+	if (sub === undefined) {
+		console.error("\nUse: ownagent ext <list|install|remove> <name> [pkg|path ...]");
+		console.log(usage(targets));
+		return { code: 1 };
+	}
+	if (sub !== "list" && sub !== "install" && sub !== "remove") {
+		console.error(`\nUnknown ext command: ${sub}`);
+		console.log(usage(targets));
+		return { code: 1 };
+	}
+	if (name === undefined) {
+		console.error(`\nAn agent name is required.\nExample: ownagent ext ${sub} my-agent${sub === "list" ? "" : " ./my-ext.ts"}`);
+		return { code: 1 };
+	}
+	if (!NAME.test(name)) {
+		console.error(
+			`\nInvalid agent name: ${JSON.stringify(name)}\n` +
+				"Use lowercase letters, digits and hyphens only, within 63 characters, and do not start or end with a hyphen."
+		);
+		return { code: 1 };
+	}
+	const target = await chooseTarget(targets, values, "deploy");
+	const ctx = contextFor(target, name, values, "");
+	const stored = await storedExtensions(ctx, target);
+	const live = await liveExtensions(ctx, target, values);
+
+	if (sub === "list") {
+		printExtensions(name, target.key, stored, live);
+		return { code: 0 };
+	}
+
+	const wanted = items.map((item) => item.trim()).filter((item) => item !== "");
+	if (wanted.length === 0) {
+		console.error(`\nName at least one package or path to ${sub === "install" ? "add" : "remove"}.\n  Example: ownagent ext ${sub} ${name} ./my-ext.ts`);
+		return { code: 1 };
+	}
+	if (stored.error !== undefined) {
+		fail(
+			`Could not read the extensions ${name} has on ${target.key}: ${stored.error}\n` +
+				"  Nothing was changed: the new list is built from the recorded one, and without it the\n" +
+				"  deploy would drop the extensions that are already there.\n" +
+				`  Name the whole list yourself: ownagent upgrade ${name} --target ${target.key} --ext <pkg|path> ...\n` +
+				(stored.error.includes("no ") ? `  Or create it: ownagent create ${name} --target ${target.key}` : "")
+		);
+	}
+
+	const change = sub === "install" ? installInto(stored.specs, wanted) : removeFrom(stored.specs, wanted, live.extensions ?? []);
+	if (sub === "remove" && live.error !== undefined) {
+		console.log(`  The running agent's extension names could not be read (${live.error}), so only a package or path can be matched.`);
+	}
+	for (const item of change.unchanged) {
+		console.log(
+			`  ${sub === "install" ? "already installed (left as it is)" : "not installed (nothing to remove)"}: ${item}`
+		);
+	}
+	if (sameSpecs(change.next, stored.specs)) {
+		console.log(`\nNothing to change: ${name} on ${target.key} already bundles ${change.next.length === 0 ? "no extensions" : change.next.join(", ")}.`);
+		return { code: 0 };
+	}
+
+	const nextValues: Values = { ...values };
+	delete nextValues["no-ext"];
+	// `--ext` here is the whole list after the change, which the upgrade bundles
+	// and records again, so the next upgrade reads the same list back.
+	nextValues.ext = change.next;
+	console.log(`\nExtensions of ${name} on ${target.key}`);
+	console.log(`  - Before: ${stored.specs.length === 0 ? "none" : stored.specs.join(", ")}  — ${stored.from}`);
+	console.log(`  - After:  ${change.next.length === 0 ? "none" : change.next.join(", ")}`);
+	if (live.error !== undefined) console.log(`  - Switches could not be read: ${live.error}`);
+
+	const result = await target.upgrade(contextFor(target, name, nextValues, ""));
+	if (values["dry-run"] === true) return { code: 0 };
+	announce(name, target, result);
+	return { code: 0, url: result.url };
 }
 
 /** `fetch` with a bearer token, and the error body as the message. */
@@ -699,6 +965,15 @@ async function move(
 		`  - Source token: ${wantToken ? `read from the ${origin.key} target and kept on the source` : "given with --token and kept on the source"}`
 	);
 	console.log("  - Destination token: a new AUTH_TOKEN issued by the destination itself, printed below");
+	console.log(
+		`  - Extensions: ${
+			values["no-ext"] === true
+				? "none (--no-ext)"
+				: values.ext !== undefined
+					? `given with --ext (${extensionSpecs(values).join(", ")})`
+					: "kept from the source's record, so the destination is built with them too"
+		}`
+	);
 
 	if (dryRun) {
 		console.log("\nDry run. Nothing was looked up, exported, created or deleted.");
@@ -719,6 +994,27 @@ async function move(
 		console.log("\nThe source runs without AUTH_TOKEN — /_export is called with none, and the destination still gets a new one.");
 	}
 
+	// The extensions are code, not data: the destination has to be built with
+	// them, so the source's record is what a move carries. Without it a real
+	// build would arrive empty of the extensions the source has.
+	let carried: readonly string[] = [];
+	if (values["no-ext"] === true) carried = [];
+	else if (values.ext !== undefined) carried = extensionSpecs(values);
+	else {
+		const record = await storedExtensions(contextFor(origin, name, values, ""), origin);
+		if (record.error !== undefined) {
+			fail(
+				`Could not read the package extensions ${name} was built with on ${origin.key}: ${record.error}\n` +
+					"  Nothing was exported or created: moving without them would leave the destination\n" +
+					"  missing the extensions the source bundles.\n" +
+					`  Name them yourself: ownagent move ${name} --from ${origin.key} --to ${destination.key} --ext <pkg|path> ...\n` +
+					`  Or move without extensions: ownagent move ${name} --from ${origin.key} --to ${destination.key} --no-ext`
+			);
+		}
+		carried = record.specs;
+		if (carried.length > 0) console.log(`\nExtensions to carry (from ${record.from}): ${carried.join(", ")}`);
+	}
+
 	console.log(`\nExporting memory from the source: ${sourceUrl}/_export`);
 	const snapshot = await calls.export(sourceUrl, sourceToken);
 	console.log(
@@ -731,6 +1027,8 @@ async function move(
 	delete valuesForTarget.token;
 	delete valuesForTarget.from;
 	delete valuesForTarget.to;
+	if (carried.length > 0) valuesForTarget.ext = [...carried];
+	else if (values.ext === undefined) delete valuesForTarget.ext;
 	const geminiKey = destination.needsKey ? await geminiKeyFor(valuesForTarget, false) : "";
 	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, geminiKey));
 	const destinationToken = created.token ?? "";
@@ -834,6 +1132,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 	if (command === "create") return create(rest, values, targets);
 	if (command === "list") return listAgents(targets, values);
 	if (command === "upgrade") return upgrade(rest, values, targets);
+	if (command === "ext") return extCommand(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
 	if (command === "move")
 		return move(rest, values, targets, calls, {
