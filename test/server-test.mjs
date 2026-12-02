@@ -303,8 +303,14 @@ try {
 		!runStream.includes("Dynamic require of"),
 		`Dynamic require of ${runStream.match(/Dynamic require of \\?"([^"\\]*)/)?.[1] ?? "?"}`
 	);
-	// 실제 실행 한 번이 대화를 만들고 첫 질문을 제목으로 남긴다 (모델은 가짜 열쇠로 실패해도).
+	// 실제 실행 한 번이 대화를 만들고, /run 이 시작하자마자 묶은 threadId 로 그 대화를
+	// 보여 주며 첫 질문을 제목으로 남긴다 (모델은 가짜 열쇠로 실패해도).
 	const runThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
+	check(
+		"POST /run 의 threadId 가 /threads 에 그대로 보인다",
+		runThreads.threads.some((info) => info.id === "bundle-regression"),
+		JSON.stringify(runThreads)
+	);
 	check(
 		"첫 실행의 질문이 대화 제목으로 남는다",
 		runThreads.threads.some((thread) => thread.title === "안녕"),

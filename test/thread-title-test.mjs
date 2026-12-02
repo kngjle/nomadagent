@@ -226,11 +226,13 @@ const old = w.session("4");
 old.page.push(answer(4, "  옛  대화의\n마지막 답 "));
 
 const list = await agent.listThreads();
+// /threads 는 대화를 그 실행이 받은 threadId 로 부르고, threadId 가 없는 옛 대화만 session id 로 남는다.
 const byId = new Map(list.map((info) => [info.id, info]));
-check("제목이 있는 대화는 title 로 온다", byId.get("1")?.title === "첫 질문입니다 반가워요", JSON.stringify(byId.get("1")));
+check("대화는 실행이 받은 threadId 로 온다", byId.has("thr-1") && byId.has("thr-2"), list.map((info) => info.id).join(","));
+check("제목이 있는 대화는 title 로 온다", byId.get("thr-1")?.title === "첫 질문입니다 반가워요", JSON.stringify(byId.get("thr-1")));
 check("제목이 있으면 기록을 읽지 않는다", !w.entriesCalls.has("1"), `${w.entriesCalls.get("1")}회`);
-check("제목이 있으면 lastAnswer 도 쓰지 않는다", byId.get("1")?.lastAnswer === undefined, JSON.stringify(byId.get("1")));
-check("제목은 목록에서 우선이다", byId.get("2")?.title?.length === 120, JSON.stringify(byId.get("2")));
+check("제목이 있으면 lastAnswer 도 쓰지 않는다", byId.get("thr-1")?.lastAnswer === undefined, JSON.stringify(byId.get("thr-1")));
+check("제목은 목록에서 우선이다", byId.get("thr-2")?.title?.length === 120, JSON.stringify(byId.get("thr-2")));
 check("제목이 없는 옛 대화는 마지막 답으로 온다", byId.get("4")?.lastAnswer === "옛 대화의 마지막 답", JSON.stringify(byId.get("4")));
 check("제목이 없을 때만 기록을 한 번 읽는다", w.entriesCalls.get("4") === 1, `${w.entriesCalls.get("4")}회`);
 check("제목이 없는 대화에는 title 이 없다", byId.get("4")?.title === undefined, JSON.stringify(byId.get("4")));
