@@ -1,19 +1,30 @@
 /**
  * One agent's Firestore database, as the CLI makes and removes it: the name
- * rule (`<이름>-db`), the `__name__` descending indexes the Firestore storage
+ * rule (`agent-<이름>`), the `__name__` descending indexes the Firestore storage
  * reads with, and deleting the whole database.
  *
  * An agent owns a database, so removing the agent removes documents and
  * indexes in one operation, and nothing of another agent's database — or the
  * project's `(default)` — is touched. Only the Admin REST API is used: no
  * package, no client library.
+ *
+ * The `agent-` prefix is what makes every agent name an agent can have a usable
+ * database: Firestore wants a lowercase letter first, and an agent name may
+ * start with a digit. It also names the owner of a database in the project's
+ * list, beside the other `agent-*` ones.
  */
 
 /** The Firestore Admin v1 REST root. */
 export const FIRESTORE_ADMIN = "https://firestore.googleapis.com/v1";
 
-/** What an agent's database is called: its name plus this. */
-export const DATABASE_SUFFIX = "-db";
+/** What an agent's database is called: this, then the agent's name. */
+export const DATABASE_PREFIX = "agent-";
+
+/** Firestore's longest database name. */
+const MAX_DATABASE_ID = 63;
+
+/** The longest agent name whose database (`agent-` + name) still fits Firestore's 63. */
+export const MAX_AGENT_NAME = MAX_DATABASE_ID - DATABASE_PREFIX.length;
 
 /** How long deleting a database is waited for, and how often it is checked. */
 export const DELETE_WAIT_MS = 10 * 60 * 1000;
@@ -24,25 +35,27 @@ export const INDEX_WAIT_MS = 10 * 60 * 1000;
 export const INDEX_POLL_MS = 10 * 1000;
 
 /**
- * The collections read newest-first, so each needs a `__name__ DESCENDING`
+ * The pi collections read newest-first, so each needs a `__name__ DESCENDING`
  * index: `src/runtimes/firestore.ts` reads the first three that way, and pi's
- * storage contract scans the last three newest-first too.
+ * storage contract scans the last three newest-first too. The names carry the
+ * `pi_` prefix pi's collections have there, and the agent's own collections
+ * (`mcp`, `threads`) need none: they are only read ascending.
  */
 export const FIRESTORE_INDEXES = [
-	{ collection: "documents", usedBy: "findDocument · findLatestRevision (latest revision)" },
-	{ collection: "convHeads", usedBy: "findLatestHeadMarker (last head)" },
-	{ collection: "entries", usedBy: "entrySegment (order descending) — reading the latest answer" },
-	{ collection: "conversations", usedBy: "scanRecords (order descending)" },
-	{ collection: "tasks", usedBy: "scanRecords (order descending)" },
-	{ collection: "submissions", usedBy: "scanRecords (order descending)" }
+	{ collection: "pi_documents", usedBy: "findDocument · findLatestRevision (latest revision)" },
+	{ collection: "pi_convHeads", usedBy: "findLatestHeadMarker (last head)" },
+	{ collection: "pi_entries", usedBy: "entrySegment (order descending) — reading the latest answer" },
+	{ collection: "pi_conversations", usedBy: "scanRecords (order descending)" },
+	{ collection: "pi_tasks", usedBy: "scanRecords (order descending)" },
+	{ collection: "pi_submissions", usedBy: "scanRecords (order descending)" }
 ];
 
 /** Every index has the same shape: `__name__`, descending. */
 export const INDEX_FIELDS = [{ fieldPath: "__name__", order: "DESCENDING" }];
 
-/** The database an agent's name makes. */
+/** The database an agent's name makes (`agent-<name>`). */
 export function databaseIdFor(agentName: string): string {
-	return `${agentName}${DATABASE_SUFFIX}`;
+	return `${DATABASE_PREFIX}${agentName}`;
 }
 
 /**
@@ -52,12 +65,18 @@ export function databaseIdFor(agentName: string): string {
  * letter, lowercase letters, digits and hyphens only, ends with a letter or
  * digit, 4 to 63 characters. `(default)` is the project's own database and is
  * never an agent's. Names starting `goog` are reserved by Google.
+ *
+ * `databaseIdFor` puts `agent-` in front, so the rule lands on the agent's name:
+ * it may start with a digit or read `goog…` (the prefix does), it may not end
+ * with a hyphen, and it is at most `MAX_AGENT_NAME` (57) characters.
  */
 export function databaseIdError(database: string): string | null {
 	if (typeof database !== "string" || database === "") return "the database name is empty.";
-	if (database === "(default)") return "`(default)` is not an agent's own database — an agent uses `<name>-db`.";
+	if (database === "(default)") return "`(default)` is not an agent's own database — an agent uses `agent-<name>`.";
 	if (database.length < 4) return `it must be at least 4 characters starting with a lowercase letter (currently ${database.length}).`;
-	if (database.length > 63) return `it must be at most 63 characters (currently ${database.length}).`;
+	if (database.length > MAX_DATABASE_ID) {
+		return `it must be at most ${MAX_DATABASE_ID} characters (currently ${database.length}) — an agent name of at most ${MAX_AGENT_NAME}.`;
+	}
 	if (!/^[a-z]/.test(database)) return "it must start with a lowercase letter.";
 	if (!/^[a-z0-9-]+$/.test(database)) return "only lowercase letters, digits and hyphens (-) are allowed.";
 	if (!/[a-z0-9]$/.test(database)) return "it must end with a lowercase letter or digit.";

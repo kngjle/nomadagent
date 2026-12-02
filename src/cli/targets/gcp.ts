@@ -3,7 +3,7 @@
  *
  * One container runs `dist/node-server.mjs` (the same bundle a plain server
  * runs), and its conversations live in Firestore — this agent's own database,
- * `<name>-db`, at its root. The database is created with the indexes the
+ * `agent-<name>`, at its root. The database is created with the indexes the
  * Firestore storage reads by, and `delete` takes the database with the
  * service, so nothing of this agent is left in the project.
  *
@@ -16,10 +16,13 @@ import { join } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
 import {
 	fail,
+	type ListedAgent,
 	type SourceFound,
 	type SourceLookup,
 	type Target,
 	type TargetContext,
+	type TargetList,
+	type TargetListContext,
 	type TargetResult
 } from "../kit.ts";
 import {
@@ -36,7 +39,9 @@ import {
 	ensureGcloud,
 	ensureGcloudAuth,
 	ensureGeminiKey,
+	gcloudProblem,
 	gcpHint,
+	projectOr,
 	resolveProject
 } from "../lib/gcloud.ts";
 
@@ -61,7 +66,7 @@ function databaseOf(ctx: TargetContext): string {
 		ctx.fail(
 			`Cannot use the Firestore database ${JSON.stringify(database)} for agent name ${JSON.stringify(ctx.name)}.\n` +
 				`  Reason: ${problem}\n` +
-				"  This target gives each agent its own database (<name>-db).\n" +
+				"  This target gives each agent its own database (agent-<name>).\n" +
 				"  Rename the agent, or use --target cf or --target server."
 		);
 	}
@@ -377,7 +382,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
 	console.log("  - Runtime: 1 Cloud Run instance (max-instances=1) · 3600 s request timeout · 512Mi memory");
 	console.log(`  - Storage: Firestore database ${database} (${region}, FIRESTORE_NATIVE) — documents at the database root`);
-	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's <name>-db");
+	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's agent-* database");
 	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · asked for before the deploy, READY checked after it)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
 	console.log(`  - Default model: ${model}`);
@@ -520,7 +525,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 					: `keep — ${database} (a later deploy continues from it)`
 		}`
 	);
-	console.log("    (The (default) database and other agents' <name>-db are not touched)");
+	console.log("    (The (default) database and other agents' agent-* databases are not touched)");
 	console.log("\ngcloud commands to run");
 	console.log(`  gcloud run services delete ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --quiet`);
 
@@ -651,15 +656,87 @@ function envIn(tree: unknown, key: string): string {
 	return "";
 }
 
+/**
+ * Whether a Cloud Run service is one of this tool's agents: its container talks
+ * to the Firestore database an agent gets — `<name>-db`, or `agent-<name>` when
+ * a build puts the prefix in front. A service on `(default)` or on a database
+ * that is not its own name is the project's own and is left out.
+ */
+function isAgentService(name: string, database: string): boolean {
+	return database === `${name}-db` || database === `agent-${name}`;
+}
+
+/** A JSON array from a command's output, which may print a banner first; `undefined` when it is not one. */
+function jsonArray(output: string): unknown[] | undefined {
+	const start = output.indexOf("[");
+	if (start === -1) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(output.slice(start));
+		return Array.isArray(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * `list`: the Cloud Run services whose container holds an agent's own Firestore
+ * database — every region, or the one `--region` names. Nothing local is kept:
+ * the service list and its environment are what gcloud answers now.
+ */
+async function list(ctx: TargetListContext): Promise<TargetList> {
+	const problem = await gcloudProblem(ctx);
+	if (problem !== "") return { agents: [], skipped: problem };
+	const project = await projectOr(ctx, ctx.textOf(ctx.values, "project", "--project"));
+	if (project === "") {
+		return { agents: [], skipped: "no Google Cloud project — pass --project or run `gcloud config set project <id>`" };
+	}
+	const region = ctx.textOf(ctx.values, "region", "--region");
+	const place = region === "" ? "--platform=managed" : `--region=${region}`;
+	const listed = await ctx.capture(
+		"gcloud",
+		["run", "services", "list", `--project=${project}`, place, "--format=json"],
+		`gcloud run services list --project=${project} ${place} --format=json`,
+		undefined,
+		false
+	);
+	if (listed.code !== 0) {
+		gcpHint(listed.output);
+		return { agents: [], skipped: "gcloud could not list the Cloud Run services" };
+	}
+	const services = jsonArray(listed.output);
+	if (services === undefined) return { agents: [], skipped: "gcloud's answer was not a JSON list" };
+	const agents: ListedAgent[] = [];
+	for (const service of services) {
+		const name = at(service, ["metadata", "name"]);
+		const database = envIn(service, "FIRESTORE_DATABASE");
+		if (name === "" || !isAgentService(name, database)) continue;
+		const model = envIn(service, "DEFAULT_MODEL");
+		const where =
+			at(service, ["metadata", "labels", "cloud.googleapis.com/location"]) ||
+			at(service, ["metadata", "labels", "run.googleapis.com/region"]);
+		agents.push({
+			name,
+			url: at(service, ["status", "url"]) || at(service, ["status", "address", "url"]),
+			details: [
+				...(where === "" ? [] : [where]),
+				...(model === "" ? [] : [`model ${model}`]),
+				`Firestore ${database}`
+			]
+		});
+	}
+	return { agents };
+}
+
 export const gcp: Target = {
 	key: "gcp",
 	title: "GCP Cloud Run + Firestore",
 	detail:
-		"Needs a billing account, and runs serverless within the monthly free tier. Conversations stay in this agent's own Firestore database (<name>-db).",
+		"Needs a billing account, and runs serverless within the monthly free tier. Conversations stay in this agent's own Firestore database (agent-<name>).",
 	models: MODELS,
 	needsKey: true,
 	deploy,
 	upgrade,
 	destroy,
-	locate
+	locate,
+	list
 };

@@ -54,6 +54,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
+| `ownagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
 | `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
 | `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
 
@@ -72,13 +73,21 @@ anything and prints the `ownagent upgrade <name> --target <target>` command, whi
 code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
 the old one is deleted first.
 
+`list` asks each target where its own agents are, so it needs no local state: `cf` reads the
+account's Workers through the Cloudflare API and keeps the ones whose settings bind the `AGENT`
+Durable Object, `gcp` lists Cloud Run services and keeps the ones whose container uses an agent's
+Firestore database (`<name>-db`, or `agent-<name>`), and `server` reads `agents/<name>/agent.env`
+under `--dir` (default `~/.ownagent`), over SSH with `--host`. A target that cannot be read at all
+(no Wrangler login, no `gcloud`, an SSH host that is down) is one `skipped:` line and the other
+targets still answer — unless `--target` named that target, in which case the command fails.
+
 ### Examples
 
 ```bash
 # Cloudflare — starts on the free tier, no card required (Workers AI models)
 ownagent create mybot --target cf
 
-# GCP — Cloud Run plus this agent's own Firestore database, mybot-db
+# GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
 ownagent create mybot --target gcp --project my-project --region us-central1
 #   without a Gemini key it issues one in the same project and injects it
 
@@ -94,6 +103,11 @@ ownagent move mybot --from cf --to gcp
 
 # New code, same memory
 ownagent upgrade mybot --target cf
+
+# What is out there now — every target, or one of them
+ownagent list
+ownagent list --target gcp --project my-project
+ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # Gone, with its data
 ownagent delete mybot --target gcp --delete-data
@@ -176,9 +190,16 @@ retry or remove either side by hand.
 
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
-| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
-| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service, and the database with `--delete-data` |
-| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | A SQLite file under that folder | Stops the process and removes the folder |
+| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite (`pi_*` tables) | Goes with the Worker |
+| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service, and the database with `--delete-data` |
+| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
+
+One database per agent, in every target, and each layer's part of it is named for its owner:
+`pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
+SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
+agent's own tables — the AG-UI threads and the MCP servers — keep their names (`agui_threads`,
+`agui_state`, `mcp_servers`; `mcp`, `threads`, `threadStates`). A backup, a move or a delete is
+therefore one file or one database, and nothing of one layer can be left behind on its own.
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
 process writes a store. Requests get a 3600 s timeout and 512 MiB.
@@ -189,7 +210,7 @@ process writes a store. Requests get a 3600 s timeout and 512 MiB.
 npm install
 npm run check     # tsc for the Node side and for the Worker side
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
-npm test          # ownership/move, AG-UI and routes, server (SQLite and memory), CLI
+npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), CLI
 GEMINI_API_KEY=... npm run dev
 ```
 
@@ -217,7 +238,7 @@ src/
 │   ├── gcp-cloudrun.ts   Firestore runtime for Cloud Run
 │   └── firestore.ts      pi Storage on Firestore
 └── cli/
-    ├── index.ts          create · upgrade · move · delete
+    ├── index.ts          create · upgrade · list · move · delete
     ├── kit.ts            shared helpers and the target contract
     ├── targets/          cf.ts · gcp.ts · server.ts (the only platform-aware code)
     └── lib/              gcloud · Firestore Admin REST
@@ -232,6 +253,12 @@ src/
 - A `/_export` snapshot contains every conversation and the **header values of your MCP servers**
   (which may be credentials). It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
+- Storage names changed once, in both layouts: a `server` agent kept pi's data in a second file
+  (`data/pi.sqlite`), and a `gcp` agent's database was `<name>-db`; now there is one file
+  (`data/agent.sqlite`) and one database (`agent-<name>`). An agent made by an older version is not
+  migrated automatically — before upgrading it, take its state (`GET /_export`) and put it back into
+  the new one (`POST /_import`); the snapshots are the same format (`ownagent move` carries them
+  between two agents). The old file or database is left where it is: it is simply no longer read.
 
 ## License
 

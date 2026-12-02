@@ -18,6 +18,9 @@ export const GEMINI_API = "generativelanguage.googleapis.com";
 /** Cloud Run and Firestore both have a free tier in these US regions. */
 export const DEFAULT_REGION = "us-central1";
 
+/** The parts of a target context these reads use — a command and `list` both hand one. */
+type Context = Pick<TargetContext, "capture">;
+
 /** A Google Cloud project ID, as `gcloud projects list` prints one. */
 const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 
@@ -64,24 +67,30 @@ export function gcpHint(output: string): void {
 }
 
 /**
- * `gcloud --version` failed: is it only missing from PATH, with the SDK already
- * unpacked in `~/google-cloud-sdk`? Then run it from there instead of offering
- * to install it again.
+ * `gcloud` as this run can reach it. `gcloud --version` failed is usually only
+ * a missing PATH entry while the SDK itself is already unpacked in
+ * `~/google-cloud-sdk`, so that `bin` goes in front of PATH and the question is
+ * asked once more — instead of offering to install what is already there.
+ * `log` prints the `Found gcloud at …` note; `list` passes false so its own
+ * output stays clean.
  */
-async function fromSdkDirectory(ctx: TargetContext, failed: RunResult): Promise<RunResult> {
+async function findGcloud(ctx: Context, log = true): Promise<RunResult> {
+	const found = await ctx.capture("gcloud", ["--version"], "gcloud --version", undefined, log);
+	if (found.code === 0) return found;
 	const bin = sdkBin();
-	if (!existsSync(join(bin, "gcloud"))) return failed;
-	if ((process.env.PATH ?? "").split(delimiter).includes(bin)) return failed;
+	if (!existsSync(join(bin, "gcloud"))) return found;
+	if ((process.env.PATH ?? "").split(delimiter).includes(bin)) return found;
 	process.env.PATH = `${bin}${delimiter}${process.env.PATH ?? ""}`;
-	console.log(`\nFound gcloud at ${bin} — using it for this run (it was not on PATH).`);
-	console.log(`  Other shells find it after you add it yourself: export PATH="${bin}:$PATH"`);
-	return ctx.capture("gcloud", ["--version"], "gcloud --version");
+	if (log) {
+		console.log(`\nFound gcloud at ${bin} — using it for this run (it was not on PATH).`);
+		console.log(`  Other shells find it after you add it yourself: export PATH="${bin}:$PATH"`);
+	}
+	return ctx.capture("gcloud", ["--version"], "gcloud --version", undefined, log);
 }
 
 /** Make sure `gcloud` runs, installing it (interactively) when it is missing. */
 export async function ensureGcloud(ctx: TargetContext): Promise<void> {
-	let found = await ctx.capture("gcloud", ["--version"], "gcloud --version");
-	if (found.code !== 0) found = await fromSdkDirectory(ctx, found);
+	let found = await findGcloud(ctx);
 	if (found.code === 0) return;
 	if (ctx.dryRun) {
 		console.log("\nNote: gcloud is not installed. A real run would ask whether to install it.");
@@ -141,11 +150,13 @@ export async function ensureGcloud(ctx: TargetContext): Promise<void> {
  * (with exit code 0) must never be read as an account — otherwise the CLI
  * believes someone is signed in and never runs `gcloud auth login`.
  */
-async function activeAccounts(ctx: TargetContext): Promise<string[]> {
+async function activeAccounts(ctx: Context, log = true): Promise<string[]> {
 	const listed = await ctx.capture(
 		"gcloud",
 		["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
-		"gcloud auth list --filter=status:ACTIVE --format=value(account)"
+		"gcloud auth list --filter=status:ACTIVE --format=value(account)",
+		undefined,
+		log
 	);
 	if (listed.code !== 0) return [];
 	return listed.output
@@ -356,4 +367,34 @@ export async function accessToken(ctx: TargetContext): Promise<string> {
 		ctx.fail("Could not get a gcloud access token. Check the `gcloud auth login` state.");
 	}
 	return token;
+}
+
+/**
+ * Why gcloud cannot read a project right now, or `""` when it can. `list` asks
+ * this instead of `ensureGcloud`, which would install or sign in on the spot.
+ * It looks in `~/google-cloud-sdk/bin` the same way — quietly, without the
+ * `Found gcloud at …` note, so the list output stays clean.
+ */
+export async function gcloudProblem(ctx: Context): Promise<string> {
+	const found = await findGcloud(ctx, false);
+	if (found.code !== 0) return "gcloud is not installed (https://cloud.google.com/sdk/docs/install)";
+	if ((await activeAccounts(ctx, false)).length === 0) return "not signed in to gcloud (run `gcloud auth login`)";
+	return "";
+}
+
+/**
+ * The project a read-only command reads without asking: `--project`, else
+ * gcloud's default. `""` when neither names one.
+ */
+export async function projectOr(ctx: Context, given: string): Promise<string> {
+	if (given !== "") return given;
+	const configured = await ctx.capture(
+		"gcloud",
+		["config", "get-value", "project"],
+		"gcloud config get-value project",
+		undefined,
+		false
+	);
+	const value = configured.output.trim().split("\n").pop()?.trim() ?? "";
+	return configured.code === 0 && value !== "" && value !== "(unset)" ? value : "";
 }
