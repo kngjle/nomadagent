@@ -6,6 +6,7 @@
 //    `POST /_import` 를 받을 때 `saveState()` 가 `no such table: agui_threads` 로 실패했다.
 //  - 스레드 하나는 `agui_threads` 한 줄(세션·상태·제목)이고, 세 쓰기는 서로의 칸을 지우지 않는다.
 //    제목만 있는 줄(숫자 threadId 실행)은 세션이 없어 `list()` 에 들지 않는다.
+//  - 이 변경 전에 만든 표(thread_id, session_id NOT NULL)를 열면 링크는 지키고 칸을 더한다.
 //  - `importSnapshot()` 이 빈 표 위에 스레드를 그대로 넣는다 (move 가 부르는 `/_import` 의 순서).
 //  - 같은 스냅샷을 다시 넣으면 이미 있는 스레드를 건너뛴다.
 // `ctx.storage.sql` 과 같은 `exec(query, ...bindings)` 만 흉내 낸다 — node:sqlite 를 그 자리에 끼운다.
@@ -178,6 +179,24 @@ async function failureOf(run) {
 	check("제목만 있는 줄은 list() 에 없다", JSON.stringify(listed) === '["thr-one"]', JSON.stringify(listed));
 	check("그 제목은 그대로 읽힌다", (await threads.titles(["42"])).get("42") === "세션 id 로 붙인 제목");
 	check("그 줄에는 세션이 없다", (await threads.session("42")) === undefined);
+	sql.close();
+}
+
+// ── 예전 모양의 표(이 변경 전 배포)를 열면 링크를 지키고 칸을 더한다 ────────────
+{
+	const sql = sqlOver(":memory:");
+	sql.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)");
+	sql.exec("INSERT INTO agui_threads (thread_id, session_id) VALUES (?, ?)", "thr-old", "3");
+	const threads = new DurableThreads(sql);
+	check("예전 표의 링크는 그대로다", (await threads.session("thr-old")) === "3");
+	await threads.saveState("thr-old", { kept: true });
+	await threads.saveTitle("thr-old", "예전 대화");
+	check(
+		"예전 표에 상태·제목을 쓴다",
+		JSON.stringify(await threads.state("thr-old")) === '{"kept":true}' &&
+			(await threads.titles(["thr-old"])).get("thr-old") === "예전 대화"
+	);
+	check("예전 표의 목록도 그대로다", JSON.stringify(await threads.list()) === '["thr-old"]');
 	sql.close();
 }
 

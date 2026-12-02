@@ -28,6 +28,27 @@ export interface ThreadSql {
 /** How many thread ids one title query asks for: a Durable Object's SQLite binds a bounded number. */
 const TITLE_PAGE = 100;
 
+/**
+ * How to give an object's older `agui_threads` table the state and title
+ * columns (and a nullable session): nothing to run when the table already has
+ * them. The rows it already holds are thread → session links, kept as they are.
+ */
+function upgradeStatements(sql: ThreadSql): string[] {
+	const columns = sql
+		.exec<{ name: string; notnull: number }>("SELECT name, \"notnull\" FROM pragma_table_info('agui_threads')")
+		.toArray();
+	const byName = new Map(columns.map((column) => [column.name, Number(column.notnull)]));
+	const current = byName.has("state") && byName.has("title") && byName.get("session_id") === 0;
+	if (current) return [];
+	return [
+		"DROP TABLE IF EXISTS agui_threads_old",
+		"ALTER TABLE agui_threads RENAME TO agui_threads_old",
+		"CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT, state TEXT NOT NULL DEFAULT '{}', title TEXT)",
+		"INSERT INTO agui_threads (thread_id, session_id) SELECT thread_id, session_id FROM agui_threads_old",
+		"DROP TABLE agui_threads_old"
+	];
+}
+
 /** The object's AG-UI thread table: `agui_threads`. */
 export class DurableThreads implements AgentThreads {
 	private readonly sql: ThreadSql;
@@ -45,6 +66,12 @@ export class DurableThreads implements AgentThreads {
 		this.sql.exec(
 			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT, state TEXT NOT NULL DEFAULT '{}', title TEXT)"
 		);
+		// An object deployed from before this table had three columns still holds
+		// `agui_threads (thread_id, session_id NOT NULL)`: a state or a title has
+		// nowhere to go, and a row without a session cannot be written at all.
+		// Rebuild the table around the links it already has; the old state and
+		// title tables are not carried over.
+		for (const statement of upgradeStatements(this.sql)) this.sql.exec(statement);
 	}
 
 	async session(threadId: string): Promise<string | undefined> {

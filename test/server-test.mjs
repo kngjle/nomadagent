@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { openSqliteRuntime } from "../src/runtimes/node-server.ts";
 
 let passed = 0;
 const failures = [];
@@ -227,6 +228,26 @@ try {
 		tables.join(", ")
 	);
 	check("pi 의 표에 접두사 없는 사본이 없다", !tables.includes("conversations") && !tables.includes("entries"), tables.join(", "));
+
+	// 예전 모양의 파일(이 변경 전 배포)을 열면 링크는 지키고 새 칸을 더한다.
+	const legacyDir = mkdtempSync(join(tmpdir(), "ownagent-legacy-"));
+	const legacy = new DatabaseSync(join(legacyDir, "agent.sqlite"));
+	legacy.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)");
+	legacy.prepare("INSERT INTO agui_threads (thread_id, session_id) VALUES (?, ?)").run("thr-old", "3");
+	legacy.close();
+	const legacyRuntime = await openSqliteRuntime(legacyDir);
+	check("예전 파일의 링크는 그대로다", (await legacyRuntime.threads.session("thr-old")) === "3");
+	await legacyRuntime.threads.saveState("thr-old", { kept: true });
+	await legacyRuntime.threads.saveTitle("thr-old", "예전 대화");
+	const legacyState = await legacyRuntime.threads.state("thr-old");
+	check(
+		"예전 파일에 상태·제목을 쓴다",
+		JSON.stringify(legacyState) === '{"kept":true}' &&
+			(await legacyRuntime.threads.titles(["thr-old"])).get("thr-old") === "예전 대화",
+		JSON.stringify(legacyState)
+	);
+	await legacyRuntime.close();
+	rmSync(legacyDir, { recursive: true, force: true });
 
 	a = start(dataA, "sqlite");
 	check("다시 띄워도 뜬다", await a.ready());
