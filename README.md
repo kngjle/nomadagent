@@ -240,7 +240,7 @@ variables it accepts and stops, because it would have no model to answer with.
 | `GET /health` | Liveness — no token needed |
 | `GET /models` | Models this deployment can use, each with its provider, and its default |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
-| `GET /threads` | Recent threads (conversations), with each one's last answer |
+| `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and with its last answer |
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped) |

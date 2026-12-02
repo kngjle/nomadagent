@@ -141,9 +141,19 @@ export class Agent {
 	/**
 	 * `GET /threads`: the newest conversations, oldest first. A thread is one
 	 * pi session, so the list is pi's, with the last answer each one carries.
+	 *
+	 * Each one is named by the thread id a run was made on, not by pi's own
+	 * session id: `POST /run` is handed that thread id, and it is the only id a
+	 * client can name again. A session no thread names (one restored without
+	 * its threads, say) falls back to its session id, which `POST /run` takes as
+	 * a thread id too.
 	 */
 	async listThreads(): Promise<ThreadInfo[]> {
-		const sessions = await this.options.sessions.list();
+		const [sessions, threadIds] = await Promise.all([
+			this.options.sessions.list(),
+			this.options.threads.list()
+		]);
+		const threadBySession = await this.threadIdsBySession(threadIds);
 		const recent = sessions
 			.sort((a, b) => Number(b.id) - Number(a.id))
 			.slice(0, SESSION_LIMIT)
@@ -154,15 +164,42 @@ export class Agent {
 					.get(session.id)
 					.entries({ order: "descending" }, ANSWER_SCAN);
 				const info: ThreadInfo = {
-					id: session.id,
-					parent: session.parent,
+					id: threadBySession.get(session.id) ?? session.id,
 					busy: session.busy
 				};
+				// A fork is named the same way, so a client can follow either side.
+				if (session.parent !== undefined) {
+					info.parent = threadBySession.get(session.parent) ?? session.parent;
+				}
 				const answer = lastAnswer(page.items);
 				if (answer !== undefined) info.lastAnswer = answer;
 				return info;
 			})
 		);
+	}
+
+	/**
+	 * The thread id that names each session — `threadId -> session` read the
+	 * other way, so the list can hand a client the id it knows.
+	 *
+	 * A numeric thread id is a pi session id (`sessionForThread` reads it that
+	 * way unless a thread claims it), so it is left out: handed back as a
+	 * conversation's name, it would send the client to whichever session has
+	 * that number. Two threads on one session keep the first, so the name a
+	 * client sees is stable from one listing to the next.
+	 */
+	private async threadIdsBySession(threadIds: readonly string[]): Promise<Map<string, string>> {
+		const named = await Promise.all(
+			threadIds
+				.filter((threadId) => !SESSION_ID.test(threadId))
+				.map(async (threadId) => ({ threadId, sessionId: await this.options.threads.session(threadId) }))
+		);
+		const bySession = new Map<string, string>();
+		for (const { threadId, sessionId } of named) {
+			if (sessionId === undefined || bySession.has(sessionId)) continue;
+			bySession.set(sessionId, threadId);
+		}
+		return bySession;
 	}
 
 	/**
