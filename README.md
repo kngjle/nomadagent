@@ -26,7 +26,8 @@ a Node + SQLite process on any machine you can SSH into. The target needs no bui
 **2. Move freely across clouds (`move`).**
 There is no vendor lock-in because no target is special. The agent hands out its whole state through
 `GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
-and a health check — conversations, memory, documents, AG-UI threads and MCP servers included. The
+and a health check — conversations, memory, documents, AG-UI threads, MCP servers and extension
+switches included. The
 new agent issues its own `AUTH_TOKEN`, so nothing secret travels between platforms. Cloudflare ↔
 Cloud Run ↔ your server, in either direction.
 
@@ -118,6 +119,7 @@ ownagent delete mybot --target gcp --delete-data
 ```
 --target cf|gcp|server   Where it runs (asked with descriptions when omitted)
 --model <id>             Default model for this agent (DEFAULT_MODEL)
+--ext <pkg|path>         Bundle a pi-durable extension into the agent (repeatable; create, upgrade)
 --prompt <text>          System prompt (--prompt-file <path> reads it from a file)
 --token <secret>         Use this as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)
 --gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
@@ -156,11 +158,30 @@ Do not do that on a public address.
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
 | `GET /threads` | Recent threads (conversations), with each one's last answer |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
-| `POST /_import` | Restore a snapshot (records already present are skipped) |
+| `POST /_import` | Restore a snapshot (records already present are skipped; extension switches are re-applied) |
+| `GET /extensions` | Package extensions and MCP servers as one list, with the registry's tool names |
+| `POST /extensions/:name/toggle` | Switch one bundled package extension (`{ enabled }`) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
 | `POST /mcp/:id/toggle` · `POST /mcp/:id/refresh` · `DELETE /mcp/:id` | Enable or disable, reconnect, remove an MCP server |
 
 Everything except `/` and `/health` needs `Authorization: Bearer <AUTH_TOKEN>`.
+
+## Extensions
+
+Two kinds of extension reach the model's tool list, and the web UI's **Extensions** button shows
+both, each with a switch.
+
+| Kind | Where it comes from | What the UI does |
+|---|---|---|
+| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
+| **MCP** | A remote HTTP MCP server | Add one (URL, optional headers JSON), switch, reconnect, delete |
+
+A module given to `--ext` exports its extension as `default` or as `extension`, and its tools are
+named as it declares them. The bundle is built around the deployment's own runtime, so the target
+still needs no install step; a later `upgrade` without `--ext` removes it again.
+
+Each switch lives in the agent's database — the Durable Object's SQLite, the server's SQLite file,
+or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it when the agent moves.
 
 ```bash
 curl https://mybot.xxx.workers.dev/health
@@ -203,7 +224,7 @@ process writes a store. Requests get a 3600 s timeout and 512 MiB.
 npm install
 npm run check     # tsc for the Node side and for the Worker side
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
-npm test          # ownership/move, AG-UI and routes, server (SQLite and memory), CLI
+npm test          # ownership/move, AG-UI and routes, server (SQLite and memory), extensions, CLI
 GEMINI_API_KEY=... npm run dev
 ```
 
@@ -221,9 +242,10 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /threads · /run · /_export · /_import · /mcp · /
+│   ├── routes.ts         /health · /models · /threads · /run · /_export · /_import · /extensions · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
+│   ├── extensions.ts     bundled package extensions and their switches
 │   └── ui.ts             the single-page web chat
 ├── runtimes/             where the agent rides
 │   ├── cf-worker.ts      Cloudflare Worker + Durable Object
@@ -234,7 +256,7 @@ src/
     ├── index.ts          create · upgrade · list · move · delete
     ├── kit.ts            shared helpers and the target contract
     ├── targets/          cf.ts · gcp.ts · server.ts (the only platform-aware code)
-    └── lib/              gcloud · Firestore Admin REST
+    └── lib/              gcloud · Firestore Admin REST · --ext bundling
 ```
 
 ## Things to know
@@ -243,8 +265,8 @@ src/
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
 - Costs are zero within the free tiers (Workers AI, Cloud Run and Firestore monthly allowances) and
   billed only for what goes beyond them.
-- A `/_export` snapshot contains every conversation and the **header values of your MCP servers**
-  (which may be credentials). It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
+- A `/_export` snapshot contains every conversation, the **header values of your MCP servers**
+  (which may be credentials), and the extension switches. It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
 
 ## License
