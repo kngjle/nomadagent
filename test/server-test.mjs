@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Node 서버 시험 (`dist/node-server.mjs` 를 띄운다):
 //   node test/server-test.mjs
-//  - SQLite 모드: 대화 파일이 디스크에 생기고, 복원한 대화가 재시작 뒤에도 남는다.
+//  - SQLite 모드: 한 파일(`data/agent.sqlite`)만 생기고, pi 의 `pi_*` 테이블과 서버
+//    자신의 `agui_*`·`mcp_servers` 테이블이 그 파일에 함께 있다. 복원한 대화가
+//  재시작 뒤에도 남는다.
 //  - HTTP 로 옮기기: A 에서 /_export → B 에 /_import → B 의 /threads 에 그 대화가 보인다.
 //  - 메모리 모드(npm run dev): 디스크에 아무것도 남기지 않고, 다시 띄우면 비어 있다.
 //  - 번들 회귀: /run 이 모델을 부르는 자리에서 `Dynamic require of ...` 로 죽지 않는다.
@@ -10,6 +12,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 let passed = 0;
@@ -59,6 +62,31 @@ function snapshot() {
 		threads: [],
 		mcp: []
 	};
+}
+
+/** A SQLite file's table names, read straight from `sqlite_master`. */
+function tablesIn(file) {
+	const db = new DatabaseSync(file);
+	try {
+		return db
+			.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+			.all()
+			.map((row) => String(row.name));
+	} finally {
+		db.close();
+	}
+}
+
+/** How many rows a SQLite file's table holds (0 when the table is not there). */
+function rowsIn(file, table) {
+	const db = new DatabaseSync(file);
+	try {
+		const known = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+		if (known === undefined) return 0;
+		return Number(db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count);
+	} finally {
+		db.close();
+	}
 }
 
 /** Start the bundle in `dir` with `storage`, and wait for /health. */
@@ -117,8 +145,8 @@ try {
 	let a = start(dataA, "sqlite");
 	check("SQLite 모드가 뜬다", await a.ready(), a.output().slice(0, 400));
 	check(
-		"대화 자리 두 파일이 만들어진다",
-		existsSync(join(dataA, "data", "pi.sqlite")) && existsSync(join(dataA, "data", "agent.sqlite")),
+		"대화 자리는 한 파일(data/agent.sqlite)이다",
+		existsSync(join(dataA, "data", "agent.sqlite")) && !existsSync(join(dataA, "data", "pi.sqlite")),
 		dataA
 	);
 
@@ -146,10 +174,29 @@ try {
 	const code = await a.stop();
 	check("SIGTERM 으로 조용히 끝난다", code === 0, String(code));
 
+	const tables = tablesIn(join(dataA, "data", "agent.sqlite"));
+	check(
+		"pi 의 표가 `pi_` 접두사로 그 파일에 있다",
+		["pi_conversations", "pi_entries", "pi_tasks", "pi_submissions", "pi_documents"].every((name) => tables.includes(name)),
+		tables.join(", ")
+	);
+	check(
+		"서버 자신의 표(agui_threads·agui_state·mcp_servers)가 같은 파일에 공존한다",
+		["agui_threads", "agui_state", "mcp_servers"].every((name) => tables.includes(name)),
+		tables.join(", ")
+	);
+	check("pi 의 표에 접두사 없는 사본이 없다", !tables.includes("conversations") && !tables.includes("entries"), tables.join(", "));
+
 	a = start(dataA, "sqlite");
 	check("다시 띄워도 뜬다", await a.ready());
 	const kept = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
 	check("재시작 뒤에도 대화가 남아 있다 (SQLite)", kept.threads.length === 1, JSON.stringify(kept));
+	const reopened = tablesIn(join(dataA, "data", "agent.sqlite"));
+	check(
+		"재오픈 뒤에도 대화가 pi_conversations 에 있다",
+		rowsIn(join(dataA, "data", "agent.sqlite"), "pi_conversations") === 1 && !existsSync(join(dataA, "data", "pi.sqlite")),
+		`${reopened.join(", ")} · rows ${rowsIn(join(dataA, "data", "agent.sqlite"), "pi_conversations")}`
+	);
 
 	// ── 다른 저장소로 옮기기: A /_export → B /_import ─────────────────────
 	const dataB = join(base, "b");
