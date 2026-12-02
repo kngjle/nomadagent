@@ -4,7 +4,9 @@
 //  - pi 의 문서는 모두 `pi_` 접두사가 붙은 컬렉션에 쓴다 (pi_meta·pi_ids·pi_conversations·
 //    pi_entries·pi_entryIds·pi_convHeads·pi_tasks·pi_submissions·pi_submissionRequests·
 //    pi_documents·pi_documentIds). 접두사 없는 `conversations/…` 같은 자리는 쓰지 않는다.
-//  - 에이전트 자신의 표(`mcp`·`threads`·`threadStates`)는 접두사 없이 같은 데이터베이스에 둔다.
+//  - 에이전트 자신의 표(`aguiThreads`·`mcpServers`)는 접두사 없이 같은 데이터베이스에 둔다.
+//  - 스레드의 세션·상태·제목은 `aguiThreads/{threadId}` 문서 하나에 있고, 쓰기는 자기 필드만
+//    (`updateMask`), 목록·제목 읽기는 `state` 를 빼고 고른다(`select`·`mask.fieldPaths`).
 //  - 질의(runQuery)·읽기(GET)도 그 이름을 쓴다.
 //  - 배포 CLI 의 인덱스(FIRESTORE_INDEXES)가 그 컬렉션 이름들과 같다 — 어긋나면 인덱스가 헛돈다.
 // 데이터베이스는 에이전트마다 하나(`agent-<name>`)이고, 이 시험은 그 안의 이름만 본다.
@@ -44,9 +46,18 @@ function fakeFirestore() {
 	});
 	const relativeOf = (name) => (typeof name === "string" && name.startsWith(NAMES) ? name.slice(NAMES.length) : "");
 	const handler = async (url, init = {}) => {
-		const path = new URL(String(url)).pathname;
+		const parsed = new URL(String(url));
+		const path = parsed.pathname;
+		// `mask.fieldPaths` 는 질의 문자열로 온다 — 그 필드만 돌려준다.
+		const mask = parsed.searchParams.getAll("mask.fieldPaths");
+		const masked = (fields) => {
+			if (mask.length === 0) return fields;
+			const only = {};
+			for (const field of mask) if (field in fields) only[field] = fields[field];
+			return only;
+		};
 		const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-		calls.push({ method: init.method ?? "GET", path, body });
+		calls.push({ method: init.method ?? "GET", path, body, mask });
 		if (path.endsWith(":commit")) {
 			for (const write of body?.writes ?? []) {
 				if (typeof write.delete === "string") {
@@ -56,7 +67,13 @@ function fakeFirestore() {
 				const relative = relativeOf(write.update?.name);
 				if (relative === "") continue;
 				if (write.currentDocument?.exists === false && documents.has(relative)) return answer(409, {});
-				documents.set(relative, write.update.fields ?? {});
+				// `updateMask` 가 있으면 그 필드만 바꾼다(없던 문서면 그 필드만 가진 문서를 만든다).
+				const paths = write.update?.updateMask?.fieldPaths;
+				const fields =
+					Array.isArray(paths) && paths.length > 0
+						? { ...(documents.get(relative) ?? {}), ...write.update.fields }
+						: (write.update.fields ?? {});
+				documents.set(relative, fields);
 			}
 			return answer(200, {});
 		}
@@ -64,14 +81,32 @@ function fakeFirestore() {
 			const rows = [];
 			for (const name of body?.documents ?? []) {
 				const relative = relativeOf(name);
-				rows.push(documents.has(relative) ? { found: { name, fields: documents.get(relative), updateTime: "t1" } } : { missing: name });
+				const only = Array.isArray(body?.mask?.fieldPaths) && body.mask.fieldPaths.length > 0
+					? Object.fromEntries(Object.entries(documents.get(relative) ?? {}).filter(([field]) => body.mask.fieldPaths.includes(field)))
+					: undefined;
+				rows.push(documents.has(relative) ? { found: { name, fields: only ?? documents.get(relative), updateTime: "t1" } } : { missing: name });
 			}
 			return answer(200, rows);
 		}
-		if (path.endsWith(":runQuery")) return answer(200, []);
+		if (path.endsWith(":runQuery")) {
+			const query = body?.structuredQuery;
+			const collection = query?.from?.[0]?.collectionId ?? "";
+			const select = (query?.select?.fields ?? []).map((field) => field.fieldPath);
+			const rows = [];
+			for (const relative of [...documents.keys()].sort()) {
+				if (!relative.startsWith(`${collection}/`)) continue;
+				const start = query?.startAt?.values?.[0]?.referenceValue;
+				if (typeof start === "string" && relativeOf(start) > relative) continue;
+				const fields = documents.get(relative);
+				const only = select.length === 0 ? fields : Object.fromEntries(Object.entries(fields).filter(([field]) => select.includes(field)));
+				rows.push({ document: { name: `${NAMES}${relative}`, fields: only, updateTime: "t1" } });
+				if (rows.length >= (query?.limit ?? rows.length)) break;
+			}
+			return answer(200, rows);
+		}
 		const relative = path.startsWith(ROOT) ? decodeURIComponent(path.slice(ROOT.length)) : "";
 		if (relative !== "" && documents.has(relative)) {
-			return answer(200, { name: `${NAMES}${relative}`, fields: documents.get(relative), updateTime: "t1" });
+			return answer(200, { name: `${NAMES}${relative}`, fields: masked(documents.get(relative)), updateTime: "t1" });
 		}
 		return answer(404, {});
 	};
@@ -224,13 +259,62 @@ try {
 		updated_at: 1
 	});
 	const threads = new FirestoreThreads(client);
+	// 링크가 먼저 오는 순서: 만든 문서에 제목·상태를 필드별로 더한다.
 	await threads.link("thread-1", "2");
+	await threads.saveTitle("thread-1", "첫 질문");
 	await threads.saveState("thread-1", { lastRun: "run-1" });
+	// 상태·제목이 먼저 오는 순서(`POST /_import`): 나중 링크가 그 둘을 지우지 않는다.
+	await threads.saveState("thread-2", { imported: true });
+	await threads.saveTitle("thread-2", "가져온 대화");
+	await threads.link("thread-2", "3");
 	const own = written(fake.calls.slice(agentWrites));
-	check("MCP 서버 표는 mcp 아래다", own.includes("mcp/srv_1"), own.join(", "));
-	check("AG-UI 스레드 표는 threads·threadStates 아래다", own.includes("threads/thread-1") && own.includes("threadStates/thread-1"), own.join(", "));
+	check("MCP 서버 표는 mcpServers 아래다", own.includes("mcpServers/srv_1"), own.join(", "));
+	check("AG-UI 스레드 표는 aguiThreads 문서 하나다", own.includes("aguiThreads/thread-1"), own.join(", "));
+	check(
+		"스레드는 threads·threadStates·threadTitles 문서를 쓰지 않는다",
+		!own.some((name) => ["threads", "threadStates", "threadTitles"].includes(rootOf(name))),
+		own.join(", ")
+	);
 	check("에이전트 자신의 표에는 pi_ 접두사가 없다", !own.some((name) => rootOf(name).startsWith("pi_")), own.join(", "));
 	check("스레드 상태를 되읽는다", JSON.stringify(await threads.state("thread-1")) === JSON.stringify({ lastRun: "run-1" }));
+	check("스레드의 세션을 되읽는다", (await threads.session("thread-1")) === "2");
+	check(
+		"상태·제목이 먼저 온 스레드도 링크가 그 둘을 지우지 않는다",
+		(await threads.session("thread-2")) === "3" &&
+			JSON.stringify(await threads.state("thread-2")) === JSON.stringify({ imported: true }) &&
+			(await threads.titles(["thread-2"])).get("thread-2") === "가져온 대화"
+	);
+	const fieldsOfThread = (threadId) => Object.keys(fake.documents.get(`aguiThreads/${threadId}`) ?? {});
+	check(
+		"세션·상태·제목이 한 문서에 공존한다",
+		["sessionId", "state", "title"].every((name) => fieldsOfThread("thread-1").includes(name) && fieldsOfThread("thread-2").includes(name)),
+		`thread-1=${fieldsOfThread("thread-1")} thread-2=${fieldsOfThread("thread-2")}`
+	);
+	// 스레드 쓰기는 자기 필드만 쓴다(`updateMask`): 상태 저장이 제목을 지우지 않는다.
+	const maskedWrites = fake.calls
+		.filter((call) => call.path.endsWith(":commit"))
+		.flatMap((call) => call.body?.writes ?? [])
+		.filter((write) => typeof write.update?.name === "string" && write.update.name.includes("/aguiThreads/") && Array.isArray(write.update?.updateMask?.fieldPaths))
+		.map((write) => write.update.updateMask.fieldPaths.join(","));
+	check(
+		"스레드 쓰기는 updateMask 로 자기 필드만 쓴다",
+		["sessionId", "title", "state", "state", "title", "sessionId"].every((field) => maskedWrites.includes(field)),
+		JSON.stringify(maskedWrites)
+	);
+	check(
+		"제목은 state 를 내려받지 않고 읽는다",
+		fake.calls.some((call) => call.path.endsWith(":batchGet") && JSON.stringify(call.body?.mask?.fieldPaths) === JSON.stringify(["title"])),
+		JSON.stringify(fake.calls.filter((call) => call.path.endsWith(":batchGet")).map((call) => call.body))
+	);
+	check("제목을 되읽는다", (await threads.titles(["thread-1"])).get("thread-1") === "첫 질문");
+	const listed = await threads.list();
+	check("list() 는 이어진 스레드만 준다", JSON.stringify(listed) === '["thread-1","thread-2"]', JSON.stringify(listed));
+	const listQuery = queries().filter((query) => query?.from?.[0]?.collectionId === "aguiThreads").at(-1);
+	check(
+		"list() 질의는 state 를 빼고 고른다",
+		JSON.stringify((listQuery?.select?.fields ?? []).map((field) => field.fieldPath)) === JSON.stringify(["threadId", "sessionId"]),
+		JSON.stringify(listQuery?.select ?? null)
+	);
 } finally {
 	globalThis.fetch = realFetch;
 }

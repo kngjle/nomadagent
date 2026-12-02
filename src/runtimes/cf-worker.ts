@@ -142,7 +142,7 @@ function workerApi(env: Env): AgentApi {
  * Lifecycle wakes it when work is due after an eviction.
  *
  * `PiHarness` opens pi's store with its `pi_` table prefix, so pi's tables sit
- * beside this object's own (`mcp_servers`, the AG-UI thread tables) in the one
+ * beside this object's own (`mcp_servers`, `agui_threads`) in the one
  * database — the same naming the Node (`agent.sqlite`) and Firestore
  * (`agent-<name>`) runtimes use.
  */

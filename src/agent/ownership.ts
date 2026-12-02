@@ -204,12 +204,23 @@ export async function exportSnapshot(
 
 	const mcp = await state.mcp.list();
 
-	// A conversation's title is keyed by its session id, which is its
-	// conversation id, so one read covers every conversation here.
-	const savedTitles = await state.threads.titles(conversations.map((conversation) => String(conversation.id)));
-	const titles: SnapshotTitle[] = [...savedTitles]
-		.map(([sessionId, title]) => ({ sessionId, title }))
-		.sort((left, right) => Number(left.sessionId) - Number(right.sessionId));
+	// A conversation's title is saved on the thread that names it (its thread id),
+	// or on its own session id when no thread names it.
+	const threadBySession = new Map<string, string>();
+	for (const thread of threads) {
+		if (!threadBySession.has(thread.sessionId)) threadBySession.set(thread.sessionId, thread.threadId);
+	}
+	const nameOf = (sessionId: string): string => threadBySession.get(sessionId) ?? sessionId;
+	const savedTitles = await state.threads.titles(
+		conversations.map((conversation) => nameOf(String(conversation.id)))
+	);
+	const titles: SnapshotTitle[] = [];
+	for (const conversation of conversations) {
+		const sessionId = String(conversation.id);
+		const title = savedTitles.get(nameOf(sessionId));
+		if (title !== undefined) titles.push({ sessionId, title });
+	}
+	titles.sort((left, right) => Number(left.sessionId) - Number(right.sessionId));
 
 	return {
 		format: SNAPSHOT_FORMAT,
@@ -377,15 +388,22 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 	}
 
 	// Titles last: they name conversations the commits above brought in. A title
-	// the target already has is left as it is, like every other record.
+	// the target already has is left as it is, like every other record. A title
+	// is saved on the thread that names its session, the way a run saves it; a
+	// session no thread names is titled under its own id.
 	const titles = snapshot.titles ?? [];
-	const heldTitles = await state.threads.titles(titles.map((entry) => entry.sessionId));
+	const threadOfSession = new Map<string, string>();
+	for (const thread of snapshot.threads) {
+		if (!threadOfSession.has(thread.sessionId)) threadOfSession.set(thread.sessionId, thread.threadId);
+	}
+	const nameOf = (sessionId: string): string => threadOfSession.get(sessionId) ?? sessionId;
+	const heldTitles = await state.threads.titles(titles.map((entry) => nameOf(entry.sessionId)));
 	for (const entry of titles) {
-		if (heldTitles.has(entry.sessionId)) {
+		if (heldTitles.has(nameOf(entry.sessionId))) {
 			result.skipped += 1;
 			continue;
 		}
-		await state.threads.saveTitle(entry.sessionId, entry.title);
+		await state.threads.saveTitle(nameOf(entry.sessionId), entry.title);
 		result.titles += 1;
 	}
 

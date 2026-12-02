@@ -41,7 +41,7 @@ function fakeSessions(rows) {
 	};
 }
 
-/** The thread store, from its `threadId -> sessionId` pairs and its saved titles. */
+/** The thread store, from its `threadId -> sessionId` pairs and the titles each thread saved. */
 function fakeThreads(links, savedTitles = []) {
 	const map = new Map(links);
 	const titled = new Map(savedTitles);
@@ -51,15 +51,15 @@ function fakeThreads(links, savedTitles = []) {
 		list: async () => [...map.keys()],
 		state: async () => ({}),
 		saveState: async () => {},
-		titles: async (sessionIds) => {
+		titles: async (threadIds) => {
 			const found = new Map();
-			for (const sessionId of sessionIds) {
-				if (titled.has(sessionId)) found.set(sessionId, titled.get(sessionId));
+			for (const threadId of threadIds) {
+				if (titled.has(threadId)) found.set(threadId, titled.get(threadId));
 			}
 			return found;
 		},
-		saveTitle: async (sessionId, title) => {
-			if (!titled.has(sessionId)) titled.set(sessionId, title);
+		saveTitle: async (threadId, title) => {
+			if (!titled.has(threadId)) titled.set(threadId, title);
 		}
 	};
 }
@@ -119,7 +119,7 @@ check("마지막 답은 그대로 온다", threads[1]?.lastAnswer === "두 번�
 // ── 저장된 제목이 있으면 그 대화는 기록을 읽지 않는다 ────────────────────
 const titledAgent = agentWith({
 	sessions: fakeSessions([{ id: "1" }, { id: "2", entries: [answer("두 번째 대화의 답")] }]),
-	threads: fakeThreads([[A, "1"], [B, "2"]], [["2", "첫 질문으로 붙인 제목"]])
+	threads: fakeThreads([[A, "1"], [B, "2"]], [[B, "첫 질문으로 붙인 제목"]])
 });
 const titled = await titledAgent.listThreads();
 check("제목이 있으면 그 제목으로 부른다", titled[1]?.title === "첫 질문으로 붙인 제목", JSON.stringify(titled[1]));
@@ -130,6 +130,14 @@ check(
 );
 
 // ── 이름이 없을 때 ──────────────────────────────────────────────────────
+// 숫자 threadId 는 pi 의 session id 다: 링크가 없어도 그 id 의 제목을 찾는다.
+const selfNamed = agentWith({
+	sessions: fakeSessions([{ id: "7" }]),
+	threads: fakeThreads([], [["7", "숫자 id 로 붙인 제목"]])
+});
+const named = await selfNamed.listThreads();
+check("스레드가 없는 세션은 session id 로 제목을 찾는다", named[0]?.title === "숫자 id 로 붙인 제목", JSON.stringify(named));
+
 const orphan = agentWith({ sessions: fakeSessions([{ id: "7", entries: [answer("혼자 남은 대화")] }]), threads: fakeThreads([]) });
 const orphaned = await orphan.listThreads();
 check("threadId 가 없으면 session id 로 남는다", orphaned[0]?.id === "7", JSON.stringify(orphaned));

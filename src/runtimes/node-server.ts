@@ -14,7 +14,7 @@
  *
  * One database per agent wherever it runs. On SQLite that is one file
  * (`data/agent.sqlite`) and one connection, with pi's tables under the `pi_`
- * prefix beside this server's own (`agui_threads`, `agui_state`, `mcp_servers`);
+ * prefix beside this server's own (`agui_threads`, `mcp_servers`);
  * on Firestore it is pi's root collections under the same `pi_` prefix in the
  * agent's own database (`agent-<name>`); in the Worker it is the Durable Object's
  * SQLite, where pi's store already prefixes its tables with `pi_`.
@@ -89,7 +89,7 @@ export function openMemoryRuntime(): Runtime {
  * The disk runtime: one SQLite file and one connection under `dataDir`
  * (`agent.sqlite`). pi's conversations, tasks and documents are the tables pi's
  * own schema creates under the `pi_` prefix, so they sit beside this server's
- * tables (`agui_threads`, `agui_state`, `mcp_servers`) in the same file and the
+ * tables (`agui_threads`, `mcp_servers`) in the same file and the
  * same connection: a backup, a move or a delete is one file, and nothing of one
  * layer can be left behind on its own.
  */
@@ -492,41 +492,51 @@ function conversationId(session: string): ConversationId {
 /** How many session ids one title query asks for, so a big agent stays under SQL's variable limit. */
 const TITLE_PAGE = 100;
 
-/** This server's own tables in `agent.sqlite`: MCP servers, AG-UI threads, their titles and state (pi's are `pi_*`). */
+/**
+ * This server's own tables in `agent.sqlite`: MCP servers and AG-UI threads
+ * (pi's are `pi_*`). A thread is one `agui_threads` row — the session it
+ * continues, its state, and the title its conversation is listed by — the same
+ * table the Worker's Durable Object keeps (`./durable-threads.ts`).
+ */
 class NodeThreads implements AgentThreads {
 	private readonly db: DatabaseSync;
 
 	constructor(db: DatabaseSync) {
 		this.db = db;
+		// `session_id` is nullable: `POST /_import` saves a state first, and a run
+		// on a session-id thread saves a title, before either has a link.
 		db.exec(
-			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);" +
-				"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL);" +
-				// A conversation's title is its first prompt, so the thread list
-				// names it without reading its transcript.
-				"CREATE TABLE IF NOT EXISTS agui_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL);"
+			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT, state TEXT NOT NULL DEFAULT '{}', title TEXT)"
 		);
 	}
 
 	async session(threadId: string): Promise<string | undefined> {
 		const row = this.db.prepare("SELECT session_id FROM agui_threads WHERE thread_id = ?").get(threadId);
-		return row === undefined ? undefined : String(row.session_id);
+		return row === undefined || row.session_id === null ? undefined : String(row.session_id);
 	}
 
 	async link(threadId: string, sessionId: string): Promise<void> {
+		// The first link wins, and a row that already has a state or a title keeps
+		// them: only an empty `session_id` is filled.
 		this.db
-			.prepare("INSERT OR IGNORE INTO agui_threads (thread_id, session_id) VALUES (?, ?)")
+			.prepare(
+				"INSERT INTO agui_threads (thread_id, session_id) VALUES (?, ?) " +
+					"ON CONFLICT(thread_id) DO UPDATE SET session_id = COALESCE(agui_threads.session_id, excluded.session_id)"
+			)
 			.run(threadId, sessionId);
 	}
 
 	async list(): Promise<string[]> {
+		// Only linked threads: a row left by a title or a state alone is not a
+		// thread a client can open.
 		return this.db
-			.prepare("SELECT thread_id FROM agui_threads ORDER BY thread_id")
+			.prepare("SELECT thread_id FROM agui_threads WHERE session_id IS NOT NULL ORDER BY thread_id")
 			.all()
 			.map((row) => String(row.thread_id));
 	}
 
 	async state(threadId: string): Promise<Record<string, unknown>> {
-		const row = this.db.prepare("SELECT state FROM agui_state WHERE thread_id = ?").get(threadId);
+		const row = this.db.prepare("SELECT state FROM agui_threads WHERE thread_id = ?").get(threadId);
 		if (row === undefined) return {};
 		try {
 			const parsed: unknown = JSON.parse(String(row.state));
@@ -539,70 +549,91 @@ class NodeThreads implements AgentThreads {
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
+		// Only `state`: the session and the title of the row stay as they are.
 		this.db
-			.prepare("INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)")
+			.prepare(
+				"INSERT INTO agui_threads (thread_id, state) VALUES (?, ?) " +
+					"ON CONFLICT(thread_id) DO UPDATE SET state = excluded.state"
+			)
 			.run(threadId, JSON.stringify(state));
 	}
 
-	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
 		const titles = new Map<string, string>();
-		for (let start = 0; start < sessionIds.length; start += TITLE_PAGE) {
-			const chunk = sessionIds.slice(start, start + TITLE_PAGE);
+		for (let start = 0; start < threadIds.length; start += TITLE_PAGE) {
+			const chunk = threadIds.slice(start, start + TITLE_PAGE);
 			const marks = chunk.map(() => "?").join(", ");
 			const rows = this.db
-				.prepare(`SELECT session_id, title FROM agui_titles WHERE session_id IN (${marks})`)
+				.prepare(`SELECT thread_id, title FROM agui_threads WHERE thread_id IN (${marks}) AND title IS NOT NULL`)
 				.all(...chunk);
-			for (const row of rows) titles.set(String(row.session_id), String(row.title));
+			for (const row of rows) titles.set(String(row.thread_id), String(row.title));
 		}
 		return titles;
 	}
 
-	async saveTitle(sessionId: string, title: string): Promise<void> {
+	async saveTitle(threadId: string, title: string): Promise<void> {
 		// The first prompt wins: a later turn never renames the conversation.
 		this.db
-			.prepare("INSERT OR IGNORE INTO agui_titles (session_id, title) VALUES (?, ?)")
-			.run(sessionId, title);
+			.prepare(
+				"INSERT INTO agui_threads (thread_id, title) VALUES (?, ?) " +
+					"ON CONFLICT(thread_id) DO UPDATE SET title = COALESCE(agui_threads.title, excluded.title)"
+			)
+			.run(threadId, title);
 	}
 }
 
-/** The memory runtime's AG-UI threads: maps, gone with the process. */
+/** One `agui_threads` row, in memory. */
+interface MemoryThreadRow {
+	sessionId?: string;
+	state?: Record<string, unknown>;
+	title?: string;
+}
+
+/** The memory runtime's AG-UI threads: the same one row per thread, gone with the process. */
 class MemoryThreads implements AgentThreads {
-	private readonly sessions = new Map<string, string>();
-	private readonly states = new Map<string, Record<string, unknown>>();
-	private readonly names = new Map<string, string>();
+	private readonly rows = new Map<string, MemoryThreadRow>();
 
 	async session(threadId: string): Promise<string | undefined> {
-		return this.sessions.get(threadId);
+		return this.rows.get(threadId)?.sessionId;
 	}
 
 	async link(threadId: string, sessionId: string): Promise<void> {
-		if (!this.sessions.has(threadId)) this.sessions.set(threadId, sessionId);
+		// The first link wins; a row's state and title stay as they are.
+		const row = this.rows.get(threadId) ?? {};
+		if (row.sessionId === undefined) this.rows.set(threadId, { ...row, sessionId });
 	}
 
 	async list(): Promise<string[]> {
-		return [...this.sessions.keys()];
+		// Only linked threads: a row left by a title or a state alone is not a
+		// thread a client can open.
+		return [...this.rows]
+			.filter(([, row]) => row.sessionId !== undefined)
+			.map(([threadId]) => threadId)
+			.sort();
 	}
 
 	async state(threadId: string): Promise<Record<string, unknown>> {
-		return this.states.get(threadId) ?? {};
+		return this.rows.get(threadId)?.state ?? {};
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
-		this.states.set(threadId, state);
+		const row = this.rows.get(threadId) ?? {};
+		this.rows.set(threadId, { ...row, state });
 	}
 
-	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
 		const titles = new Map<string, string>();
-		for (const sessionId of sessionIds) {
-			const title = this.names.get(sessionId);
-			if (title !== undefined) titles.set(sessionId, title);
+		for (const threadId of threadIds) {
+			const title = this.rows.get(threadId)?.title;
+			if (title !== undefined) titles.set(threadId, title);
 		}
 		return titles;
 	}
 
-	async saveTitle(sessionId: string, title: string): Promise<void> {
+	async saveTitle(threadId: string, title: string): Promise<void> {
 		// The first prompt wins: a later turn never renames the conversation.
-		if (!this.names.has(sessionId)) this.names.set(sessionId, title);
+		const row = this.rows.get(threadId) ?? {};
+		if (row.title === undefined) this.rows.set(threadId, { ...row, title });
 	}
 }
 

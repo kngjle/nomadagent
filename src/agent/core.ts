@@ -89,12 +89,13 @@ export interface AgentThreads {
 	state(threadId: string): Promise<Record<string, unknown>>;
 	saveState(threadId: string, state: Record<string, unknown>): Promise<void>;
 	/**
-	 * The titles of the conversations whose session is in `sessionIds`, where one
-	 * was saved: a conversation's title is the first prompt it was given.
+	 * The titles of the conversations whose thread id is in `threadIds`, where one
+	 * was saved: a conversation's title is the first prompt it was given. A thread
+	 * id is the row's own name, so the title lives on the thread it was saved on.
 	 */
-	titles(sessionIds: readonly string[]): Promise<Map<string, string>>;
-	/** Save `title` for the conversation `sessionId` holds, unless it already has one. */
-	saveTitle(sessionId: string, title: string): Promise<void>;
+	titles(threadIds: readonly string[]): Promise<Map<string, string>>;
+	/** Save `title` for the thread `threadId` names, unless it already has one. */
+	saveTitle(threadId: string, title: string): Promise<void>;
 }
 
 export interface AgentOptions {
@@ -167,18 +168,21 @@ export class Agent {
 			.sort((a, b) => Number(b.id) - Number(a.id))
 			.slice(0, SESSION_LIMIT)
 			.reverse();
-		const titles = await this.options.threads.titles(recent.map((session) => session.id));
+		// A conversation is titled under the thread id, which is what a client knows
+		// it by; a session no thread names is titled under its session id.
+		const nameOf = (sessionId: string): string => threadBySession.get(sessionId) ?? sessionId;
+		const titles = await this.options.threads.titles(recent.map((session) => nameOf(session.id)));
 		return Promise.all(
 			recent.map(async (session) => {
 				const info: ThreadInfo = {
-					id: threadBySession.get(session.id) ?? session.id,
+					id: nameOf(session.id),
 					busy: session.busy
 				};
 				// A fork is named the same way, so a client can follow either side.
 				if (session.parent !== undefined) {
 					info.parent = threadBySession.get(session.parent) ?? session.parent;
 				}
-				const title = titles.get(session.id);
+				const title = titles.get(nameOf(session.id));
 				if (title !== undefined) {
 					info.title = title;
 					return info;
@@ -303,7 +307,7 @@ export class Agent {
 			// runs so the thread list names it while the answer is still coming.
 			// The store keeps the first title, so a later run's prompt cannot
 			// rename the conversation.
-			await this.rememberTitle(session, input.userText);
+			await this.rememberTitle(input.threadId, input.userText);
 
 			const state = await this.options.threads.state(input.threadId);
 			const merged = input.state === undefined ? state : { ...state, ...input.state };
@@ -366,15 +370,16 @@ export class Agent {
 	}
 
 	/**
-	 * Save `text` as the conversation's title, keeping a title it already has.
-	 * A title only names the conversation in the thread list, so a run whose
-	 * title cannot be saved still answers, and the list falls back to reading
-	 * the transcript.
+	 * Save `text` as the title of the conversation `threadId` names, keeping a
+	 * title it already has. The title is the thread's own, so it is saved on the
+	 * row the run writes its state to. A title only names the conversation in the
+	 * thread list, so a run whose title cannot be saved still answers, and the
+	 * list falls back to reading the transcript.
 	 */
-	private async rememberTitle(session: AgentSession, text: string | undefined): Promise<void> {
+	private async rememberTitle(threadId: string, text: string | undefined): Promise<void> {
 		const title = titleOf(text);
 		if (title === undefined) return;
-		await this.options.threads.saveTitle(session.id, title).catch(() => undefined);
+		await this.options.threads.saveTitle(threadId, title).catch(() => undefined);
 	}
 
 	/**

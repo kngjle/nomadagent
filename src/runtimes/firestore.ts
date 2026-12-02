@@ -12,7 +12,7 @@
  * 에이전트끼리 섞이지 않는 것은 컬렉션 접두사가 아니라 데이터베이스 자체로 보장한다.
  *
  * 그 데이터베이스의 루트에서 주인이 둘이다. pi 의 것은 모두 `pi_` 접두사를 달고,
- * 이 에이전트 자신의 것(`mcp`, `threads`, `threadStates`, `threadTitles`)은 접두사 없이 둔다 —
+ * 이 에이전트 자신의 것(`aguiThreads`, `mcpServers`)은 접두사 없이 둔다 —
  * SQLite 쪽(`agent.sqlite` 의 `pi_*` 테이블과 `agui_threads`·`mcp_servers`)과 같은
  * 자리다. 그래서 한 데이터베이스 어디를 봐도 그 문서의 주인이 이름으로 드러난다.
  *
@@ -29,9 +29,8 @@
  *   pi_documents/{scope}~{kind}~..~{id}   문서 레코드
  *   pi_documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
  *   pi_documentIds/{id}                   문서 id → 배치 문서 id
- *   mcp/{id}, threads/{id}                MCP 서버, AG-UI 스레드
- *   threadStates/{id}                     스레드 상태
- *   threadTitles/{sessionId}              대화 제목(첫 질문)
+ *   mcpServers/{id}                       MCP 서버
+ *   aguiThreads/{threadId}                AG-UI 스레드: sessionId·state·title (SQLite 의 agui_threads 한 줄)
  *
  * id 는 16자리 0 패딩 문자열로 적는다. Firestore 는 문서 id 로 정렬하므로
  * 패딩이 있으면 사전순이 곧 숫자순이고, 한 대화의 엔트리를 id 범위로 잘라
@@ -95,7 +94,7 @@ const NEW_NEXT_SEQ = 1;
 
 /**
  * pi 의 루트 컬렉션. 모두 `pi_` 접두사를 달아, 한 데이터베이스 안에서 이
- * 에이전트 자신의 컬렉션(`mcp`·`threads`·`threadStates`)과 이름으로 갈린다.
+ * 에이전트 자신의 컬렉션(`aguiThreads`·`mcpServers`)과 이름으로 갈린다.
  * SQLite 쪽 `pi_*` 테이블 접두사와 같은 자리이고, 인덱스(`FIRESTORE_INDEXES`)도
  * 이 이름들로 만든다.
  */
@@ -324,7 +323,7 @@ interface RawDocument {
 type FsPrecondition = { exists?: boolean; updateTime?: string };
 
 type FsWrite =
-	| { update: { name: string; fields: FsFields }; currentDocument?: FsPrecondition }
+	| { update: { name: string; fields: FsFields; updateMask?: { fieldPaths: string[] } }; currentDocument?: FsPrecondition }
 	| { delete: string };
 
 /* ── 접속 ──────────────────────────────────────────────────────────────── */
@@ -364,6 +363,8 @@ interface QuerySpec {
 	lower?: string;
 	upper?: string;
 	limit: number;
+	/** 내려받을 필드. 없으면 모든 필드 — 상태처럼 큰 필드는 빼고 읽는다. */
+	fields?: readonly string[];
 }
 
 /** Firestore REST v1 클라이언트 하나. */
@@ -417,6 +418,7 @@ export class FirestoreClient {
 		};
 		if (start !== undefined) structuredQuery.startAt = { values: [{ referenceValue: this.full(start) }], before: true };
 		if (end !== undefined) structuredQuery.endAt = { values: [{ referenceValue: this.full(end) }], before: false };
+		if (spec.fields !== undefined) structuredQuery.select = { fields: spec.fields.map((fieldPath) => ({ fieldPath })) };
 		const rows = await this.call<{ document?: RawDocument }>(`${this.href(parent === "" ? this.documents : `${this.documents}/${parent}`)}:runQuery`, {
 			method: "POST",
 			body: JSON.stringify({ structuredQuery })
@@ -428,10 +430,14 @@ export class FirestoreClient {
 		return documents;
 	}
 
-	/** 문서 하나. 없으면 `undefined`. */
-	async get(relative: string): Promise<FsDocument | undefined> {
+	/** 문서 하나. `fields` 를 주면 그 필드만 받는다(`mask.fieldPaths`). 없으면 `undefined`. */
+	async get(relative: string, fields?: readonly string[]): Promise<FsDocument | undefined> {
+		const mask =
+			fields === undefined
+				? ""
+				: `?${fields.map((fieldPath) => `mask.fieldPaths=${encodeURIComponent(fieldPath)}`).join("&")}`;
 		try {
-			const rows = await this.call<RawDocument>(this.href(this.full(relative)), { method: "GET" });
+			const rows = await this.call<RawDocument>(this.href(this.full(relative)) + mask, { method: "GET" });
 			const document = rows[0];
 			return document === undefined ? undefined : this.decoded(document);
 		} catch (error) {
@@ -440,15 +446,18 @@ export class FirestoreClient {
 		}
 	}
 
-	/** 여러 문서를 한 번에. 없는 경로는 결과에 없다. */
-	async getMany(relatives: readonly string[]): Promise<Map<string, FsDocument>> {
+	/** 여러 문서를 한 번에. 없는 경로는 결과에 없다. `fields` 를 주면 그 필드만 받는다. */
+	async getMany(relatives: readonly string[], fields?: readonly string[]): Promise<Map<string, FsDocument>> {
 		const found = new Map<string, FsDocument>();
 		if (relatives.length === 0) return found;
 		for (let start = 0; start < relatives.length; start += 300) {
 			const chunk = relatives.slice(start, start + 300);
 			const rows = await this.call<{ found?: RawDocument; missing?: string }>(`${this.href(this.documents)}:batchGet`, {
 				method: "POST",
-				body: JSON.stringify({ documents: chunk.map((relative) => this.full(relative)) })
+				body: JSON.stringify({
+					documents: chunk.map((relative) => this.full(relative)),
+					...(fields === undefined ? {} : { mask: { fieldPaths: [...fields] } })
+				})
 			});
 			for (const row of rows) {
 				if (row.found === undefined) continue;
@@ -470,6 +479,21 @@ export class FirestoreClient {
 	/** 문서 하나를 쓴다(있으면 덮어쓴다). */
 	fieldsOf(relative: string, fields: Record<string, unknown>): FsWrite {
 		return { update: { name: this.full(relative), fields: encodeFields(fields) } };
+	}
+
+	/**
+	 * 문서의 `fields` 만 쓴다(`updateMask`): 다른 필드는 그대로 둔다. 문서가 없으면
+	 * 그 필드만 가진 문서를 만든다.
+	 */
+	patch(relative: string, fields: Record<string, unknown>, precondition?: FsPrecondition): FsWrite {
+		return {
+			update: {
+				name: this.full(relative),
+				fields: encodeFields(fields),
+				updateMask: { fieldPaths: Object.keys(fields) }
+			},
+			...(precondition === undefined ? {} : { currentDocument: precondition })
+		};
 	}
 
 	/** 문서 하나를 만든다 — 이미 있으면 `409`. */
@@ -1773,7 +1797,7 @@ export class FirestoreMcpStore implements McpStore {
 		let lower: string | undefined;
 		for (;;) {
 			const documents = await this.client.query({
-				collection: "mcp",
+				collection: "mcpServers",
 				descending: false,
 				...(lower === undefined ? {} : { lower }),
 				limit: 300
@@ -1784,19 +1808,19 @@ export class FirestoreMcpStore implements McpStore {
 			}
 			const last = documents.at(-1);
 			if (documents.length < 300 || last === undefined) break;
-			lower = `mcp/${last.id}\u007f`;
+			lower = `mcpServers/${last.id}\u007f`;
 		}
 		return rows.sort((left, right) => left.updated_at - right.updated_at);
 	}
 
 	async get(id: string): Promise<McpRow | undefined> {
-		const document = await this.client.get(`mcp/${keyOf(id)}`);
+		const document = await this.client.get(`mcpServers/${keyOf(id)}`);
 		return document === undefined ? undefined : this.rowOf(document);
 	}
 
 	async put(row: McpRow): Promise<void> {
 		await this.client.commit([
-			this.client.fieldsOf(`mcp/${keyOf(row.id)}`, {
+			this.client.fieldsOf(`mcpServers/${keyOf(row.id)}`, {
 				name: row.name,
 				url: row.url,
 				headers: row.headers,
@@ -1809,7 +1833,7 @@ export class FirestoreMcpStore implements McpStore {
 	}
 
 	async delete(id: string): Promise<void> {
-		await this.client.commit([this.client.remove(`mcp/${keyOf(id)}`)]);
+		await this.client.commit([this.client.remove(`mcpServers/${keyOf(id)}`)]);
 	}
 
 	private rowOf(document: FsDocument): McpRow | undefined {
@@ -1834,7 +1858,14 @@ export class FirestoreMcpStore implements McpStore {
 	}
 }
 
-/** Firestore 위의 AG-UI 스레드 표: 스레드 → 세션, 스레드 상태, 대화의 제목. */
+/**
+ * Firestore 위의 AG-UI 스레드 표: 스레드 하나가 `aguiThreads/{threadId}` 문서 하나다 —
+ * SQLite 의 `agui_threads` 한 줄과 같은 자리로, 세션·상태·제목을 함께 둔다.
+ *
+ * 쓰기는 자기 필드만 쓴다(`updateMask`). 그래서 상태를 저장해도 제목이 지워지지
+ * 않고, 제목을 저장해도 상태를 다시 내려받지 않는다. 목록·제목·상태를 읽을 때는
+ * `state` 처럼 큰 필드를 빼고 필요한 필드만 받는다.
+ */
 export class FirestoreThreads implements AgentThreads {
 	private readonly client: FirestoreClient;
 
@@ -1843,44 +1874,56 @@ export class FirestoreThreads implements AgentThreads {
 	}
 
 	async session(threadId: string): Promise<string | undefined> {
-		const document = await this.client.get(`threads/${keyOf(threadId)}`);
+		const document = await this.client.get(pathOf(threadId), ["sessionId"]);
 		const sessionId = document?.fields.sessionId;
 		return typeof sessionId === "string" ? sessionId : undefined;
 	}
 
 	async link(threadId: string, sessionId: string): Promise<void> {
-		// 이미 이어진 스레드는 그대로 둔다(먼저 쓴 쪽이 이긴다).
+		// 이미 있는 문서는 그대로 둔다(먼저 쓴 쪽이 이긴다). 상태·제목은 건드리지 않는다.
 		try {
-			await this.client.commit([this.client.create(`threads/${keyOf(threadId)}`, { sessionId, threadId })]);
+			await this.client.commit([this.client.create(pathOf(threadId), { threadId, sessionId })]);
+			return;
 		} catch (error) {
-			if (error instanceof FirestoreError && error.status === 409) return;
-			throw error;
+			if (!(error instanceof FirestoreError && error.status === 409)) throw error;
 		}
+		// 문서는 있는데 아직 세션이 없으면(`POST /_import` 가 상태를 먼저 썼다) 그 필드만 채운다.
+		const document = await this.client.get(pathOf(threadId), ["sessionId"]);
+		if (document === undefined || typeof document.fields.sessionId === "string") return;
+		await this.client
+			.commit([this.client.patch(pathOf(threadId), { sessionId }, preconditionOf(document))])
+			.catch((error: unknown) => {
+				if (!(error instanceof FirestoreError && error.status === 409)) throw error;
+			});
 	}
 
 	async list(): Promise<string[]> {
 		const ids: string[] = [];
 		let lower: string | undefined;
 		for (;;) {
+			// `state` 는 내려받지 않는다: 이름과 이어짐만 있으면 목록이 선다.
 			const documents = await this.client.query({
-				collection: "threads",
+				collection: "aguiThreads",
 				descending: false,
 				...(lower === undefined ? {} : { lower }),
-				limit: 300
+				limit: 300,
+				fields: ["threadId", "sessionId"]
 			});
 			for (const document of documents) {
+				// 이어지지 않은 문서는 제목이나 상태만 있는 자리다(스레드가 아니다).
+				if (typeof document.fields.sessionId !== "string") continue;
 				const threadId = document.fields.threadId;
 				ids.push(typeof threadId === "string" ? threadId : document.id);
 			}
 			const last = documents.at(-1);
 			if (documents.length < 300 || last === undefined) break;
-			lower = `threads/${last.id}\u007f`;
+			lower = `aguiThreads/${last.id}\u007f`;
 		}
 		return ids;
 	}
 
 	async state(threadId: string): Promise<Record<string, unknown>> {
-		const document = await this.client.get(`threadStates/${keyOf(threadId)}`);
+		const document = await this.client.get(pathOf(threadId), ["state"]);
 		const stored = document?.fields.state;
 		if (typeof stored !== "string") return {};
 		try {
@@ -1894,36 +1937,51 @@ export class FirestoreThreads implements AgentThreads {
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
-		await this.client.commit([this.client.fieldsOf(`threadStates/${keyOf(threadId)}`, { state: JSON.stringify(state) })]);
+		// `state` 만 쓴다: 세션·제목 필드는 그대로 남는다.
+		await this.client.commit([this.client.patch(pathOf(threadId), { state: JSON.stringify(state) })]);
 	}
 
-	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
 		const titles = new Map<string, string>();
-		if (sessionIds.length === 0) return titles;
-		// 세션 id 와 문서 경로를 함께 들고 있어야 batchGet 결과를 되살릴 수 있다.
+		if (threadIds.length === 0) return titles;
+		// 스레드 id 와 문서 경로를 함께 들고 있어야 batchGet 결과를 되살릴 수 있다.
 		const paths = new Map<string, string>();
-		for (const sessionId of sessionIds) paths.set(`threadTitles/${keyOf(sessionId)}`, sessionId);
-		const found = await this.client.getMany([...paths.keys()]);
+		for (const threadId of threadIds) paths.set(pathOf(threadId), threadId);
+		// `state` 는 내려받지 않는다: 제목만 있으면 목록이 선다.
+		const found = await this.client.getMany([...paths.keys()], ["title"]);
 		for (const [relative, document] of found) {
-			const sessionId = paths.get(relative);
+			const threadId = paths.get(relative);
 			const title = document.fields.title;
-			if (sessionId === undefined || typeof title !== "string") continue;
-			titles.set(sessionId, title);
+			if (threadId === undefined || typeof title !== "string") continue;
+			titles.set(threadId, title);
 		}
 		return titles;
 	}
 
-	async saveTitle(sessionId: string, title: string): Promise<void> {
+	async saveTitle(threadId: string, title: string): Promise<void> {
 		// 첫 질문이 제목이다: 이미 있는 제목은 그대로 둔다(먼저 쓴 쪽이 이긴다).
+		const document = await this.client.get(pathOf(threadId), ["title"]);
+		if (document !== undefined && typeof document.fields.title === "string") return;
+		const write =
+			document === undefined
+				? this.client.create(pathOf(threadId), { threadId, title })
+				: this.client.patch(pathOf(threadId), { title }, preconditionOf(document));
 		try {
-			await this.client.commit([
-				this.client.create(`threadTitles/${keyOf(sessionId)}`, { sessionId, title })
-			]);
+			await this.client.commit([write]);
 		} catch (error) {
-			if (error instanceof FirestoreError && error.status === 409) return;
-			throw error;
+			if (!(error instanceof FirestoreError && error.status === 409)) throw error;
 		}
 	}
+}
+
+/** `aguiThreads` 문서의 상대 경로. */
+function pathOf(threadId: string): string {
+	return `aguiThreads/${keyOf(threadId)}`;
+}
+
+/** 이미 읽은 문서를 그대로 쓸 때의 선조건: 그 사이에 바뀌었으면 409 로 거절된다. */
+function preconditionOf(document: FsDocument): FsPrecondition {
+	return document.updateTime === undefined ? { exists: true } : { updateTime: document.updateTime };
 }
 
 /**

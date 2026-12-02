@@ -2,8 +2,10 @@
 // Cloudflare Durable Object 의 AG-UI 스레드 표 시험 (`src/runtimes/durable-threads.ts`):
 //   node test/cf-worker-test.mjs
 //  - 새 Durable Object(`DurableThreads`)에서 `state()` 를 한 번도 부르지 않고 `saveState()`·`link()` 를
-//    불러도 된다. 예전에는 표를 `session()`·`list()`·`state()` 안에서만 만들어서, 새 객체가
-//    `POST /_import` 를 받으면 `saveState()` 가 `no such table: agui_state` 로 실패했다.
+//    불러도 된다. 표를 `session()`·`list()`·`state()` 안에서만 만들면, 새 객체가
+//    `POST /_import` 를 받을 때 `saveState()` 가 `no such table: agui_threads` 로 실패했다.
+//  - 스레드 하나는 `agui_threads` 한 줄(세션·상태·제목)이고, 세 쓰기는 서로의 칸을 지우지 않는다.
+//    제목만 있는 줄(숫자 threadId 실행)은 세션이 없어 `list()` 에 들지 않는다.
 //  - `importSnapshot()` 이 빈 표 위에 스레드를 그대로 넣는다 (move 가 부르는 `/_import` 의 순서).
 //  - 같은 스냅샷을 다시 넣으면 이미 있는 스레드를 건너뛴다.
 // `ctx.storage.sql` 과 같은 `exec(query, ...bindings)` 만 흉내 낸다 — node:sqlite 를 그 자리에 끼운다.
@@ -140,6 +142,42 @@ async function failureOf(run) {
 		"먼저 넣은 state 는 그대로",
 		JSON.stringify(await state.threads.state("thr-imported")) === '{"topic":"이사"}'
 	);
+	sql.close();
+}
+
+// ── 한 줄에 세션·상태·제목: 서로를 지우지 않는다 ───────────────────────────
+{
+	const sql = sqlOver(":memory:");
+	const threads = new DurableThreads(sql);
+
+	// 상태가 먼저 오고(`POST /_import`) 링크·제목이 나중에 온다.
+	await threads.saveState("thr-one", { count: 1 });
+	await threads.link("thr-one", "7");
+	await threads.saveTitle("thr-one", "첫 질문");
+	check(
+		"한 줄에 세션·상태·제목이 함께 있다",
+		(await threads.session("thr-one")) === "7" &&
+			JSON.stringify(await threads.state("thr-one")) === '{"count":1}' &&
+			(await threads.titles(["thr-one"])).get("thr-one") === "첫 질문"
+	);
+
+	// 반대 순서: 나중에 온 링크·제목·상태가 다른 칸을 지우지 않고, 첫 링크와 첫 제목이 이긴다.
+	await threads.link("thr-one", "9");
+	await threads.saveTitle("thr-one", "두 번째 질문");
+	await threads.saveState("thr-one", { count: 2 });
+	check(
+		"첫 링크와 첫 제목이 남고 상태만 바꿘다",
+		(await threads.session("thr-one")) === "7" &&
+			(await threads.titles(["thr-one"])).get("thr-one") === "첫 질문" &&
+			JSON.stringify(await threads.state("thr-one")) === '{"count":2}'
+	);
+
+	// 숫자 threadId(pi 세션 id) 실행은 링크 없이 제목만 남긴다: 그 줄은 목록의 스레드가 아니다.
+	await threads.saveTitle("42", "세션 id 로 붙인 제목");
+	const listed = await threads.list();
+	check("제목만 있는 줄은 list() 에 없다", JSON.stringify(listed) === '["thr-one"]', JSON.stringify(listed));
+	check("그 제목은 그대로 읽힌다", (await threads.titles(["42"])).get("42") === "세션 id 로 붙인 제목");
+	check("그 줄에는 세션이 없다", (await threads.session("42")) === undefined);
 	sql.close();
 }
 

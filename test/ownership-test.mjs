@@ -44,15 +44,15 @@ function memoryState(storage) {
 			saveState: async (threadId, state) => {
 				states.set(threadId, state);
 			},
-			titles: async (sessionIds) => {
+			titles: async (threadIds) => {
 				const found = new Map();
-				for (const sessionId of sessionIds) {
-					if (titles.has(sessionId)) found.set(sessionId, titles.get(sessionId));
+				for (const threadId of threadIds) {
+					if (titles.has(threadId)) found.set(threadId, titles.get(threadId));
 				}
 				return found;
 			},
-			saveTitle: async (sessionId, title) => {
-				if (!titles.has(sessionId)) titles.set(sessionId, title);
+			saveTitle: async (threadId, title) => {
+				if (!titles.has(threadId)) titles.set(threadId, title);
 			}
 		},
 		mcp: {
@@ -142,7 +142,7 @@ const source = memoryState(new MemoryStorage());
 await seed(source.storage);
 await source.threads.link("thread-1", "2");
 await source.threads.saveState("thread-1", { lastRun: "run-1" });
-await source.threads.saveTitle("2", "안녕");
+await source.threads.saveTitle("thread-1", "안녕");
 await source.mcp.put({
 	id: "srv_1",
 	name: "예시",
@@ -185,7 +185,7 @@ check(
 );
 check("복원한 스레드가 같은 세션을 가리킨다", (await target.threads.session("thread-1")) === "2");
 check("복원한 스레드 상태가 그대로다", same(await target.threads.state("thread-1"), { lastRun: "run-1" }));
-check("복원한 대화 제목이 그대로다", (await target.threads.titles(["2"])).get("2") === "안녕");
+check("복원한 대화 제목이 그대로다", (await target.threads.titles(["thread-1"])).get("thread-1") === "안녕");
 check("복원한 MCP 서버가 그대로다", (await target.mcp.get("srv_1"))?.url === "https://example.com/mcp");
 
 const twice = await importSnapshot(target, wire);

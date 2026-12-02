@@ -224,8 +224,10 @@ One database per agent, in every target, and each layer's part of it is named fo
 `pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
 SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
 agent's own tables — the AG-UI threads and the MCP servers — keep their names (`agui_threads`,
-`agui_state`, `mcp_servers`; `mcp`, `threads`, `threadStates`). A backup, a move or a delete is
-therefore one file or one database, and nothing of one layer can be left behind on its own.
+`mcp_servers`; `aguiThreads`, `mcpServers`). A thread is one row, or one `aguiThreads` document:
+the session it continues, the state it keeps between runs, and the title its conversation is
+listed by. A backup, a move or a delete is therefore one file or one database, and nothing of one
+layer can be left behind on its own.
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
 process writes a store. Requests get a 3600 s timeout and 512 MiB.

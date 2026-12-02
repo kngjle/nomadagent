@@ -1,12 +1,19 @@
 /**
- * The Cloudflare runtime's AG-UI thread table: which pi session each AG-UI
- * thread continues, the state document that thread keeps between runs, and the
- * title each conversation is listed by.
+ * The Cloudflare runtime's AG-UI thread table: one `agui_threads` row per AG-UI
+ * thread, holding which pi session that thread continues, the state document it
+ * keeps between runs, and the title its conversation is listed by.
  *
- * All three tables sit in the Durable Object's SQLite beside pi's `pi_*` tables
- * and `mcp_servers`, which is why this is its own module rather than part of
+ * The table sits in the Durable Object's SQLite beside pi's `pi_*` tables and
+ * `mcp_servers`, which is why this is its own module rather than part of
  * `cf-worker.ts`: the object's glue needs workerd to load, and this table is
  * plain SQL that a Node test can drive over `node:sqlite`.
+ *
+ * `state` defaults to `'{}'` and `session_id` is nullable: `POST /_import`
+ * saves a thread's state before anything links it to a session, and a run that
+ * names a pi session as its thread id saves a title without a link either.
+ * Every write touches only the columns it owns (`ON CONFLICT … DO UPDATE SET`
+ * one column), so a state save never clears the title and a title save never
+ * replaces the state.
  */
 import type { AgentThreads } from "../agent/core.ts";
 
@@ -18,63 +25,64 @@ export interface ThreadSql {
 	): { toArray(): T[] };
 }
 
-/** How many session ids one title query asks for: a Durable Object's SQLite binds a bounded number. */
+/** How many thread ids one title query asks for: a Durable Object's SQLite binds a bounded number. */
 const TITLE_PAGE = 100;
 
-/** The object's AG-UI thread table: `agui_threads`, `agui_state` and `agui_titles`. */
+/** The object's AG-UI thread table: `agui_threads`. */
 export class DurableThreads implements AgentThreads {
 	private readonly sql: ThreadSql;
 
 	/**
-	 * The three tables are defined here, when the Durable Object is built, like
+	 * The table is defined here, when the Durable Object is built, like
 	 * `SqlMcpStore` and its `mcp_servers` table. A fresh object has neither, and
 	 * the first things written to them are not reads: `POST /_import` calls
-	 * `saveState()` for each thread it brings, and a run links a new thread
-	 * before its state is ever read. Creating them only in `session()`,
-	 * `list()` and `state()` left those writes to fail with
-	 * `no such table: agui_state`.
+	 * `saveState()` for each thread it brings, and a run saves a title before
+	 * its state is ever read. Creating the table only in `session()`, `list()`
+	 * and `state()` left those writes to fail with `no such table: agui_threads`.
 	 */
 	constructor(sql: ThreadSql) {
 		this.sql = sql;
 		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)"
-		);
-		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL)"
-		);
-		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS agui_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
+			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT, state TEXT NOT NULL DEFAULT '{}', title TEXT)"
 		);
 	}
 
 	async session(threadId: string): Promise<string | undefined> {
 		const rows = this.sql
-			.exec<{ session_id: string }>(
+			.exec<{ session_id: string | null }>(
 				"SELECT session_id FROM agui_threads WHERE thread_id = ?",
 				threadId
 			)
 			.toArray();
-		return rows[0]?.session_id;
+		// A row that only has a state or a title is not linked to a session yet.
+		return rows[0]?.session_id ?? undefined;
 	}
 
 	async link(threadId: string, sessionId: string): Promise<void> {
+		// The first link wins, and a row that already has a state or a title keeps
+		// them: only an empty `session_id` is filled.
 		this.sql.exec(
-			"INSERT OR IGNORE INTO agui_threads (thread_id, session_id) VALUES (?, ?)",
+			"INSERT INTO agui_threads (thread_id, session_id) VALUES (?, ?) " +
+				"ON CONFLICT(thread_id) DO UPDATE SET session_id = COALESCE(agui_threads.session_id, excluded.session_id)",
 			threadId,
 			sessionId
 		);
 	}
 
 	async list(): Promise<string[]> {
+		// Only linked threads: a row left by a title or a state alone is not a
+		// thread a client can open.
 		return this.sql
-			.exec<{ thread_id: string }>("SELECT thread_id FROM agui_threads ORDER BY thread_id")
+			.exec<{ thread_id: string }>(
+				"SELECT thread_id FROM agui_threads WHERE session_id IS NOT NULL ORDER BY thread_id"
+			)
 			.toArray()
 			.map((row) => row.thread_id);
 	}
 
 	async state(threadId: string): Promise<Record<string, unknown>> {
 		const rows = this.sql
-			.exec<{ state: string }>("SELECT state FROM agui_state WHERE thread_id = ?", threadId)
+			.exec<{ state: string }>("SELECT state FROM agui_threads WHERE thread_id = ?", threadId)
 			.toArray();
 		if (rows[0] === undefined) return {};
 		try {
@@ -88,34 +96,37 @@ export class DurableThreads implements AgentThreads {
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
+		// Only `state`: the session and the title of the row stay as they are.
 		this.sql.exec(
-			"INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)",
+			"INSERT INTO agui_threads (thread_id, state) VALUES (?, ?) " +
+				"ON CONFLICT(thread_id) DO UPDATE SET state = excluded.state",
 			threadId,
 			JSON.stringify(state)
 		);
 	}
 
-	async titles(sessionIds: readonly string[]): Promise<Map<string, string>> {
+	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
 		const titles = new Map<string, string>();
-		for (let start = 0; start < sessionIds.length; start += TITLE_PAGE) {
-			const chunk = sessionIds.slice(start, start + TITLE_PAGE);
+		for (let start = 0; start < threadIds.length; start += TITLE_PAGE) {
+			const chunk = threadIds.slice(start, start + TITLE_PAGE);
 			const marks = chunk.map(() => "?").join(", ");
 			const rows = this.sql
-				.exec<{ session_id: string; title: string }>(
-					`SELECT session_id, title FROM agui_titles WHERE session_id IN (${marks})`,
+				.exec<{ thread_id: string; title: string }>(
+					`SELECT thread_id, title FROM agui_threads WHERE thread_id IN (${marks}) AND title IS NOT NULL`,
 					...chunk
 				)
 				.toArray();
-			for (const row of rows) titles.set(row.session_id, row.title);
+			for (const row of rows) titles.set(row.thread_id, row.title);
 		}
 		return titles;
 	}
 
-	async saveTitle(sessionId: string, title: string): Promise<void> {
+	async saveTitle(threadId: string, title: string): Promise<void> {
 		// The first prompt wins: a later turn never renames the conversation.
 		this.sql.exec(
-			"INSERT OR IGNORE INTO agui_titles (session_id, title) VALUES (?, ?)",
-			sessionId,
+			"INSERT INTO agui_threads (thread_id, title) VALUES (?, ?) " +
+				"ON CONFLICT(thread_id) DO UPDATE SET title = COALESCE(agui_threads.title, excluded.title)",
+			threadId,
 			title
 		);
 	}

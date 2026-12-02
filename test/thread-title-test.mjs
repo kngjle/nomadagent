@@ -122,16 +122,16 @@ function world() {
 		async saveState(threadId, state) {
 			states.set(threadId, state);
 		},
-		async titles(sessionIds) {
+		async titles(threadIds) {
 			const found = new Map();
-			for (const sessionId of sessionIds) {
-				if (titles.has(sessionId)) found.set(sessionId, titles.get(sessionId));
+			for (const threadId of threadIds) {
+				if (titles.has(threadId)) found.set(threadId, titles.get(threadId));
 			}
 			return found;
 		},
-		async saveTitle(sessionId, title) {
-			titleSaves.push({ sessionId, title });
-			if (!titles.has(sessionId)) titles.set(sessionId, title);
+		async saveTitle(threadId, title) {
+			titleSaves.push({ threadId, title });
+			if (!titles.has(threadId)) titles.set(threadId, title);
 		}
 	};
 
@@ -180,30 +180,30 @@ const first = w.session("1");
 check("첫 실행의 세션이 열렸다", first.id === "1" && first.submitted.length === 1, JSON.stringify(first.submitted));
 check(
 	"첫 질문이 공백을 하나로 접혀 제목이 된다",
-	w.titles.get("1") === "첫 질문입니다 반가워요",
-	JSON.stringify(w.titles.get("1"))
+	w.titles.get("thr-1") === "첫 질문입니다 반가워요",
+	JSON.stringify(w.titles.get("thr-1"))
 );
-check("제목은 참고 정보 없이 사용자 글에서 온다", !(w.titles.get("1") ?? "").includes("위치"), w.titles.get("1"));
+check("제목은 참고 정보 없이 사용자 글에서 온다", !(w.titles.get("thr-1") ?? "").includes("위치"), w.titles.get("thr-1"));
 
 // The second turn of a conversation that already has a transcript.
 first.history.push(answer(1, "네, 알겠습니다"));
 await run(agent, request("thr-1", "r-2", "두 번째 질문"));
-check("두 번째 질문은 제목을 덮어쓰지 않는다", w.titles.get("1") === "첫 질문입니다 반가워요", w.titles.get("1"));
+check("두 번째 질문은 제목을 덮어쓰지 않는다", w.titles.get("thr-1") === "첫 질문입니다 반가워요", w.titles.get("thr-1"));
 check(
 	"두 번째 실행의 제목 저장은 저장소가 무시한다",
-	w.titleSaves.filter((save) => save.sessionId === "1" && save.title === "두 번째 질문").length === 1 &&
-		w.titles.get("1") === "첫 질문입니다 반가워요",
+	w.titleSaves.filter((save) => save.threadId === "thr-1" && save.title === "두 번째 질문").length === 1 &&
+		w.titles.get("thr-1") === "첫 질문입니다 반가워요",
 	JSON.stringify(w.titleSaves)
 );
 
 // A title store that already holds one keeps it even when the write is tried again.
-await w.threads.saveTitle("1", "다른 질문");
-check("이미 있는 제목은 저장소가 지킨다", w.titles.get("1") === "첫 질문입니다 반가워요", w.titles.get("1"));
+await w.threads.saveTitle("thr-1", "다른 질문");
+check("이미 있는 제목은 저장소가 지킨다", w.titles.get("thr-1") === "첫 질문입니다 반가워요", w.titles.get("thr-1"));
 
 // ── 120자까지 ─────────────────────────────────────────────────────────
 const long = "가".repeat(118) + "나다라";
 await run(agent, request("thr-2", "r-3", long));
-const longTitle = w.titles.get("2") ?? "";
+const longTitle = w.titles.get("thr-2") ?? "";
 check("제목은 120자에서 자른다", longTitle.length === 120 && longTitle === "가".repeat(118) + "나다", `len=${longTitle.length}`);
 
 // ── 재개만 있는 실행은 제목을 만들지 않는다 ────────────────────────────
@@ -218,7 +218,7 @@ const resumeOnly = runAgentInput(
 );
 check("재개만 있는 실행도 받는다", !("error" in resumeOnly) && resumeOnly.userText === "", JSON.stringify(resumeOnly));
 await run(agent, resumeOnly);
-check("재개만 있는 실행은 제목을 남기지 않는다", !w.titles.has("3"), JSON.stringify([...w.titles]));
+check("재개만 있는 실행은 제목을 남기지 않는다", !w.titles.has("thr-3"), JSON.stringify([...w.titles]));
 
 // ── GET /threads ──────────────────────────────────────────────────────
 // Conversation 4 is older than saved titles: a transcript, and no title.
@@ -237,42 +237,83 @@ check("제목이 없는 옛 대화는 마지막 답으로 온다", byId.get("4")
 check("제목이 없을 때만 기록을 한 번 읽는다", w.entriesCalls.get("4") === 1, `${w.entriesCalls.get("4")}회`);
 check("제목이 없는 대화에는 title 이 없다", byId.get("4")?.title === undefined, JSON.stringify(byId.get("4")));
 
+// ── 숫자 threadId (pi 세션 id) 로 온 실행 ──────────────────────────────
+// 링크가 없는 대화라도 제목은 그 이름(session id)으로 목록에 보인다.
+await run(agent, request("4", "r-5", "옛  대화의 질문"));
+const relisted = new Map((await agent.listThreads()).map((info) => [info.id, info]));
+check(
+	"세션 id 로 온 실행의 제목도 목록에 보인다",
+	relisted.get("4")?.title === "옛 대화의 질문",
+	JSON.stringify(relisted.get("4"))
+);
+
 // ── Firestore 스레드 표 ────────────────────────────────────────────────
-/** Firestore REST 클라이언트의 문서·커밋 표면만 흉내 낸다. */
+/** 문서 하나에서 `mask` 가 고른 필드만 남긴다 — `mask.fieldPaths` 와 같다. */
+function masked(document, mask) {
+	if (mask === undefined) return document;
+	const fields = {};
+	for (const field of mask) if (field in document.fields) fields[field] = document.fields[field];
+	return { ...document, fields };
+}
+
+/** Firestore REST 클라이언트의 문서·커밋·질의 표면을 흉내 낸다. */
 class FakeFirestore {
 	constructor() {
 		this.docs = new Map();
 		this.batchReads = [];
+		this.queries = [];
+		this.patched = [];
+		this.clock = 0;
 	}
 	full(relative) {
 		return `projects/p/databases/(default)/documents/${relative}`;
 	}
 	create(relative, fields) {
-		return { path: relative, fields, create: true };
+		return { kind: "update", path: relative, fields, create: true };
 	}
 	fieldsOf(relative, fields) {
-		return { path: relative, fields, create: false };
+		return { kind: "update", path: relative, fields };
+	}
+	patch(relative, fields, precondition) {
+		this.patched.push({ path: relative, fields: Object.keys(fields) });
+		return { kind: "update", path: relative, fields, updateMask: Object.keys(fields), precondition };
 	}
 	async commit(writes) {
 		for (const write of writes) {
-			if (write.create && this.docs.has(write.path)) {
-				throw new FirestoreError(409, `${write.path} already exists`);
+			if (write.kind !== "update") continue;
+			const held = this.docs.get(write.path);
+			if (write.create && held !== undefined) throw new FirestoreError(409, `${write.path} already exists`);
+			if (write.precondition?.updateTime !== undefined && held?.updateTime !== write.precondition.updateTime) {
+				throw new FirestoreError(409, `${write.path} changed`);
 			}
-			const held = this.docs.get(write.path)?.fields ?? {};
-			this.docs.set(write.path, { name: this.full(write.path), fields: { ...held, ...write.fields } });
+			// updateMask 가 있으면 그 필드만 바꾼다 — 덮어쓰기(마스크 없음)만 문서를 갈아 끼운다.
+			const fields = write.updateMask === undefined ? { ...write.fields } : { ...(held?.fields ?? {}), ...write.fields };
+			this.clock += 1;
+			this.docs.set(write.path, { name: this.full(write.path), fields, updateTime: `t${this.clock}` });
 		}
 	}
-	async get(relative) {
-		return this.docs.get(relative);
+	async get(relative, mask) {
+		const document = this.docs.get(relative);
+		return document === undefined ? undefined : masked(document, mask);
 	}
-	async getMany(relatives) {
-		this.batchReads.push([...relatives]);
+	async getMany(relatives, mask) {
+		this.batchReads.push({ paths: [...relatives], mask });
 		const found = new Map();
 		for (const relative of relatives) {
 			const document = this.docs.get(relative);
-			if (document !== undefined) found.set(relative, document);
+			if (document !== undefined) found.set(relative, masked(document, mask));
 		}
 		return found;
+	}
+	async query(spec) {
+		this.queries.push(spec);
+		const rows = [];
+		for (const [relative, document] of this.docs) {
+			if (!relative.startsWith(`${spec.collection}/`)) continue;
+			if (spec.lower !== undefined && relative <= spec.lower) continue;
+			rows.push({ ...masked(document, spec.fields), id: relative.slice(spec.collection.length + 1) });
+		}
+		return rows.slice(0, spec.limit);
 	}
 }
 
@@ -282,17 +323,51 @@ await store.saveTitle("7", "첫 질문");
 await store.saveTitle("7", "다른 질문");
 const firestoreTitles = await store.titles(["6", "7"]);
 check("Firestore: 첫 제목이 남는다", firestoreTitles.get("7") === "첫 질문", JSON.stringify([...firestoreTitles]));
-check("Firestore: 없는 세션은 빼고 준다", !firestoreTitles.has("6"), JSON.stringify([...firestoreTitles]));
+check("Firestore: 없는 스레드는 빼고 준다", !firestoreTitles.has("6"), JSON.stringify([...firestoreTitles]));
 check(
-	"Firestore: 제목은 세션 id 문서에 산다",
-	firestore.docs.get("threadTitles/7")?.fields.title === "첫 질문" &&
-		firestore.docs.get("threadTitles/7")?.fields.sessionId === "7",
-	JSON.stringify(firestore.docs.get("threadTitles/7")?.fields)
+	"Firestore: 제목은 스레드 문서에 산다",
+	firestore.docs.get("aguiThreads/7")?.fields.title === "첫 질문" &&
+		firestore.docs.get("aguiThreads/7")?.fields.threadId === "7",
+	JSON.stringify(firestore.docs.get("aguiThreads/7")?.fields)
 );
 check(
-	"Firestore: 여러 세션 제목을 한 번에 읽는다",
-	firestore.batchReads.length === 1 && firestore.batchReads[0].length === 2,
+	"Firestore: 여러 스레드 제목을 한 번에 읽는다",
+	firestore.batchReads.length === 1 && firestore.batchReads[0].paths.length === 2,
 	JSON.stringify(firestore.batchReads)
+);
+check(
+	"Firestore: 제목을 읽을 때 state 는 내려받지 않는다",
+	JSON.stringify(firestore.batchReads[0]?.mask) === JSON.stringify(["title"]),
+	JSON.stringify(firestore.batchReads[0]?.mask)
+);
+
+// 세 필드가 한 문서에 모여도 서로를 지우지 않는다.
+await store.link("7", "3");
+await store.saveState("7", { lastRun: "run-1" });
+const one = firestore.docs.get("aguiThreads/7")?.fields ?? {};
+check(
+	"Firestore: 세션·상태·제목이 한 문서에 함께 있다",
+	one.sessionId === "3" && one.title === "첫 질문" && one.state === JSON.stringify({ lastRun: "run-1" }),
+	JSON.stringify(one)
+);
+check(
+	"Firestore: 상태 저장은 state 필드만 쓴다",
+	JSON.stringify(firestore.patched.at(-1)) === JSON.stringify({ path: "aguiThreads/7", fields: ["state"] }),
+	JSON.stringify(firestore.patched.at(-1))
+);
+await store.saveTitle("7", "세 번째 질문");
+check("Firestore: 제목 저장도 상태를 지우지 않는다", firestore.docs.get("aguiThreads/7")?.fields.state !== undefined, JSON.stringify(firestore.docs.get("aguiThreads/7")?.fields));
+check("Firestore: 첫 제목은 지킨다", firestore.docs.get("aguiThreads/7")?.fields.title === "첫 질문");
+
+// 목록은 state 없이 읽고, 이어지지 않은(제목만 있는) 문서는 스레드가 아니다.
+await store.saveTitle("8", "제목만 있는 스레드");
+const listed = await store.list();
+const listQuery = firestore.queries.filter((spec) => spec.collection === "aguiThreads").at(-1);
+check("Firestore: list() 는 이어진 스레드만 준다", JSON.stringify(listed) === '["7"]', JSON.stringify(listed));
+check(
+	"Firestore: list() 질의는 state 를 빼고 고른다",
+	JSON.stringify(listQuery?.fields) === JSON.stringify(["threadId", "sessionId"]),
+	JSON.stringify(listQuery?.fields)
 );
 
 // ── 채팅 페이지 ────────────────────────────────────────────────────────

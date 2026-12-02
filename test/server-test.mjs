@@ -2,7 +2,7 @@
 // Node 서버 시험 (`dist/node-server.mjs` 를 띄운다):
 //   node test/server-test.mjs
 //  - SQLite 모드: 한 파일(`data/agent.sqlite`)만 생기고, pi 의 `pi_*` 테이블과 서버
-//    자신의 `agui_*`·`mcp_servers` 테이블이 그 파일에 함께 있다. 복원한 대화가
+//    자신의 `agui_threads`·`mcp_servers` 테이블이 그 파일에 함께 있다. 복원한 대화가
 //  재시작 뒤에도 남는다.
 //  - HTTP 로 옮기기: A 에서 /_export → B 에 /_import → B 의 /threads 에 그 대화가 보인다.
 //  - 메모리 모드(npm run dev): 디스크에 아무것도 남기지 않고, 다시 띄우면 비어 있다.
@@ -217,8 +217,13 @@ try {
 		tables.join(", ")
 	);
 	check(
-		"서버 자신의 표(agui_threads·agui_state·mcp_servers)가 같은 파일에 공존한다",
-		["agui_threads", "agui_state", "mcp_servers"].every((name) => tables.includes(name)),
+		"서버 자신의 표(agui_threads·mcp_servers)가 같은 파일에 공존한다",
+		["agui_threads", "mcp_servers"].every((name) => tables.includes(name)),
+		tables.join(", ")
+	);
+	check(
+		"스레드의 상태·제목은 agui_threads 한 표에 있다",
+		!["agui_state", "agui_titles"].some((name) => tables.includes(name)),
 		tables.join(", ")
 	);
 	check("pi 의 표에 접두사 없는 사본이 없다", !tables.includes("conversations") && !tables.includes("entries"), tables.join(", "));
