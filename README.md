@@ -56,7 +56,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
 | `ownagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
 | `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
-| `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
+| `ownagent delete <name>` | Delete the agent and its data completely: on `gcp` the service and its own Firestore database `agent-<name>` go together, in one confirmation. |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
@@ -119,8 +119,8 @@ ownagent list
 ownagent list --target gcp --project my-project
 ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
-# Gone, with its data
-ownagent delete mybot --target gcp --delete-data
+# Gone, with its data (gcp: the agent-<name> database goes with the service)
+ownagent delete mybot --target gcp
 ```
 
 ### Options
@@ -133,7 +133,6 @@ ownagent delete mybot --target gcp --delete-data
 --gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
 --dry-run                Print the plan only
 --yes                    Skip the type-the-name confirmation on delete
---delete-data            Also delete the Firestore database (gcp)
 --project --region       gcp (region defaults to us-central1)
 --host --port --dir      server
 ```
@@ -201,7 +200,7 @@ retry or remove either side by hand.
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
 | `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite (`pi_*` tables) | Goes with the Worker |
-| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service, and the database with `--delete-data` |
+| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service and its `agent-<name>` database, in one go |
 | `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
 
 One database per agent, in every target, and each layer's part of it is named for its owner:

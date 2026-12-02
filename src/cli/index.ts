@@ -63,7 +63,6 @@ export const TARGETS: readonly Target[] = [cf, gcp, server];
 const BOOLEAN_FLAGS = new Set([
 	"dry-run",
 	"yes",
-	"delete-data",
 	"generate-token",
 	"help",
 	"version",
@@ -212,7 +211,8 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"",
 		"Delete",
 		"  --yes               Proceed without typing the name again",
-		"  --delete-data       Also delete the Firestore database (--target gcp)",
+		"  Every target takes the agent's data with it: cf's Durable Object, server's folder,",
+		"  and gcp's own Firestore database agent-<name> (documents and indexes). No separate flag.",
 		"",
 		"List",
 		"  ownagent list                     Ask every target what it holds and print name, URL and state",
