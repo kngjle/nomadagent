@@ -176,6 +176,30 @@ try {
 		JSON.stringify(threads.threads[0])
 	);
 
+	// One conversation read back whole: the request the chat page opens a
+	// saved conversation with, over the real store.
+	const stored401 = await fetch(`${a.url}/threads/2`);
+	check("history: 401 without the token", stored401.status === 401, String(stored401.status));
+	const stored = await fetch(`${a.url}/threads/2`, { headers: auth });
+	const storedBody = await stored.json();
+	check(
+		"history: GET /threads/2 returns the restored transcript",
+		stored.ok &&
+			storedBody.id === "2" &&
+			storedBody.messages.length === 1 &&
+			storedBody.messages[0].content === "안녕, 내 에이전트",
+		JSON.stringify(storedBody).slice(0, 300)
+	);
+	check(
+		"history: GET /threads/2 returns the thread's state",
+		storedBody.state !== null && typeof storedBody.state === "object",
+		JSON.stringify(storedBody.state)
+	);
+	const absent = await fetch(`${a.url}/threads/999`, { headers: auth });
+	check("history: an unknown thread is 404", absent.status === 404, String(absent.status));
+	const afterMiss = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
+	check("history: a miss leaves no session behind", afterMiss.threads.length === 1, JSON.stringify(afterMiss));
+
 	const exported = await (await fetch(`${a.url}/_export`, { headers: auth })).json();
 	check("/_export 가 복원한 기록을 그대로 준다", exported.entries.length === 1 && exported.conversations.length === 1, JSON.stringify(exported.conversations));
 	check("/_export 가 대화 제목을 담는다", exported.titles?.length === 1 && exported.titles[0].title === "안녕, 내 에이전트", JSON.stringify(exported.titles));

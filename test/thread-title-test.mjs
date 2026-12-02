@@ -2,7 +2,7 @@
 // 대화 제목 시험:
 //   node test/thread-title-test.mjs
 //  - 첫 질문이 threads 의 title 로 저장된다 (공백은 하나로, 120자까지).
-//  - 두 번째 질문은 이미 있는 title 을 덮어쓰지 않는다 (기록이 있는 대화는 아예 쓰지 않는다).
+//  - 두 번째 질문은 이미 있는 title 을 덮어쓰지 않는다 (저장소가 첫 제목을 지킨다).
 //  - GET /threads 는 title 이 있으면 entries 를 읽지 않고, 없는 옛 대화만 lastAnswer 로 찾는다.
 //  - Firestore 스레드 표가 제목을 저장하고 한 번에 읽는다.
 //  - 채팅 페이지는 title 을 먼저, 없으면 lastAnswer 를 보여 준다.
@@ -189,7 +189,12 @@ check("제목은 참고 정보 없이 사용자 글에서 온다", !(w.titles.ge
 first.history.push(answer(1, "네, 알겠습니다"));
 await run(agent, request("thr-1", "r-2", "두 번째 질문"));
 check("두 번째 질문은 제목을 덮어쓰지 않는다", w.titles.get("1") === "첫 질문입니다 반가워요", w.titles.get("1"));
-check("기록이 있는 대화에는 제목을 다시 쓰지 않는다", w.titleSaves.filter((save) => save.sessionId === "1").length === 1, JSON.stringify(w.titleSaves));
+check(
+	"두 번째 실행의 제목 저장은 저장소가 무시한다",
+	w.titleSaves.filter((save) => save.sessionId === "1" && save.title === "두 번째 질문").length === 1 &&
+		w.titles.get("1") === "첫 질문입니다 반가워요",
+	JSON.stringify(w.titleSaves)
+);
 
 // A title store that already holds one keeps it even when the write is tried again.
 await w.threads.saveTitle("1", "다른 질문");
