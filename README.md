@@ -55,7 +55,7 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
 | `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
 | `ownagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
-| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address and the token both come from the source target, unless `--token` gives the token. |
+| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → wait for its `/health` → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
 | `ownagent delete <name>` | Delete the agent and its data completely: on `gcp` the service and its own Firestore database `agent-<name>` go together, in one confirmation. |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
@@ -194,12 +194,19 @@ into **one JSON document**; the receiving side replays that document through the
 a SQLite file, or Firestore — and the snapshot still applies.
 
 ```
-source GET /_export → destination create (new AUTH_TOKEN) → destination POST /_import
+source GET /_export → destination create (new AUTH_TOKEN) → destination /health (up to 30s)
+                    → destination POST /_import (retried briefly while the edge catches up)
                     → /health · /threads check → source delete (--yes, or after confirming)
 ```
 
-If the check fails, the destination is left up but the source is **not** deleted, so you can
-retry or remove either side by hand.
+A destination made a moment ago is not always reachable yet: a new Cloudflare Worker's
+`https://<name>.workers.dev` address can take a few seconds to reach every edge, and `/_import`
+sent in that moment answers 404. `move` waits for `/health` before importing and retries an
+`/_import` that answers 404/502/503/504, so a fresh destination does not fail the move.
+
+If the check fails, or the destination never answers `/health`, the destination is left up but the
+source is **not** deleted, so you can retry or remove either side by hand; `move` prints the
+destination's URL and `AUTH_TOKEN` and the `delete` command for it when that happens.
 
 ## What each target creates
 
