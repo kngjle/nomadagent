@@ -4,7 +4,9 @@
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
-//  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다.
+//  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
+//  - 기록: extensionsValue/specsOfValue 가 PACKAGE_EXTENSIONS 를 오가고, carriedSpecs 가
+//    --ext(바꿈)·--no-ext(비움)·아무것도 없음(기록 유지)을 가른다.
 //  - 실제 번들: 임시 확장을 묶은 node-server 를 띄워 /extensions·토글·재시작·/_import 를 확인한다.
 //  - cf-worker 번들: 확장이 들어가고 `Agent`·기본 내보내기가 그대로 남는다.
 //  - 웹 UI: 스크립트가 문법에 맞고, 그린 줄이 Package/MCP 배지를 구분하며 토글 주소가 맞다.
@@ -18,6 +20,7 @@ import { createRegistry, defineExtension, defineTool, MemoryStorage } from "@ear
 import {
 	MemoryExtensionStore,
 	PackageExtensions,
+	bundledExtensionSpecs,
 	bundledExtensions,
 	extensionsState,
 	setBundledExtensions,
@@ -28,7 +31,13 @@ import { handle } from "../src/agent/routes.ts";
 import { page } from "../src/agent/ui.ts";
 import { parse, usage } from "../src/cli/index.ts";
 import { cleanStages, extensionSpecs } from "../src/cli/kit.ts";
-import { bundleExtensions } from "../src/cli/lib/extensions.ts";
+import {
+	EXTENSIONS_VAR,
+	bundleExtensions,
+	carriedSpecs,
+	extensionsValue,
+	specsOfValue
+} from "../src/cli/lib/extensions.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -74,12 +83,14 @@ function installed(registry) {
 {
 	const store = new MemoryExtensionStore();
 	const registry = createRegistry();
+	setBundledExtensions([], []);
 	const extensions = new PackageExtensions({ bundled: [helloExtension("hello")], store, registry });
 
 	await extensions.restore();
 	check("처음 실린 확장은 켜진 채 설치된다", installed(registry).join(",") === "hello_tool", installed(registry).join(","));
 	const first = await extensions.state();
 	check("상태가 이름·도구를 알려 준다", first.length === 1 && first[0].name === "hello" && first[0].tools[0] === "hello_tool", JSON.stringify(first));
+	check("엔트리가 기록한 specifier 가 없으면 상태에도 없다", first[0].specifier === undefined, JSON.stringify(first[0]));
 	check("처음 켜진 스위치도 저장한다", (await store.get("hello"))?.enabled === 1, JSON.stringify(await store.get("hello")));
 
 	const off = await extensions.toggle("hello", false);
@@ -104,6 +115,13 @@ function installed(registry) {
 		refused = error instanceof Error ? error.message : String(error);
 	}
 	check("모르는 이름의 토글은 거부한다", refused.includes("Unknown package extension"), refused);
+
+	// A build that recorded its `--ext` specifiers reports them with each extension.
+	setBundledExtensions([], ["pkg-hello"]);
+	const recorded = new PackageExtensions({ bundled: [helloExtension("hello")], store: new MemoryExtensionStore(), registry: createRegistry() });
+	const withSpecifier = await recorded.state();
+	check("기록된 specifier 를 확장 이름과 함께 알려 준다", withSpecifier[0]?.specifier === "pkg-hello", JSON.stringify(withSpecifier));
+	setBundledExtensions([], []);
 }
 
 // ── SQLite 표 ───────────────────────────────────────────────────────────
@@ -138,10 +156,12 @@ function installed(registry) {
 {
 	setBundledExtensions([]);
 	check("아무것도 없으면 빈 목록", bundledExtensions().length === 0);
+	check("기록이 없는 번들은 specifier 도 비어 있다", bundledExtensionSpecs().length === 0);
 
 	// The generated entry writes module namespaces; a module may export `default` or `extension`.
-	setBundledExtensions([{ default: helloExtension("a") }, { extension: helloExtension("b") }]);
+	setBundledExtensions([{ default: helloExtension("a") }, { extension: helloExtension("b") }], ["pkg-a", "./b.mjs"]);
 	check("이름공간의 default·extension 을 읽는다", bundledExtensions().map((one) => one.name).join(",") === "a,b", bundledExtensions().map((one) => one.name).join(","));
+	check("엔트리가 남긴 specifier 를 같은 순서로 읽는다", bundledExtensionSpecs().join(",") === "pkg-a,./b.mjs", bundledExtensionSpecs().join(","));
 
 	setBundledExtensions([{ default: helloExtension("c") }]);
 	check("default 만 있는 모듈도 읽는다", bundledExtensions()[0].name === "c");
@@ -157,13 +177,28 @@ function installed(registry) {
 	setBundledExtensions([]);
 }
 
+// ── 기록: 배포가 남기는 --ext 목록 ───────────────────────────────────────
+{
+	check("목록이 없으면 기록도 빈 값", extensionsValue([]) === "", extensionsValue([]));
+	check("목록은 JSON 문자로 기록된다", extensionsValue(["./a.ts", "@s/b"]) === '["./a.ts","@s/b"]', extensionsValue(["./a.ts", "@s/b"]));
+	check("JSON 기록을 그대로 읽는다", specsOfValue('[\"./a.ts\",\"@s/b\"]').join(",") === "./a.ts,@s/b", JSON.stringify(specsOfValue('[\"./a.ts\",\"@s/b\"]')));
+	check("줄·중복으로 쓴 값도 읽고 하나로 준다", specsOfValue("a\nb\na\n").join(",") === "a,b", JSON.stringify(specsOfValue("a\nb\na\n")));
+	check("빈 기록은 빈 목록", specsOfValue("  ").length === 0);
+	check("깨진 JSON 은 목록으로 읽는다", specsOfValue('[oops').join(",") === "[oops", JSON.stringify(specsOfValue("[oops")));
+
+	check("--ext 를 주면 그 목록으로 바꿈", carriedSpecs({ ext: "pkg" }, ["old"]).join(",") === "pkg");
+	check("--ext 가 없으면 기록을 지킨다", carriedSpecs({}, ["old", "./x.ts"]).join(",") === "old,./x.ts", JSON.stringify(carriedSpecs({}, ["old", "./x.ts"])));
+	check("--no-ext 는 기록을 버린다", carriedSpecs({ "no-ext": true }, ["old"]).length === 0);
+}
+
 // ── 한 목록 ─────────────────────────────────────────────────────────────
 {
 	const state = extensionsState(
-		[{ name: "hello", enabled: true, tools: ["hello_tool"] }],
+		[{ name: "hello", enabled: true, tools: ["hello_tool"], specifier: "./hello.ts" }],
 		{ servers: [{ id: "srv_1", name: "wiki", url: "https://mcp.example/mcp", enabled: false, status: "off", headers: {}, tools: [] }], tools: ["hello_tool"] }
 	);
 	check("패키지는 kind=package 로 온다", state.extensions[0].kind === "package" && state.extensions[0].name === "hello");
+	check("패키지 줄이 specifier 를 함께 싣는다", state.extensions[0].specifier === "./hello.ts", JSON.stringify(state.extensions[0]));
 	check("MCP 는 kind=mcp 로 온다", state.extensions[1].kind === "mcp" && state.extensions[1].url === "https://mcp.example/mcp");
 	check("목록의 도구는 레지스트리 전체다", state.tools.join(",") === "hello_tool", JSON.stringify(state.tools));
 }
@@ -362,6 +397,11 @@ try {
 	const listed = await (await fetch(`${a.url}/extensions`, { headers })).json();
 	check("번들의 /extensions 가 패키지 확장을 보여 준다", listed.extensions.length === 1 && listed.extensions[0].kind === "package" && listed.extensions[0].name === "hello", JSON.stringify(listed));
 	check("설치된 도구가 보인다", listed.tools.includes("hello_tool"), JSON.stringify(listed.tools));
+	check(
+		"/extensions 가 원래 --ext specifier 도 알려 준다",
+		listed.extensions[0].specifier === "./hello-ext.mjs",
+		JSON.stringify(listed.extensions[0])
+	);
 
 	const off = await (await fetch(`${a.url}/extensions/hello/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: false }) })).json();
 	check("토글이 도구를 레지스트리에서 뺀다", !off.tools.includes("hello_tool"), JSON.stringify(off.tools));
@@ -396,6 +436,11 @@ try {
 	const cfBundle = await bundleExtensions({ packageRoot: ROOT, specs: ["./hello-ext.mjs"], target: "cf-worker", cwd: fixture });
 	const cfText = readFileSync(cfBundle, "utf8");
 	check("cf-worker 번들에 확장이 들어간다", cfText.includes("hello from --ext"), cfBundle);
+	check(
+		"cf-worker 번들이 엔트리의 specifier 기록을 남긴다",
+		cfText.includes("__ownagentExtensionSpecs") && cfText.includes(JSON.stringify("./hello-ext.mjs")),
+		cfBundle
+	);
 	check("cf-worker 번들이 Agent 를 내보낸다", /export\s*\{[^}]*\bAgent\b/.test(cfText), cfText.slice(-200));
 	check("cf-worker 번들이 기본 내보내기를 남긴다", /export\s*\{[^}]*\bdefault\b/.test(cfText), cfText.slice(-200));
 
