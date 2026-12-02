@@ -100,14 +100,19 @@ export function runInteractive(
 	});
 }
 
-/** `run`, but the output is collected instead of streamed (when a value is read from it). */
+/**
+ * `run`, but the output is collected instead of streamed (when a value is read
+ * from it). `log` prints the `$ command` line first; a read that is part of a
+ * larger one (`list`) keeps its output clean with `false`.
+ */
 export function capture(
 	command: string,
 	args: readonly string[],
 	shown: string,
-	cwd: string = process.cwd()
+	cwd: string = process.cwd(),
+	log = true
 ): Promise<RunResult> {
-	console.log(`$ ${shown}`);
+	if (log) console.log(`$ ${shown}`);
 	return new Promise((settle) => {
 		const child = spawn(command, args, {
 			cwd,
@@ -374,6 +379,34 @@ export interface TargetContext {
 	ensureBundle: typeof ensureBundle;
 }
 
+/**
+ * What `list` hands a target: the same tools a command hands it, with no
+ * single agent to name — a list has none until the target answers.
+ */
+export type TargetListContext = Omit<TargetContext, "name">;
+
+/** One agent a target found: its name, the address it answers at, and a word or two about it. */
+export interface ListedAgent {
+	/** Its Worker, Cloud Run service, or directory on the server. */
+	name: string;
+	/** Where it answers now. */
+	url: string;
+	/** What is worth saying about it — state, model, region — each a few words. */
+	details: readonly string[];
+}
+
+/** What a target answered when asked what it holds. */
+export interface TargetList {
+	/** The agents it found, in the order it lists them. */
+	agents: readonly ListedAgent[];
+	/**
+	 * Why this target could not be read at all: no login, no gcloud, an SSH
+	 * host that does not answer. `list` prints it on the target's line and goes
+	 * on to the next target; only a `--target` that names this one stops.
+	 */
+	skipped?: string;
+}
+
 /** What a `move` still needs from the target an agent already runs on. */
 export interface SourceLookup {
 	/** The agent's `AUTH_TOKEN` was left out and is to be found (or replaced). */
@@ -421,6 +454,13 @@ export interface Target {
 	upgrade(ctx: TargetContext): Promise<TargetResult>;
 	/** Delete the resources, and the agent's data with them. */
 	destroy(ctx: TargetContext): Promise<void>;
+	/**
+	 * What this target holds now, without a local cache: the platform's own
+	 * listing (`wrangler`/Cloudflare API, `gcloud`, the server's directories),
+	 * narrowed to the agents this tool put there. A target that cannot be read
+	 * says why in `skipped` instead of stopping the command.
+	 */
+	list?(ctx: TargetListContext): Promise<TargetList>;
 	/**
 	 * Find an agent that already runs here, for a `move`: where it answers, and
 	 * — when `--token` was left out — a token that opens it. Each target knows
