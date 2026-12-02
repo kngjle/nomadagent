@@ -281,6 +281,18 @@ details[open]>summary{margin-bottom:8px}
 .mcp-empty{border:1px dashed var(--line);border-radius:14px;padding:22px 14px;text-align:center}
 .mcp-empty strong{display:block;font-size:14px;font-weight:600;margin-bottom:4px}
 .mcp-empty p{margin:0;font-size:12.5px;color:var(--dim)}
+/* A package extension's settings: one input per declared field, under the
+   card's name row, with its Save. */
+.mcp-config{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding-top:10px;
+ border-top:1px solid var(--line)}
+.mcp-config input{border:1px solid var(--line);border-radius:10px;padding:8px 10px;
+ background:transparent;color:inherit;font:inherit;font-size:13.5px;min-width:0}
+.mcp-config input:focus{outline:2px solid var(--link);outline-offset:-1px}
+.mcp-config .mcp-save{align-self:flex-start;padding:7px 14px;font-size:13px}
+.mcp-clear{align-self:flex-start;border:0;padding:0;background:transparent;color:var(--dim);
+ font-size:11.5px;text-decoration:underline;cursor:pointer}
+.mcp-clear:hover{color:var(--err)}
+.mcp-clear:disabled{opacity:.5;cursor:default}
 .mcp-add{display:none;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:14px;
  padding:12px;background:var(--panel)}
 .mcp-add.on{display:flex;animation:mcp-in .16s ease}
@@ -403,7 +415,7 @@ details[open]>summary{margin-bottom:8px}
    <div id="ext-list" class="mcp-list"></div>
    <p id="ext-msg" class="status"></p>
    <p id="ext-tools" class="mcp-hint"></p>
-   <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here. Authentication is stored with the server and sent as request headers when the agent connects.</p>
+   <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here; one that asks for settings shows them under its name. Authentication is stored with the server and sent as request headers when the agent connects.</p>
   </div>
  </div>
 </div>
@@ -1167,6 +1179,76 @@ function extToolList(ext){
   details.appendChild(chips);
   return details;
 }
+/* A package extension that asks for settings gets a form under its name row:
+   one input per declared field. A secret is never read back from the agent —
+   the input starts empty, its placeholder only says one is saved, and an
+   empty input on Save means "keep it", so clearing one is its own button. */
+function extConfigForm(ext){
+  var fields=ext.configFields||[];
+  if(!fields.length)return null;
+  var config=ext.config||{};
+  var secrets=ext.secrets||[];
+  var form=document.createElement("div");form.className="mcp-config";
+  var inputs={};
+  fields.forEach(function(field){
+    var row=document.createElement("div");row.className="mcp-field";
+    var label=document.createElement("span");label.textContent=field.label||field.key;
+    var input=document.createElement("input");
+    input.type=field.secret?"password":"text";
+    input.autocomplete="off";
+    input.setAttribute("aria-label",field.label||field.key);
+    if(field.placeholder)input.placeholder=field.placeholder;
+    if(field.secret){
+      var saved=secrets.indexOf(field.key)!==-1;
+      input.value="";
+      input.placeholder=saved?"Saved \u2014 type to replace":(field.placeholder||"Not set");
+    }else{
+      input.value=config[field.key]||"";
+    }
+    row.appendChild(label);row.appendChild(input);
+    if(field.secret&&secrets.indexOf(field.key)!==-1){
+      var clear=document.createElement("button");clear.type="button";clear.className="mcp-clear";
+      clear.textContent="Clear";
+      clear.addEventListener("click",function(){
+        clear.disabled=true;
+        saveExtConfig(ext,[[field.key,""]]);
+      });
+      row.appendChild(clear);
+    }
+    form.appendChild(row);
+    inputs[field.key]=input;
+  });
+  var save=document.createElement("button");save.type="button";save.className="primary mcp-save";
+  save.textContent="Save";
+  save.addEventListener("click",function(){
+    var patch=[];
+    fields.forEach(function(field){
+      var input=inputs[field.key];
+      if(!input)return;
+      var value=input.value;
+      // An empty secret means "keep what is saved"; a secret is never sent
+      // back by a save, because the drawer never received it.
+      if(field.secret&&value==="")return;
+      if(!field.secret&&value===(config[field.key]||""))return;
+      patch.push([field.key,value]);
+    });
+    if(!patch.length){extMsg("No changes to save.",false);return;}
+    save.disabled=true;
+    saveExtConfig(ext,patch,function(){save.disabled=false});
+  });
+  form.appendChild(save);
+  return form;
+}
+function saveExtConfig(ext,patch,done){
+  var body={config:{}};
+  patch.forEach(function(pair){body.config[pair[0]]=pair[1]});
+  extMsg("",false);
+  api("POST","/extensions/"+encodeURIComponent(ext.name)+"/config",body).then(function(){
+    extMsg("Settings saved.",false);loadExtensions();
+  }).catch(function(err){
+    extMsg(err.message,true);
+  }).then(function(){if(done)done()});
+}
 function renderExtensions(data){
   var items=(data&&data.extensions)||[];
   extBox.textContent="";
@@ -1191,6 +1273,10 @@ function renderExtensions(data){
     }
     top.appendChild(extSwitch(ext));
     item.appendChild(top);
+    if(packaged){
+      var configForm=extConfigForm(ext);
+      if(configForm)item.appendChild(configForm);
+    }
     if(!packaged){
       var url=document.createElement("p");url.className="mcp-url";
       url.textContent=ext.url;url.title=ext.url;item.appendChild(url);
