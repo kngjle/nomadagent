@@ -395,7 +395,6 @@ export interface TargetContext {
 	findBinary: typeof findBinary;
 	promptText: typeof promptText;
 	tokenText: typeof tokenText;
-	extensionSpecs: typeof extensionSpecs;
 	modelText: typeof modelText;
 	portOf: typeof portOf;
 	textOf: typeof textOf;
@@ -429,6 +428,30 @@ export interface TargetList {
 	 * on to the next target; only a `--target` that names this one stops.
 	 */
 	skipped?: string;
+}
+
+/**
+ * The package extensions a deployment was built with, as its target records
+ * them — the `--ext` specifiers, so an upgrade with no `--ext` keeps them and
+ * `ownagent ext` can show, add to and take from the list.
+ */
+export interface StoredExtensions {
+	/** The specifiers in bundle order; `[]` when the deployment records none. */
+	specs: readonly string[];
+	/** Where the record was read, for the plan line ("the Worker's vars"). */
+	from: string;
+	/** Why it could not be read: `specs` is then empty because it is unknown, not because there are none. */
+	error?: string;
+}
+
+/** An agent reached for its live state (`ext list`): where it answers, and why it could not be read. */
+export interface AgentReach {
+	/** Where it answers, or `""` when even that is unknown. */
+	url: string;
+	/** The `AUTH_TOKEN` it runs behind, or `""`. */
+	token: string;
+	/** Why the live state cannot be asked for; the caller prints it and goes on with the record. */
+	error?: string;
 }
 
 /** What a `move` still needs from the target an agent already runs on. */
@@ -488,6 +511,20 @@ export interface Target {
 	 * find it stops and says what to check.
 	 */
 	locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound>;
+	/**
+	 * The `--ext` specifiers this target's deployment records, read back from
+	 * the platform itself (`wrangler` vars, Cloud Run's environment, the
+	 * server's `agent.env`). This is what lets `upgrade` with no `--ext` keep
+	 * them and `ownagent ext` change the list without naming it. A target that
+	 * cannot read it says why in `error` instead of stopping the command.
+	 */
+	installedExtensions?(ctx: TargetContext): Promise<StoredExtensions>;
+	/**
+	 * Where an agent on this target answers and the token that opens it, for
+	 * `ext list`, which asks the running agent for its switches. Never stops
+	 * the command: an agent that cannot be reached says why in `error`.
+	 */
+	reach?(ctx: TargetContext): Promise<AgentReach>;
 }
 
 /**

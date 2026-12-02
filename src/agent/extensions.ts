@@ -26,6 +26,13 @@ export interface PackageExtensionInfo {
 	readonly enabled: boolean;
 	/** The tool names the extension declares, for the UI to list. */
 	readonly tools: readonly string[];
+	/**
+	 * The `--ext` specifier this extension was bundled from — a package name or
+	 * a path — when the build recorded one. It is what `ownagent ext` names the
+	 * extension by on the command line, so the list the CLI keeps (the
+	 * deployment's `PACKAGE_EXTENSIONS`) and the list the agent reports agree.
+	 */
+	readonly specifier?: string;
 }
 
 /** A bundled extension in the unified list. */
@@ -153,11 +160,14 @@ function toolNames(extension: Extension): string[] {
 /** The bundled extensions and the switches that decide which are installed. */
 export class PackageExtensions {
 	private readonly bundled: readonly Extension[];
+	/** The specifiers the build recorded, in the same order as `bundled` (`bundledExtensionSpecs`). */
+	private readonly specifiers: readonly string[];
 	private readonly store: ExtensionStore;
 	private readonly registry: Registry;
 
 	constructor(input: { readonly bundled: readonly Extension[]; readonly store: ExtensionStore; readonly registry: Registry }) {
 		this.bundled = input.bundled;
+		this.specifiers = bundledExtensionSpecs();
 		this.store = input.store;
 		this.registry = input.registry;
 	}
@@ -184,12 +194,16 @@ export class PackageExtensions {
 	/** Every bundled extension and whether it is on. */
 	async state(): Promise<PackageExtensionInfo[]> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
-		return this.bundled.map((extension) => ({
-			name: extension.name,
-			// A build that just gained this extension has no row: it is on until switched off.
-			enabled: rows.get(extension.name)?.enabled !== 0,
-			tools: toolNames(extension)
-		}));
+		return this.bundled.map((extension, index) => {
+			const info: PackageExtensionInfo = {
+				name: extension.name,
+				// A build that just gained this extension has no row: it is on until switched off.
+				enabled: rows.get(extension.name)?.enabled !== 0,
+				tools: toolNames(extension)
+			};
+			const specifier = this.specifiers[index] ?? "";
+			return specifier === "" ? info : { ...info, specifier };
+		});
 	}
 
 	/** Switch one extension on or off, keeping the choice for the next start. */
@@ -209,6 +223,9 @@ export class PackageExtensions {
  * the list travels on `globalThis` rather than through an import.
  */
 const BUNDLED_KEY = "__ownagentExtensions";
+
+/** The entry's second list: the specifier each bundled module was named by, in the same order. */
+const SPECS_KEY = "__ownagentExtensionSpecs";
 
 /** An extension module's namespace, or the extension itself, as a bundle entry writes it. */
 function extensionOf(value: unknown): Extension | undefined {
@@ -244,8 +261,20 @@ export function bundledExtensions(): readonly Extension[] {
 }
 
 /** Hand extensions to `bundledExtensions()`; the generated entry does this, and so does a test. */
-export function setBundledExtensions(extensions: readonly Extension[]): void {
+export function setBundledExtensions(extensions: readonly Extension[], specifiers: readonly string[] = []): void {
 	(globalThis as Record<string, unknown>)[BUNDLED_KEY] = extensions;
+	(globalThis as Record<string, unknown>)[SPECS_KEY] = [...specifiers];
+}
+
+/**
+ * The `--ext` specifier each bundled extension came from, in the order
+ * `bundledExtensions()` returns them. A build without `--ext`, or one that did
+ * not record them, answers `[]`.
+ */
+export function bundledExtensionSpecs(): readonly string[] {
+	const specs = (globalThis as Record<string, unknown>)[SPECS_KEY];
+	if (!Array.isArray(specs)) return [];
+	return specs.map((spec) => (typeof spec === "string" ? spec : ""));
 }
 
 /** The two kinds as one list, which is what `GET /extensions` and the drawer show. */
@@ -253,12 +282,15 @@ export function extensionsState(packages: readonly PackageExtensionInfo[], mcp: 
 	return {
 		extensions: [
 			...packages.map(
-				(extension): PackageExtensionEntry => ({
-					kind: "package",
-					name: extension.name,
-					enabled: extension.enabled,
-					tools: extension.tools
-				})
+				(extension): PackageExtensionEntry => {
+					const entry: PackageExtensionEntry = {
+						kind: "package",
+						name: extension.name,
+						enabled: extension.enabled,
+						tools: extension.tools
+					};
+					return extension.specifier === undefined ? entry : { ...entry, specifier: extension.specifier };
+				}
 			),
 			...mcp.servers.map((server): McpExtensionEntry => {
 				const entry: McpExtensionEntry = {
