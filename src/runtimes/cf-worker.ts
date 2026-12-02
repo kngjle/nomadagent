@@ -146,6 +146,11 @@ function workerApi(env: Env): AgentApi {
  * Hosts pi-durable in a Durable Object: pi keeps every conversation's
  * transcript, inbox, tasks and documents in this object's SQLite, and the
  * Lifecycle wakes it when work is due after an eviction.
+ *
+ * `PiHarness` opens pi's store with its `pi_` table prefix, so pi's tables sit
+ * beside this object's own (`mcp_servers`, the AG-UI thread tables) in the one
+ * database — the same naming the Node (`agent.sqlite`) and Firestore
+ * (`agent-<name>`) runtimes use.
  */
 export class Agent extends DurableObject<Env> {
 	ai = createAI({ binding: this.env.AI });

@@ -16,10 +16,13 @@ import { KEYED_PROVIDERS } from "../../agent/models.ts";
 import {
 	fail,
 	randomToken,
+	type ListedAgent,
 	type SourceFound,
 	type SourceLookup,
 	type Target,
 	type TargetContext,
+	type TargetList,
+	type TargetListContext,
 	type TargetResult
 } from "../kit.ts";
 
@@ -58,7 +61,7 @@ function wranglerConfig(name: string): string {
 }
 
 /** `wrangler` next to this package when it is installed, else `npx wrangler@<version>`. */
-function wranglerOf(ctx: TargetContext): { command: string; prefix: string[]; shown: string } {
+function wranglerOf(ctx: TargetContext | TargetListContext): { command: string; prefix: string[]; shown: string } {
 	const near = ctx.findBinary(ctx.packageRoot, "wrangler");
 	if (near !== null) return { command: near, prefix: [], shown: "wrangler" };
 	return { command: "npx", prefix: ["--yes", WRANGLER_SPEC], shown: "npx wrangler" };
@@ -320,47 +323,79 @@ function jsonOf(output: string): unknown {
 	}
 }
 
+/** The Cloudflare API. */
+const API = "https://api.cloudflare.com/client/v4";
+
+/** One read-only Cloudflare API call's `result`, or `undefined` when it fails. */
+async function cfApi(headers: Record<string, string>, path: string): Promise<unknown> {
+	try {
+		const response = await fetch(`${API}${path}`, { headers });
+		if (!response.ok) return undefined;
+		return ((await response.json()) as { result?: unknown }).result;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The account Wrangler is signed in to: the headers its API wants, its id, and its workers.dev host. */
+interface CfAccount {
+	headers: Record<string, string>;
+	id: string;
+	/** `<subdomain>.workers.dev`, or `""` when the account has none. */
+	host: string;
+}
+
 /**
- * The account's `workers.dev` subdomain: `wrangler auth token` hands over the
- * credentials wrangler already holds, and the Cloudflare API answers with the
- * subdomain. `wrangler 4.166.0` has no `subdomain` command, and neither
- * `deployments list` nor `deployments status --json` carries the Worker's URL,
- * so this read-only API call is the stable way to the address.
+ * The account behind this machine's Wrangler login: `wrangler auth token` hands
+ * over the credentials wrangler already keeps (`CLOUDFLARE_ACCOUNT_ID` picks
+ * the account when there are several), and the Cloudflare API answers with the
+ * account's `workers.dev` subdomain. `null` when there is no login.
  */
-async function workersDevSubdomain(
-	ctx: TargetContext,
+async function accountOf(
+	ctx: TargetContext | TargetListContext,
 	wrangler: ReturnType<typeof wranglerOf>
-): Promise<string> {
+): Promise<CfAccount | null> {
 	const shown = await ctx.capture(
 		wrangler.command,
 		[...wrangler.prefix, "auth", "token", "--json"],
-		`${wrangler.shown} auth token --json`
+		`${wrangler.shown} auth token --json`,
+		undefined,
+		false
 	);
-	if (shown.code !== 0) return "";
+	if (shown.code !== 0) return null;
 	const auth = jsonOf(shown.output) as { token?: unknown; key?: unknown; email?: unknown } | undefined;
 	const headers: Record<string, string> = {};
 	if (typeof auth?.token === "string" && auth.token !== "") headers.Authorization = `Bearer ${auth.token}`;
 	else if (typeof auth?.key === "string" && typeof auth.email === "string") {
 		headers["X-Auth-Key"] = auth.key;
 		headers["X-Auth-Email"] = auth.email;
-	} else return "";
+	} else return null;
 
-	const api = async (path: string): Promise<unknown> => {
-		try {
-			const response = await fetch(`https://api.cloudflare.com/client/v4${path}`, { headers });
-			if (!response.ok) return undefined;
-			return ((await response.json()) as { result?: unknown }).result;
-		} catch {
-			return undefined;
-		}
-	};
-	const accounts = await api("/accounts");
+	const accounts = await cfApi(headers, "/accounts");
 	const list = Array.isArray(accounts) ? (accounts as { id?: unknown }[]) : [];
 	const wanted = (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
 	const account = list.find((entry) => entry.id === wanted) ?? list[0];
-	if (typeof account?.id !== "string") return "";
-	const subdomain = (await api(`/accounts/${account.id}/workers/subdomain`)) as { subdomain?: unknown } | undefined;
-	return typeof subdomain?.subdomain === "string" ? subdomain.subdomain : "";
+	if (typeof account?.id !== "string") return null;
+	const subdomain = (await cfApi(headers, `/accounts/${account.id}/workers/subdomain`)) as { subdomain?: unknown } | undefined;
+	const name = typeof subdomain?.subdomain === "string" ? subdomain.subdomain : "";
+	return {
+		headers,
+		id: account.id,
+		host: name === "" ? "" : name.endsWith(".workers.dev") ? name : `${name}.workers.dev`
+	};
+}
+
+/**
+ * The account's `workers.dev` subdomain, or `""`. `wrangler 4.166.0` has no
+ * `subdomain` command, and neither `deployments list` nor `deployments status
+ * --json` carries the Worker's URL, so this read-only API call is the stable
+ * way to the address.
+ */
+async function workersDevSubdomain(
+	ctx: TargetContext,
+	wrangler: ReturnType<typeof wranglerOf>
+): Promise<string> {
+	return (await accountOf(ctx, wrangler))?.host ?? "";
 }
 
 /**
@@ -398,6 +433,68 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 	return { url, token, replacedToken: want.token };
 }
 
+/** One binding of a Worker's settings, as the API gives it. */
+interface Binding {
+	name?: unknown;
+	type?: unknown;
+	class_name?: unknown;
+	text?: unknown;
+}
+
+/** The `bindings` of a Worker's settings, or `[]`. */
+function bindingsOf(settings: unknown): Binding[] {
+	if (typeof settings !== "object" || settings === null) return [];
+	const bindings = (settings as { bindings?: unknown }).bindings;
+	return Array.isArray(bindings) ? (bindings as Binding[]) : [];
+}
+
+/**
+ * Whether those bindings are this tool's agent: the `AGENT` Durable Object,
+ * bound to class `Agent`. A Worker of the account's own (`assetry`, say) has no
+ * such binding.
+ */
+function isAgent(bindings: readonly Binding[]): boolean {
+	return bindings.some(
+		(binding) => binding.type === "durable_object_namespace" && (binding.name === "AGENT" || binding.class_name === "Agent")
+	);
+}
+
+/** A binding's plain-text value (what `--var` sets), or `""`. */
+function varOf(bindings: readonly Binding[], name: string): string {
+	const found = bindings.find((binding) => binding.name === name && typeof binding.text === "string");
+	return typeof found?.text === "string" ? found.text : "";
+}
+
+/**
+ * `list`: the account's Workers that hold this tool's agent — the ones whose
+ * settings bind the `AGENT` Durable Object. Any other Worker is left out. The
+ * address is the account's `workers.dev` subdomain with the Worker's name in
+ * front; the model is the `DEFAULT_MODEL` the deploy set as a var.
+ */
+async function list(ctx: TargetListContext): Promise<TargetList> {
+	const wrangler = wranglerOf(ctx);
+	const account = await accountOf(ctx, wrangler);
+	if (account === null) return { agents: [], skipped: "wrangler is not logged in (run `npx wrangler login`)" };
+	if (account.host === "") return { agents: [], skipped: "the account has no workers.dev subdomain" };
+	const scripts = await cfApi(account.headers, `/accounts/${account.id}/workers/scripts`);
+	if (!Array.isArray(scripts)) return { agents: [], skipped: "the Cloudflare API did not return the Worker list" };
+	const agents: ListedAgent[] = [];
+	for (const script of scripts as { id?: unknown }[]) {
+		const name = typeof script.id === "string" ? script.id : "";
+		if (name === "") continue;
+		const settings = await cfApi(account.headers, `/accounts/${account.id}/workers/scripts/${encodeURIComponent(name)}/settings`);
+		const bindings = bindingsOf(settings);
+		if (!isAgent(bindings)) continue;
+		const model = varOf(bindings, "DEFAULT_MODEL");
+		agents.push({
+			name,
+			url: `https://${name}.${account.host}`,
+			details: model === "" ? ["Workers AI"] : ["Workers AI", `model ${model}`]
+		});
+	}
+	return { agents };
+}
+
 export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
@@ -407,5 +504,6 @@ export const cf: Target = {
 	deploy,
 	upgrade,
 	destroy,
-	locate
+	locate,
+	list
 };
