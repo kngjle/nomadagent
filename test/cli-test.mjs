@@ -9,6 +9,9 @@
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
 //  - gcp create 는 Cloud Run API 가 꺼져 있어 describe 가 실패해도 멈추지 않고 API 활성화·배포로 넘어간다.
+//  - gcp create 는 Firestore 인덱스 만들기를 먼저 요청만 하고(READY 를 기다리지 않고),
+//    그 사이에 `gcloud run deploy` 를 돌린 뒤, 배포가 끝난 다음에 남은 인덱스가 READY 인지 확인한다.
+//  - ensureIndexes 의 waitForReady 는 이미 있는데 아직 READY 가 아닌 인덱스를 "있음"으로 넘기지 않고 기다린다.
 //  - gcp 존재 확인이 정말 알 수 없는 오류로 실패하면 gcloud 가 한 말을 함께 보여 준다.
 //  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
 //  - list 가 타깃마다 지금 있는 에이전트를 스스로 조회한다: server 는 agents/<이름>/agent.env 와 pid,
@@ -28,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { HttpStatusError, parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
+import { FIRESTORE_INDEXES, ensureIndexes } from "../src/cli/lib/firestore-admin.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
 import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
@@ -910,6 +914,245 @@ for (const { why, text } of absentServiceCases) {
 		JSON.stringify(ranLines)
 	);
 }
+
+// ── gcp create: 인덱스 빌드와 Cloud Run 배포를 겹친다 (회귀) ──────────────────
+// 인덱스 6개가 READY 가 되기를 다 기다린 뒤에야 `gcloud run deploy` 를 시작하면 같은
+// 시간을 두 번 기다린다(인덱스 몇 분 + Cloud Run 빌드 몇 분). create 는 인덱스 생성
+// 요청만 먼저 보내고 배포를 그 사이에 돌린 뒤, 배포가 끝난 다음에 남은 인덱스가
+// READY 인지 확인해야 한다. `gcloud run deploy` 를 기다리는 동안 흘러간 시간이
+// 인덱스 빌드에도 그대로 흘러가기 때문이다.
+const indexCount = FIRESTORE_INDEXES.length;
+
+// ensureIndexes: 다시 볼 때는 "목록에 있음"이 아니라 "READY" 여야 끝난 것이다.
+// create 가 배포 뒤에 남은 인덱스를 확인하는 길이 바로 이것이다.
+const creatingIndexBody = (url, state) => ({
+	status: 200,
+	body: {
+		indexes: [
+			{
+				name: url.replace(/\/indexes$/, "/indexes/idx"),
+				queryScope: "COLLECTION",
+				fields: [{ fieldPath: "__name__", order: "DESCENDING" }],
+				state
+			}
+		]
+	}
+});
+
+const buildingAsks = [];
+const stillBuilding = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	waitForReady: true,
+	waitMs: 40,
+	intervalMs: 10,
+	request: async ({ method, url }) => {
+		buildingAsks.push(method);
+		return creatingIndexBody(url, "CREATING");
+	}
+});
+check(
+	"waitForReady 는 CREATING 인덱스를 기다리고 pending 으로 남긴다",
+	stillBuilding.pending.length === 1 && stillBuilding.pending[0] === "documents" && stillBuilding.kept.length === 0,
+	JSON.stringify({ result: stillBuilding, asks: buildingAsks })
+);
+check(
+	"waitForReady 는 READY 가 될 때까지 다시 확인한다",
+	buildingAsks.filter((method) => method === "GET").length > 1,
+	JSON.stringify(buildingAsks)
+);
+
+const readyAsks = [];
+const alreadyReady = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	waitForReady: true,
+	request: async ({ method, url }) => {
+		readyAsks.push(method);
+		return creatingIndexBody(url, "READY");
+	}
+});
+check(
+	"waitForReady 는 READY 인 인덱스를 kept 로 본다 (만들지도 기다리지도 않는다)",
+	alreadyReady.kept.length === 1 && alreadyReady.pending.length === 0 && readyAsks.join(",") === "GET",
+	JSON.stringify({ result: alreadyReady, asks: readyAsks })
+);
+
+const plainAsks = [];
+const plainSkip = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	request: async ({ method, url }) => {
+		plainAsks.push(method);
+		return creatingIndexBody(url, "CREATING");
+	}
+});
+check(
+	"waitForReady 가 없으면 지금처럼 목록에 있으면 건너뛴다",
+	plainSkip.kept.length === 1 && plainSkip.pending.length === 0 && plainAsks.join(",") === "GET",
+	JSON.stringify({ result: plainSkip, asks: plainAsks })
+);
+
+// waitMs: 0 은 요청만 보내고 기다리지 않는다: create 가 배포를 겹치는 길이다.
+const requestOnlyAsks = [];
+const requestOnly = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	waitMs: 0,
+	intervalMs: 10,
+	request: async ({ method }) => {
+		requestOnlyAsks.push(method);
+		return { status: 200, body: {} };
+	}
+});
+check(
+	"waitMs: 0 은 생성 요청만 보내고 확인하지 않는다",
+	requestOnlyAsks.join(",") === "GET,POST" && requestOnly.created.length === 1 && requestOnly.pending[0] === "documents",
+	JSON.stringify({ result: requestOnly, asks: requestOnlyAsks })
+);
+
+/** A gcp create whose indexes are new and become READY only once the deploy is done. */
+function overlapSetup() {
+	const timeline = [];
+	const requested = new Set();
+	let deployed = false;
+	const recording = recordingCtx("newbot", { project: "my-project" }, (command, args) => {
+		if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+		if (args[0] === "auth" && args[1] === "print-access-token") return { code: 0, output: "ya29.access-token" };
+		if (args[0] === "run" && args[2] === "describe")
+			return deployed
+				? { code: 0, output: "https://newbot-abc.a.run.app\n" }
+				: { code: 1, output: "ERROR: (gcloud.run.services.describe) Cannot find service [newbot]" };
+		if (args[0] === "firestore" && args[2] === "describe")
+			return { code: 0, output: "name: projects/my-project/databases/newbot-db\n" };
+		return { code: 0, output: "" };
+	});
+	const recordedRun = recording.ctx.run;
+	recording.ctx.run = async (command, args, shown, input, dir) => {
+		if (args[0] === "run" && args[1] === "deploy") {
+			timeline.push("deploy:start");
+			const result = await recordedRun(command, args, shown, input, dir);
+			deployed = true;
+			timeline.push("deploy:done");
+			return result;
+		}
+		return recordedRun(command, args, shown, input, dir);
+	};
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		const text = String(url);
+		if (text.endsWith("/health")) return { ok: true, status: 200, text: async () => "" };
+		const collection = text.split("/collectionGroups/")[1]?.split("/")[0] ?? "";
+		const method = init?.method ?? "GET";
+		if (method === "POST") {
+			timeline.push(`index:POST:${collection}`);
+			requested.add(collection);
+			return {
+				ok: true,
+				status: 200,
+				text: async () => JSON.stringify({ name: "projects/my-project/databases/newbot-db/operations/op" })
+			};
+		}
+		timeline.push(`index:GET:${collection}:${deployed ? "after-deploy" : "before-deploy"}`);
+		if (!requested.has(collection)) return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+		// 배포가 끝나기 전에는 아직 만드는 중이다: create 가 여기서 기다리면 배포와 겹치지 못한다.
+		return {
+			ok: true,
+			status: 200,
+			text: async () =>
+				JSON.stringify({
+					indexes: [
+						{
+							name: `projects/my-project/databases/newbot-db/collectionGroups/${collection}/indexes/idx`,
+							queryScope: "COLLECTION",
+							fields: [{ fieldPath: "__name__", order: "DESCENDING" }],
+							state: deployed ? "READY" : "CREATING"
+						}
+					]
+				})
+		};
+	};
+	return { timeline, recording, restore: () => (globalThis.fetch = savedFetch) };
+}
+
+const overlap = overlapSetup();
+const overlapStarted = Date.now();
+let overlapError = null;
+const overlapLines = await withLogs(async () => {
+	overlapError = await errorOf(() => realGcp.deploy(overlap.recording.ctx));
+});
+const overlapElapsed = Date.now() - overlapStarted;
+overlap.restore();
+cleanStages();
+
+const deployStart = overlap.timeline.indexOf("deploy:start");
+const deployDone = overlap.timeline.indexOf("deploy:done");
+const indexPosts = overlap.timeline.filter((entry) => entry.startsWith("index:POST:"));
+const getsBeforeDeploy = overlap.timeline.slice(0, Math.max(deployStart, 0)).filter((entry) => entry.startsWith("index:GET:"));
+const getsAfterDeploy = overlap.timeline.slice(deployDone + 1).filter((entry) => entry.startsWith("index:GET:"));
+check(
+	"gcp create 인덱스·배포 겹치기 시험이 배포까지 갔다",
+	overlapError === null && deployStart !== -1 && deployDone > deployStart,
+	`${String(overlapError?.message)} ${JSON.stringify(overlap.timeline)}`
+);
+check(
+	`gcp create 는 인덱스 ${indexCount}개 생성을 배포 전에 모두 요청한다`,
+	indexPosts.length === indexCount && indexPosts.every((entry) => overlap.timeline.indexOf(entry) < deployStart),
+	JSON.stringify(overlap.timeline)
+);
+check(
+	"gcp create 는 배포 전에 인덱스 READY 를 기다리지 않는다 (컬렉션당 목록 조회 한 번뿐)",
+	getsBeforeDeploy.length === indexCount && getsBeforeDeploy.length + indexPosts.length === indexCount * 2,
+	JSON.stringify(overlap.timeline.slice(0, Math.max(deployStart, 0)))
+);
+check(
+	"gcp create 는 배포가 끝난 뒤에야 남은 인덱스를 확인한다",
+	getsAfterDeploy.length === indexCount && overlap.timeline.slice(deployStart, deployDone + 1).every((entry) => !entry.startsWith("index:GET:")),
+	JSON.stringify(overlap.timeline.slice(deployDone + 1))
+);
+check(
+	"gcp create 는 배포 뒤 인덱스가 READY 라고 알린다",
+	overlapLines.some((line) => line.includes(`${indexCount} indexes READY`)),
+	overlapLines.filter((line) => line.includes("index")).join(" | ")
+);
+check(
+	"gcp create 는 인덱스를 기다리느라 배포를 미루지 않는다",
+	overlapElapsed < 2000,
+	`${overlapElapsed}ms`
+);
+
+// dry-run 계획도 실제 순서(인덱스 요청 → 배포 → 남은 인덱스 확인)를 보여야 한다.
+const plannedDry = recordingCtx("newbot", { project: "my-project", region: "us-central1" }, (command, args) =>
+	args.includes("--version") ? { code: 0, output: "Google Cloud SDK 500.0.0" } : { code: 0, output: "" }
+);
+plannedDry.ctx.dryRun = true;
+let planError = null;
+const planLines = await withLogs(async () => {
+	planError = await errorOf(() => realGcp.deploy(plannedDry.ctx));
+});
+const plannedIndexPost = planLines.findIndex((line) => line.includes("POST https://firestore.googleapis.com"));
+const plannedDeploy = planLines.findIndex((line) => line.includes("gcloud run deploy newbot"));
+const plannedReadyCheck = planLines.findIndex((line) => line.includes("GET https://firestore.googleapis.com"));
+check(
+	"gcp 계획이 인덱스 요청 → 배포 → 남은 인덱스 확인 순서다",
+	planError === null && plannedIndexPost !== -1 && plannedIndexPost < plannedDeploy && plannedDeploy < plannedReadyCheck,
+	JSON.stringify(planLines.filter((line) => line.includes("firestore.googleapis.com") || line.includes("gcloud run deploy")))
+);
+check(
+	"gcp 계획이 인덱스를 배포 뒤에 확인한다고 알린다",
+	planLines.some((line) => line.includes("READY checked after it")),
+	planLines.filter((line) => line.includes("Indexes:")).join(" | ")
+);
+check("gcp 계획(dry-run)은 아무것도 실행하지 않는다", plannedDry.ran.length === 0, JSON.stringify(plannedDry.ran.map((entry) => entry.args)));
 
 // ── Firestore 데이터베이스 이름: `agent-<에이전트명>` ───────────────────
 // 접두사가 앞에 붙으므로 숫자로 시작하는 이름이나 `goog…` 도 올바른 데이터베이스 이름이 된다.
