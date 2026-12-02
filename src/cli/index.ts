@@ -4,6 +4,7 @@
  *
  *   ownagent create <name>   where it runs, the key, the token — then the URL and token
  *   ownagent upgrade <name>  replace the code, keep the conversations and the token
+ *   ownagent list            what each target holds now: name, URL, state
  *   ownagent move <name>     export there, create here, import here, delete there
  *   ownagent delete <name>   remove the agent and its data completely
  *
@@ -33,11 +34,14 @@ import {
 	portOf,
 	promptText,
 	run,
+	runInteractive,
 	stage,
 	textOf,
 	tokenText,
 	type Target,
 	type TargetContext,
+	type TargetList,
+	type TargetListContext,
 	type TargetResult,
 	type Values
 } from "./kit.ts";
@@ -161,6 +165,7 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"Usage (run 'npx ownagent …' when not installed)",
 		"  ownagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
 		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations and AUTH_TOKEN",
+		"  ownagent list [--target a] [options]      Show the agents that run now (every target when --target is left out)",
 		"  ownagent move <name> [--from a] [--to b]  Move it whole (source /_export → create → /_import → verify → delete source)",
 		"  ownagent delete <name> [options]          Delete the agent and its data completely",
 		"  ownagent help                             This help (-h, --help)",
@@ -202,26 +207,27 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"",
 		"Delete",
 		"  --yes               Proceed without typing the name again",
-		"  --delete-data       Also delete the Firestore database (--target gcp)"
+		"  --delete-data       Also delete the Firestore database (--target gcp)",
+		"",
+		"List",
+		"  ownagent list                     Ask every target what it holds and print name, URL and state",
+		"  ownagent list --target gcp        Only that target — an unusable one is an error there, not a skip",
+		"  A target tells its own agents apart without a local cache: cf by the AGENT Durable Object binding,",
+		"    gcp by FIRESTORE_DATABASE (<name>-db or agent-<name>), server by agents/<name>/agent.env (--dir, --host)"
 	];
 	return `${lines.join("\n")}\n`;
 }
 
-/** The context a target is handed: this CLI's tools, with the package root filled in. */
-export function contextFor(
-	target: Target,
-	name: string,
-	values: Values,
-	geminiKey: string
-): TargetContext {
+/** The tools every target is handed; a command adds the agent's name and, if it needs one, the key. */
+function toolsFor(values: Values, geminiKey: string): TargetListContext {
 	return {
-		name,
 		values,
 		dryRun: values["dry-run"] === true,
 		cwd: WORK_DIR,
 		packageRoot: PACKAGE_ROOT,
 		geminiKey,
 		run,
+		runInteractive,
 		capture,
 		fail,
 		askText,
@@ -237,6 +243,21 @@ export function contextFor(
 		stage,
 		ensureBundle
 	};
+}
+
+/** The context a target is handed: this CLI's tools, with the package root filled in. */
+export function contextFor(
+	target: Target,
+	name: string,
+	values: Values,
+	geminiKey: string
+): TargetContext {
+	return { name, ...toolsFor(values, geminiKey) };
+}
+
+/** The context `list` is handed: the same tools, with no single agent to name. */
+export function listContextFor(values: Values): TargetListContext {
+	return toolsFor(values, "");
 }
 
 /** The name, from the positionals or a question. */
@@ -336,6 +357,73 @@ async function remove(
 	const name = await nameOf("delete", positionals);
 	const target = await chooseTarget(targets, values, "delete");
 	await target.destroy(contextFor(target, name, values, ""));
+	return { code: 0 };
+}
+
+/**
+ * The targets `--target` picked for a list: the keys it names, or every target
+ * when it is left out.
+ */
+function listTargetsOf(
+	targets: readonly Target[],
+	values: Values
+): { picked: readonly Target[]; error?: string } {
+	const keys = targets.map((target) => target.key).join(" | ");
+	const given = values.target;
+	if (given === true) return { picked: [], error: `--target needs a target: ${keys}` };
+	if (given === undefined) return { picked: targets };
+	const picked: Target[] = [];
+	for (const key of Array.isArray(given) ? given : [given]) {
+		const found = targets.find((target) => target.key === key);
+		if (found === undefined) return { picked: [], error: `--target must be one of ${keys}: ${String(key)}` };
+		picked.push(found);
+	}
+	return { picked };
+}
+
+/** One target's agents: a name and URL a line, and what is known about it under that. */
+function printList(key: string, title: string, found: TargetList): void {
+	console.log(`\n${key} · ${title}`);
+	if (found.skipped !== undefined) {
+		console.log(`  skipped: ${found.skipped}`);
+		return;
+	}
+	if (found.agents.length === 0) {
+		console.log("  (none)");
+		return;
+	}
+	const width = Math.min(24, Math.max(...found.agents.map((agent) => agent.name.length)));
+	for (const agent of found.agents) {
+		console.log(`  ${agent.name.padEnd(width)}  ${agent.url}`);
+		if (agent.details.length > 0) console.log(`  ${" ".repeat(width)}  ${agent.details.join(" · ")}`);
+	}
+}
+
+/**
+ * `list`: every target says what it holds now, read from the platform itself
+ * (no local cache). A target that cannot be read — no Wrangler login, no
+ * `gcloud`, an SSH host that does not answer — is one line saying why, and the
+ * other targets still answer. When `--target` named it, that target is the one
+ * thing the command was asked about, so a target it cannot read fails.
+ */
+async function listAgents(targets: readonly Target[], values: Values): Promise<CommandResult> {
+	const chosen = listTargetsOf(targets, values);
+	if (chosen.error !== undefined) {
+		console.error(`\n${chosen.error}`);
+		return { code: 1 };
+	}
+	const explicit = values.target !== undefined;
+	for (const target of chosen.picked) {
+		const found: TargetList =
+			target.list === undefined
+				? { agents: [], skipped: "this build has no list for it" }
+				: await target.list(listContextFor(values));
+		if (found.skipped !== undefined && explicit) {
+			console.error(`\nCould not list ${target.key} agents: ${found.skipped}`);
+			return { code: 1 };
+		}
+		printList(target.key, target.title, found);
+	}
 	return { code: 0 };
 }
 
@@ -579,6 +667,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 		return { code: 0 };
 	}
 	if (command === "create") return create(rest, values, targets);
+	if (command === "list") return listAgents(targets, values);
 	if (command === "upgrade") return upgrade(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
 	if (command === "move") return move(rest, values, targets, calls);

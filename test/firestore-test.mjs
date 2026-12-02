@@ -1,0 +1,256 @@
+#!/usr/bin/env node
+// Firestore 스토리지의 이름 규칙 시험 (`src/runtimes/firestore.ts` 를 가짜 REST 위에서 돌린다):
+//   node test/firestore-test.mjs
+//  - pi 의 문서는 모두 `pi_` 접두사가 붙은 컬렉션에 쓴다 (pi_meta·pi_ids·pi_conversations·
+//    pi_entries·pi_entryIds·pi_convHeads·pi_tasks·pi_submissions·pi_submissionRequests·
+//    pi_documents·pi_documentIds). 접두사 없는 `conversations/…` 같은 자리는 쓰지 않는다.
+//  - 에이전트 자신의 표(`mcp`·`threads`·`threadStates`)는 접두사 없이 같은 데이터베이스에 둔다.
+//  - 질의(runQuery)·읽기(GET)도 그 이름을 쓴다.
+//  - 배포 CLI 의 인덱스(FIRESTORE_INDEXES)가 그 컬렉션 이름들과 같다 — 어긋나면 인덱스가 헛돈다.
+// 데이터베이스는 에이전트마다 하나(`agent-<name>`)이고, 이 시험은 그 안의 이름만 본다.
+import { FIRESTORE_INDEXES } from "../src/cli/lib/firestore-admin.ts";
+import { FirestoreClient, FirestoreMcpStore, FirestoreThreads, openFirestoreStorage } from "../src/runtimes/firestore.ts";
+
+let passed = 0;
+const failures = [];
+function check(name, condition, detail) {
+	if (condition) {
+		passed += 1;
+		console.log(`  ok   ${name}`);
+		return;
+	}
+	failures.push(name);
+	console.log(`  FAIL ${name}${detail === undefined ? "" : ` — ${detail}`}`);
+}
+
+const PROJECT = "test-project";
+const DATABASE = "agent-mybot";
+const BASE = "https://firestore.test/v1";
+/** 문서 이름의 앞부분 (요청 본문의 `update.name`). */
+const NAMES = `projects/${PROJECT}/databases/${DATABASE}/documents/`;
+/** 같은 자리의 요청 경로 (URL 의 pathname). */
+const ROOT = `/v1/${NAMES}`;
+
+/** A fake Firestore REST endpoint: it keeps the documents it is given and records every request. */
+function fakeFirestore() {
+	/** 문서 이름(상대 경로) → 필드. */
+	const documents = new Map();
+	const calls = [];
+	const answer = (status, body) => ({
+		ok: status >= 200 && status < 300,
+		status,
+		statusText: String(status),
+		text: async () => (body === undefined ? "" : JSON.stringify(body))
+	});
+	const relativeOf = (name) => (typeof name === "string" && name.startsWith(NAMES) ? name.slice(NAMES.length) : "");
+	const handler = async (url, init = {}) => {
+		const path = new URL(String(url)).pathname;
+		const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+		calls.push({ method: init.method ?? "GET", path, body });
+		if (path.endsWith(":commit")) {
+			for (const write of body?.writes ?? []) {
+				if (typeof write.delete === "string") {
+					documents.delete(relativeOf(write.delete));
+					continue;
+				}
+				const relative = relativeOf(write.update?.name);
+				if (relative === "") continue;
+				if (write.currentDocument?.exists === false && documents.has(relative)) return answer(409, {});
+				documents.set(relative, write.update.fields ?? {});
+			}
+			return answer(200, {});
+		}
+		if (path.endsWith(":batchGet")) {
+			const rows = [];
+			for (const name of body?.documents ?? []) {
+				const relative = relativeOf(name);
+				rows.push(documents.has(relative) ? { found: { name, fields: documents.get(relative), updateTime: "t1" } } : { missing: name });
+			}
+			return answer(200, rows);
+		}
+		if (path.endsWith(":runQuery")) return answer(200, []);
+		const relative = path.startsWith(ROOT) ? decodeURIComponent(path.slice(ROOT.length)) : "";
+		if (relative !== "" && documents.has(relative)) {
+			return answer(200, { name: `${NAMES}${relative}`, fields: documents.get(relative), updateTime: "t1" });
+		}
+		return answer(404, {});
+	};
+	return { documents, calls, handler };
+}
+
+/** Every document name a commit wrote, as the path after `/documents/`. */
+function written(calls) {
+	const names = [];
+	for (const call of calls) {
+		if (!call.path.endsWith(":commit")) continue;
+		for (const write of call.body?.writes ?? []) {
+			const name = typeof write.delete === "string" ? write.delete : write.update?.name;
+			if (typeof name === "string" && name.includes("/documents/")) names.push(name.slice(name.indexOf("/documents/") + "/documents/".length));
+		}
+	}
+	return names;
+}
+
+/** The root collection of a written name (`pi_entries/…` → `pi_entries`). */
+function rootOf(name) {
+	return name.split("/")[0];
+}
+
+const fake = fakeFirestore();
+const realFetch = globalThis.fetch;
+globalThis.fetch = fake.handler;
+
+try {
+	const client = new FirestoreClient({ projectId: PROJECT, databaseId: DATABASE, baseUrl: BASE, accessToken: "test-token" });
+	const storage = await openFirestoreStorage(client);
+
+	// ── 저장소를 연다: 메타 문서 ────────────────────────────────────────────
+	check("새 저장소의 메타 문서는 pi_meta/global 이다", written(fake.calls).includes("pi_meta/global"), written(fake.calls).join(", "));
+	check(
+		"메타 문서를 읽는 경로도 그 이름이다",
+		fake.calls.some((call) => call.path === `${ROOT}pi_meta/global`),
+		fake.calls.map((call) => call.path).join(" ")
+	);
+
+	// ── 쓰기: 대화·엔트리·태스크·제출·문서 ─────────────────────────────────
+	const seeded = fake.calls.length;
+	await storage.commit([[{ type: "conversation", value: { id: 2 } }]], () => {}, undefined);
+	await storage.commit(
+		[
+			[
+				{
+					type: "entry",
+					value: {
+						id: 4,
+						conversationId: 2,
+						kind: "assistant",
+						head: 4,
+						model: [{ role: "assistant", content: [{ type: "text", text: "안녕하세요" }], timestamp: 1 }]
+					}
+				},
+				{ type: "task", value: { id: 5, conversationId: 2, kind: "test", state: { status: "terminal" } } },
+				{ type: "submission", value: { id: 6, conversationId: 2, requestId: "req-1", status: "done" } }
+			]
+		],
+		() => {},
+		undefined
+	);
+	await storage.commit(
+		[
+			[
+				{
+					type: "document.create",
+					record: { id: 7, kind: "pi.agent", scope: { kind: "session" } },
+					content: { version: 1, kind: "base", value: { model: "test" } }
+				}
+			]
+		],
+		() => {},
+		undefined
+	);
+	const writes = written(fake.calls.slice(seeded));
+	const pad = (value) => String(value).padStart(16, "0");
+	const expected = [
+		`pi_conversations/${pad(2)}`,
+		`pi_entries/${pad(2)}~${pad(4)}`,
+		`pi_entryIds/${pad(4)}`,
+		`pi_convHeads/${pad(2)}~${pad(4)}`,
+		`pi_tasks/${pad(5)}`,
+		`pi_submissions/${pad(6)}`,
+		`pi_submissionRequests/${pad(2)}~req-1`,
+		`pi_documentIds/${pad(7)}`,
+		`pi_meta/global`
+	];
+	for (const name of expected) {
+		check(`쓰기가 ${name} 로 간다`, writes.includes(name), writes.join(", "));
+	}
+	check(
+		"문서와 그 리비전도 pi_documents 아래다",
+		writes.some((name) => name.startsWith("pi_documents/") && !name.includes("/revisions/")) &&
+			writes.some((name) => name.startsWith("pi_documents/") && name.includes("/revisions/")),
+		writes.filter((name) => name.startsWith("pi_documents/")).join(", ")
+	);
+	check(
+		"pi 의 id 색인도 pi_ids 아래다",
+		writes.some((name) => name.startsWith("pi_ids/")),
+		writes.filter((name) => name.startsWith("pi_ids/")).join(", ")
+	);
+	check(
+		"접두사 없는 컬렉션에는 쓰지 않는다",
+		!writes.some((name) => ["conversations", "entries", "tasks", "submissions", "documents", "ids", "meta"].includes(rootOf(name))),
+		writes.join(", ")
+	);
+
+	// ── 읽기·질의 ─────────────────────────────────────────────────────────
+	const queries = () => fake.calls.filter((call) => call.path.endsWith(":runQuery")).map((call) => call.body.structuredQuery);
+	const collections = () => queries().map((query) => query?.from?.[0]?.collectionId);
+
+	await storage.scanConversations({}, 10, undefined, undefined);
+	await storage.scanEntries({ conversationId: 2 }, 10, undefined, undefined);
+	await storage.scanTasks({}, 10, undefined, undefined);
+	await storage.scanDocuments({ scope: { kind: "session" }, at: "current" }, 10, undefined, undefined);
+	check(
+		"질의는 pi_ 컬렉션에 한다",
+		["pi_conversations", "pi_entries", "pi_tasks", "pi_documents"].every((name) => collections().includes(name)),
+		collections().join(", ")
+	);
+	const conversationQuery = queries().find((query) => query?.from?.[0]?.collectionId === "pi_conversations");
+	check(
+		"질의 범위도 그 컬렉션의 문서 이름이다",
+		String(conversationQuery?.startAt?.values?.[0]?.referenceValue ?? "").endsWith(`/documents/pi_conversations/${pad(0)}`),
+		JSON.stringify(conversationQuery?.startAt ?? null)
+	);
+	check(
+		"문서 리비전 질의는 pi_documents/<문서>/revisions 다",
+		fake.calls.some((call) => call.path.endsWith(":runQuery") && call.path.includes("/documents/pi_documents/")),
+		fake.calls.filter((call) => call.path.endsWith(":runQuery")).map((call) => call.path).join(" ")
+	);
+	check(
+		"대화 레코드를 읽는 경로도 pi_conversations 다",
+		fake.calls.some((call) => call.path === `${ROOT}pi_conversations/${pad(2)}`),
+		fake.calls.map((call) => call.path).join(" ")
+	);
+
+	// ── 에이전트 자신의 표 ────────────────────────────────────────────────
+	const agentWrites = fake.calls.length;
+	await new FirestoreMcpStore(client).put({
+		id: "srv_1",
+		name: "예시",
+		url: "https://example.com/mcp",
+		headers: "{}",
+		enabled: 1,
+		tools: "[]",
+		error: null,
+		updated_at: 1
+	});
+	const threads = new FirestoreThreads(client);
+	await threads.link("thread-1", "2");
+	await threads.saveState("thread-1", { lastRun: "run-1" });
+	const own = written(fake.calls.slice(agentWrites));
+	check("MCP 서버 표는 mcp 아래다", own.includes("mcp/srv_1"), own.join(", "));
+	check("AG-UI 스레드 표는 threads·threadStates 아래다", own.includes("threads/thread-1") && own.includes("threadStates/thread-1"), own.join(", "));
+	check("에이전트 자신의 표에는 pi_ 접두사가 없다", !own.some((name) => rootOf(name).startsWith("pi_")), own.join(", "));
+	check("스레드 상태를 되읽는다", JSON.stringify(await threads.state("thread-1")) === JSON.stringify({ lastRun: "run-1" }));
+} finally {
+	globalThis.fetch = realFetch;
+}
+
+// ── 인덱스 ────────────────────────────────────────────────────────────────
+const indexed = FIRESTORE_INDEXES.map((entry) => entry.collection);
+check(
+	"내림차순 인덱스는 pi_ 컬렉션 여섯 개다",
+	JSON.stringify(indexed) ===
+		JSON.stringify(["pi_documents", "pi_convHeads", "pi_entries", "pi_conversations", "pi_tasks", "pi_submissions"]),
+	indexed.join(", ")
+);
+check(
+	"인덱스마다 무엇이 쓰는지 적혀 있다",
+	FIRESTORE_INDEXES.every((entry) => typeof entry.usedBy === "string" && entry.usedBy !== ""),
+	JSON.stringify(FIRESTORE_INDEXES)
+);
+
+console.log(`\n${passed} 통과, ${failures.length} 실패`);
+if (failures.length > 0) {
+	for (const name of failures) console.log(`  - ${name}`);
+	process.exit(1);
+}

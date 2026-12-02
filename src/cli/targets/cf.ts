@@ -19,10 +19,13 @@ import { join, resolve } from "node:path";
 import { WORKERS_AI_MODELS } from "../../agent/models.ts";
 import {
 	fail,
+	type ListedAgent,
 	type SourceFound,
 	type SourceLookup,
 	type Target,
 	type TargetContext,
+	type TargetList,
+	type TargetListContext,
 	type TargetResult
 } from "../kit.ts";
 
@@ -73,7 +76,7 @@ ${varsBlock}	"compatibility_date": "2026-11-20",
 }
 
 /** `wrangler` next to this package when it is installed, else `npx wrangler@<version>`. */
-function wranglerOf(ctx: TargetContext): { command: string; prefix: string[]; shown: string } {
+function wranglerOf(ctx: TargetContext | TargetListContext): { command: string; prefix: string[]; shown: string } {
 	const near = ctx.findBinary(ctx.packageRoot, "wrangler");
 	if (near !== null) return { command: near, prefix: [], shown: "wrangler" };
 	return { command: "npx", prefix: ["--yes", WRANGLER_SPEC], shown: "npx wrangler" };
@@ -423,7 +426,7 @@ function wranglerOAuthToken(): string {
  * there is none — every caller then stops and says what to do.
  */
 async function authHeaders(
-	ctx: TargetContext,
+	ctx: TargetContext | TargetListContext,
 	wrangler: ReturnType<typeof wranglerOf>
 ): Promise<Record<string, string> | null> {
 	const envToken = (process.env.CLOUDFLARE_API_TOKEN ?? "").trim();
@@ -470,7 +473,7 @@ async function cfCall(headers: Record<string, string>, path: string, init: Reque
 
 /** The account the API calls go to: `CLOUDFLARE_ACCOUNT_ID`, else the one wrangler is logged in to. */
 async function accountIdOf(
-	ctx: TargetContext,
+	ctx: TargetContext | TargetListContext,
 	wrangler: ReturnType<typeof wranglerOf>,
 	headers: Record<string, string>
 ): Promise<string> {
@@ -491,6 +494,49 @@ async function accountIdOf(
 	const list = Array.isArray(answer.result) ? (answer.result as { id?: unknown }[]) : [];
 	const id = list[0]?.id;
 	return typeof id === "string" ? id : "";
+}
+
+/** The account the API calls go to: the login, the id, and the workers.dev host it answers on. */
+interface CfAccount {
+	headers: Record<string, string>;
+	id: string;
+	/** `<subdomain>.workers.dev`, or `""` when the account has none. */
+	host: string;
+}
+
+/**
+ * The account behind this machine's Wrangler login: the headers the API takes
+ * (`authHeaders`), the account id (`accountIdOf`), and the account's
+ * `workers.dev` subdomain. `null` when there is no login or no account id, so
+ * every caller stops and says what to do.
+ */
+async function accountOf(
+	ctx: TargetContext | TargetListContext,
+	wrangler: ReturnType<typeof wranglerOf>
+): Promise<CfAccount | null> {
+	const headers = await authHeaders(ctx, wrangler);
+	if (headers === null) return null;
+	const id = await accountIdOf(ctx, wrangler, headers);
+	if (id === "") return null;
+	const answer = await cfCall(headers, `/accounts/${id}/workers/subdomain`);
+	const subdomain = (answer.result as { subdomain?: unknown } | undefined)?.subdomain;
+	const name = typeof subdomain === "string" ? subdomain : "";
+	return { headers, id, host: name === "" ? "" : name.endsWith(".workers.dev") ? name : `${name}.workers.dev` };
+}
+
+/** One binding of a Worker's settings, as the API gives it. */
+interface Binding {
+	name?: unknown;
+	type?: unknown;
+	class_name?: unknown;
+	text?: unknown;
+}
+
+/** The `bindings` of a Worker's settings, or `[]`. */
+function bindingsOf(settings: unknown): Binding[] {
+	if (typeof settings !== "object" || settings === null) return [];
+	const bindings = (settings as { bindings?: unknown }).bindings;
+	return Array.isArray(bindings) ? (bindings as Binding[]) : [];
 }
 
 /** A Worker's own environment: the `vars` by value, the names of its secrets only. */
@@ -521,10 +567,9 @@ async function workerBindings(
 		};
 	}
 	const result = answer.result as { bindings?: unknown } | undefined;
-	const list = Array.isArray(result?.bindings) ? (result.bindings as { name?: unknown; type?: unknown; text?: unknown }[]) : [];
 	const vars: Vars = {};
 	const secrets: string[] = [];
-	for (const binding of list) {
+	for (const binding of bindingsOf(result)) {
 		if (typeof binding?.name !== "string") continue;
 		if (binding.type === "plain_text" && typeof binding.text === "string") vars[binding.name] = binding.text;
 		else if (binding.type === "secret_text") secrets.push(binding.name);
@@ -564,19 +609,13 @@ async function putSecret(
 }
 
 /**
- * The account's `workers.dev` subdomain: `wrangler 4.166.0` has no `subdomain`
- * command, and neither `deployments list` nor `deployments status --json`
- * carries the Worker's URL, so this read-only API call is the stable way to
- * the address.
+ * The account's `workers.dev` subdomain, or `""`: `wrangler 4.166.0` has no
+ * `subdomain` command, and neither `deployments list` nor `deployments status
+ * --json` carries the Worker's URL, so this read-only API call is the stable way
+ * to the address.
  */
 async function workersDevSubdomain(ctx: TargetContext, wrangler: ReturnType<typeof wranglerOf>): Promise<string> {
-	const headers = await authHeaders(ctx, wrangler);
-	if (headers === null) return "";
-	const accountId = await accountIdOf(ctx, wrangler, headers);
-	if (accountId === "") return "";
-	const answer = await cfCall(headers, `/accounts/${accountId}/workers/subdomain`);
-	const subdomain = (answer.result as { subdomain?: unknown } | undefined)?.subdomain;
-	return typeof subdomain === "string" ? subdomain : "";
+	return (await accountOf(ctx, wrangler))?.host ?? "";
 }
 
 /**
@@ -625,6 +664,54 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 	return { url, token };
 }
 
+/**
+ * Whether those bindings are this tool's agent: the `AGENT` Durable Object,
+ * bound to class `Agent`. A Worker of the account's own (`assetry`, say) has no
+ * such binding.
+ */
+function isAgent(bindings: readonly Binding[]): boolean {
+	return bindings.some(
+		(binding) => binding.type === "durable_object_namespace" && (binding.name === "AGENT" || binding.class_name === "Agent")
+	);
+}
+
+/** A binding's plain-text value (what a var sets), or `""`. */
+function varOf(bindings: readonly Binding[], name: string): string {
+	const found = bindings.find((binding) => binding.name === name && typeof binding.text === "string");
+	return typeof found?.text === "string" ? found.text : "";
+}
+
+/**
+ * `list`: the account's Workers that hold this tool's agent — the ones whose
+ * settings bind the `AGENT` Durable Object. Any other Worker is left out. The
+ * address is the account's `workers.dev` subdomain with the Worker's name in
+ * front; the model is the `DEFAULT_MODEL` the deploy set as a var.
+ */
+async function list(ctx: TargetListContext): Promise<TargetList> {
+	const wrangler = wranglerOf(ctx);
+	const account = await accountOf(ctx, wrangler);
+	if (account === null) return { agents: [], skipped: "wrangler is not logged in (run `npx wrangler login`)" };
+	if (account.host === "") return { agents: [], skipped: "the account has no workers.dev subdomain" };
+	const scripts = (await cfCall(account.headers, `/accounts/${account.id}/workers/scripts`)).result;
+	if (!Array.isArray(scripts)) return { agents: [], skipped: "the Cloudflare API did not return the Worker list" };
+	const agents: ListedAgent[] = [];
+	for (const script of scripts as { id?: unknown }[]) {
+		const name = typeof script.id === "string" ? script.id : "";
+		if (name === "") continue;
+		const settings = (await cfCall(account.headers, `/accounts/${account.id}/workers/scripts/${encodeURIComponent(name)}/settings`))
+			.result;
+		const bindings = bindingsOf(settings);
+		if (!isAgent(bindings)) continue;
+		const model = varOf(bindings, "DEFAULT_MODEL");
+		agents.push({
+			name,
+			url: `https://${name}.${account.host}`,
+			details: model === "" ? ["Workers AI"] : ["Workers AI", `model ${model}`]
+		});
+	}
+	return { agents };
+}
+
 export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
@@ -634,5 +721,6 @@ export const cf: Target = {
 	deploy,
 	upgrade,
 	destroy,
-	locate
+	locate,
+	list
 };
