@@ -15,9 +15,12 @@ import { page } from "./ui.ts";
 
 /** One conversation in the agent — one thread, in AG-UI's words — as the thread list shows it. */
 export interface ThreadInfo {
-	/** pi's numeric conversation id, as a string. */
+	/**
+	 * The thread id a run on this conversation was made on, as `POST /run` takes
+	 * it. pi's session id stands in only when no thread names the session.
+	 */
 	id: string;
-	/** The session this one was forked from, when there is one. */
+	/** The thread this one was forked from, when there is one, named the same way. */
 	parent?: string;
 	/** Whether pi is running a turn in it. */
 	busy: boolean;
