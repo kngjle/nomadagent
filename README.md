@@ -61,13 +61,17 @@ key) exactly where they are. New behavior, same agent.
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
-The address always comes from the source target, because each target knows where its own agents
-live: `server` reads `PORT` from `agent.env`, `gcp` reads the Cloud Run service through
-`gcloud run services describe --format=json` (`status.url`), and `cf` reads the account's
-`workers.dev` subdomain through `wrangler auth token`. The source's `AUTH_TOKEN` is read from the
-same place, or given with `--token`. A Worker secret cannot be read back, so a `cf` source gets a
-new `AUTH_TOKEN` (which it keeps) unless `--token` gives it. The destination is a new agent on a new
-platform and issues its own `AUTH_TOKEN`: that is the token printed at the end.
+The address and the `AUTH_TOKEN` both come from the source target, because each target knows where its
+own agents live and how to read them: `server` reads `PORT` and `AUTH_TOKEN` from `agent.env`, `gcp`
+reads the Cloud Run service through `gcloud run services describe --format=json` (`status.url` and the
+container's `AUTH_TOKEN`), and `cf` reads the account's `workers.dev` subdomain and the Worker's
+`AUTH_TOKEN` var through the Cloudflare API. The source is never changed: it keeps its own
+`AUTH_TOKEN`, and the destination is a new agent on a new platform that issues its own — that is the
+token printed at the end. `--token` overrides the source's token.
+
+A Worker that was created by an older `ownagent` still keeps `AUTH_TOKEN` as a secret, and a secret
+can never be read back. `move` then stops before exporting anything and asks for `--token`; one
+`ownagent upgrade <name> --target cf --generate-token` moves that Worker onto the var.
 
 `create` never lands on a name that is already taken on the chosen target: it stops before writing
 anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
@@ -141,7 +145,9 @@ ownagent delete mybot --target gcp
 ## Configuration
 
 The agent reads its settings from the environment; `create` writes them for you
-(`agent.env` on a server, a Cloud Run env file on GCP).
+(`agent.env` on a server, a Cloud Run env file on GCP, `wrangler.jsonc` `vars` on Cloudflare).
+`upgrade` reads the existing ones back and changes only what you name with `--model`, `--prompt` or
+`--token`.
 
 | Variable | Meaning |
 |---|---|
@@ -165,6 +171,7 @@ Do not do that on a public address.
 | `GET /models` | Models this deployment can use, with its default |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
 | `GET /threads` | Recent threads (conversations), with each one's last answer |
+| `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
@@ -175,6 +182,7 @@ Everything except `/` and `/health` needs `Authorization: Bearer <AUTH_TOKEN>`.
 ```bash
 curl https://mybot.xxx.workers.dev/health
 curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads
+curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads/2
 curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/run \
   -H 'Content-Type: application/json' \
   -d '{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"Hello"}]}'
@@ -245,7 +253,7 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /threads · /run · /_export · /_import · /mcp · /
+│   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
 │   └── ui.ts             the single-page web chat
@@ -267,6 +275,11 @@ src/
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
 - Costs are zero within the free tiers (Workers AI, Cloud Run and Firestore monthly allowances) and
   billed only for what goes beyond them.
+- On `cf`, the agent's settings (including `AUTH_TOKEN`) are Worker **vars**, not secrets: that is
+  what lets `upgrade` keep them and `move` read them. They are not public — a Worker's vars are only
+  visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
+  that account's access like the token itself. A Worker from an older `ownagent` keeps its secret
+  until you run `ownagent upgrade <name> --target cf --generate-token`.
 - A `/_export` snapshot contains every conversation and the **header values of your MCP servers**
   (which may be credentials). It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
