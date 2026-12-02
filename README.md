@@ -171,6 +171,7 @@ Do not do that on a public address.
 | `GET /models` | Models this deployment can use, with its default |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
 | `GET /threads` | Recent threads (conversations), with each one's last answer |
+| `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
@@ -181,6 +182,7 @@ Everything except `/` and `/health` needs `Authorization: Bearer <AUTH_TOKEN>`.
 ```bash
 curl https://mybot.xxx.workers.dev/health
 curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads
+curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads/2
 curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/run \
   -H 'Content-Type: application/json' \
   -d '{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"Hello"}]}'
@@ -251,7 +253,7 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /threads · /run · /_export · /_import · /mcp · /
+│   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
 │   └── ui.ts             the single-page web chat

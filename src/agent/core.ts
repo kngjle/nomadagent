@@ -19,14 +19,13 @@ import {
 	AgUiStream,
 	agUiMessages,
 	SESSION_ID,
-	SNAPSHOT_ENTRIES,
 	stateDelta,
 	usageOf,
 	type AgentRun,
 	type AgUiEvent
 } from "./agui.ts";
 import type { ModelInfo } from "./models.ts";
-import { SSE_HEADERS, type ThreadInfo } from "./routes.ts";
+import { SSE_HEADERS, type ThreadHistory, type ThreadInfo } from "./routes.ts";
 
 /** The agent choices a session holds, as pi's `pi.agent` stores them. */
 export interface SessionSettings {
@@ -117,6 +116,10 @@ const REASONING_LEVEL: ModelThinkingLevel = "low";
 const SESSION_LIMIT = 10;
 const ANSWER_SCAN = 20;
 const ANSWER_PREVIEW = 120;
+/** Entries `GET /threads/:id` returns when the request names no limit. */
+const HISTORY_LIMIT = 50;
+/** The most entries one history read returns, whatever `?limit=` asks for. */
+const HISTORY_MAX = 500;
 
 /** One agent over a runtime's sessions and thread store. */
 export class Agent {
@@ -156,6 +159,40 @@ export class Agent {
 				return info;
 			})
 		);
+	}
+
+	/**
+	 * `GET /threads/:id`: one conversation's transcript and state, read without
+	 * touching it. `id` is a session id from `GET /threads` or a thread id a run
+	 * was made on; anything else is not found. A missing conversation is never
+	 * created here, so a read leaves no trace.
+	 */
+	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
+		const session = await this.existingSession(id);
+		if (session === undefined) return undefined;
+
+		const count = limit === undefined ? HISTORY_LIMIT : Math.min(Math.max(1, Math.trunc(limit)), HISTORY_MAX);
+		const history = await session.messages();
+		return {
+			id,
+			messages: agUiMessages(history.slice(-count)),
+			state: await this.options.threads.state(id)
+		};
+	}
+
+	/**
+	 * The conversation `id` names, when there is one: a pi session id as
+	 * `GET /threads` lists it, or a thread id an earlier run was mapped to.
+	 */
+	private async existingSession(id: string): Promise<AgentSession | undefined> {
+		if (SESSION_ID.test(id)) {
+			const session = this.options.sessions.get(id);
+			if (await session.exists()) return session;
+		}
+		const mapped = await this.options.threads.session(id);
+		if (mapped === undefined) return undefined;
+		const session = this.options.sessions.get(mapped);
+		return (await session.exists()) ? session : undefined;
 	}
 
 	/**
@@ -205,13 +242,6 @@ export class Agent {
 
 			session = await this.sessionForThread(input.threadId);
 			model = await this.useModel(session, input.model);
-
-			// A thread that already talked gets its transcript as a snapshot, so
-			// the client can rebuild what this session holds before the new run.
-			const history = await session.messages();
-			if (history.length > 0) {
-				await stream.messages(agUiMessages(history.slice(-SNAPSHOT_ENTRIES)));
-			}
 
 			const state = await this.options.threads.state(input.threadId);
 			const merged = input.state === undefined ? state : { ...state, ...input.state };
