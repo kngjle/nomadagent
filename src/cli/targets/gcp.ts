@@ -495,23 +495,13 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
 	const shownProject = project === "" ? "<gcloud default project>" : project;
 	const projectArgs = project === "" ? [] : [`--project=${project}`];
+	// This target always gives an agent its own database, so delete takes it too —
+	// the same one-shot delete `cf` and `server` do. A name that cannot be a
+	// database id never had one (`create` would have stopped), so only the service
+	// is left to delete.
 	const database = databaseIdFor(ctx.name);
 	const databaseProblem = databaseIdError(database);
-
-	let deleteData = ctx.values["delete-data"] === true;
-	if (deleteData && databaseProblem !== null) {
-		ctx.fail(
-			`Cannot use the Firestore database ${JSON.stringify(database)} for agent name ${JSON.stringify(ctx.name)}.\n` +
-				`  Reason: ${databaseProblem}\n` +
-				"  No dedicated database was created under this name, so there is nothing to delete.\n" +
-				"  To delete only the service, run again without --delete-data."
-		);
-	}
-	if (!deleteData && !ctx.dryRun && databaseProblem === null && process.stdin.isTTY) {
-		deleteData = await ctx.confirmNo(
-			`Also delete the dedicated Firestore database ${database}? (Conversations and indexes go with it; (default) and other agents' databases stay.)`
-		);
-	}
+	const projectFlag = project === "" ? "" : ` --project ${project}`;
 
 	console.log("\nDelete plan");
 	console.log("  - Target: gcp (Cloud Run + Firestore)");
@@ -519,15 +509,18 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	console.log(
 		`  - Firestore database: ${
 			databaseProblem !== null
-				? `no dedicated database to delete (${databaseProblem})`
-				: deleteData
-					? `delete — ${database} whole (documents and indexes; cannot be undone)`
-					: `keep — ${database} (a later deploy continues from it)`
+				? `none — no dedicated database under this name (${databaseProblem})`
+				: `delete — ${database} whole (documents and indexes; cannot be undone)`
 		}`
 	);
 	console.log("    (The (default) database and other agents' agent-* databases are not touched)");
 	console.log("\ngcloud commands to run");
 	console.log(`  gcloud run services delete ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --quiet`);
+	if (databaseProblem === null) {
+		console.log(
+			`  DELETE https://firestore.googleapis.com/v1/projects/${shownProject}/databases/${database}  (the database, its documents and indexes)`
+		);
+	}
 
 	if (!(await ctx.approveDestroy(ctx.name, ctx.values))) {
 		console.log("\nDry run. Neither the service nor the database was deleted.");
@@ -546,12 +539,9 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	}
 	console.log(deleted.code === 0 ? `\nDeleted the service: ${ctx.name}` : `\nThe service is already gone: ${ctx.name}`);
 
-	if (!deleteData) {
-		console.log(
-			databaseProblem === null
-				? `  - Keeping the Firestore database: ${database}`
-				: "  - Firestore: no dedicated database under this name — nothing to delete"
-		);
+	if (databaseProblem !== null) {
+		console.log("  - Firestore: no dedicated database under this name — nothing to delete");
+		console.log(`\nDeleted: ${ctx.name}`);
 		return;
 	}
 
@@ -576,7 +566,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 		fail(
 			`Could not delete the Firestore database ${database}. The service is already deleted.\n` +
 				`  Remaining: database ${database} in project ${project} (documents and indexes)\n` +
-				`  Retry: ownagent delete ${ctx.name} --target gcp --project ${project} --delete-data`
+				`  Retry: ownagent delete ${ctx.name} --target gcp${projectFlag}  (the service is gone, so this deletes only the database)`
 		);
 	}
 }

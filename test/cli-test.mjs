@@ -20,6 +20,8 @@
 //  - gcp create 는 Firestore 인덱스 만들기를 먼저 요청만 하고(READY 를 기다리지 않고),
 //    그 사이에 `gcloud run deploy` 를 돌린 뒤, 배포가 끝난 다음에 남은 인덱스가 READY 인지 확인한다.
 //  - ensureIndexes 의 waitForReady 는 이미 있는데 아직 READY 가 아닌 인덱스를 "있음"으로 넘기지 않고 기다린다.
+//  - gcp delete 는 cf·server 처럼 한 번의 확인으로 서비스와 전용 Firestore DB(agent-<name>)를 함께 지운다
+//    (--delete-data 는 없다). (default) 와 다른 에이전트의 DB 는 건드리지 않는다.
 //  - gcp 존재 확인이 정말 알 수 없는 오류로 실패하면 gcloud 가 한 말을 함께 보여 준다.
 //  - list 가 타깃마다 지금 있는 에이전트를 스스로 조회한다: server 는 agents/<이름>/agent.env 와 pid,
 //    gcp 는 FIRESTORE_DATABASE 가 agent-<이름>·<이름>-db 인 서비스만, cf 는 AGENT DO 바인딩이 있는 Worker 만.
@@ -76,6 +78,16 @@ check("도움말에 dev 명령이 없다", !help.includes("ownagent dev"));
 check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
 check("도움말이 영어다", ["Usage", "Targets (--target)", "Common options", "Target options", "Delete"].every((word) => help.includes(word)), help.split("\n")[0]);
 check("도움말에 --url 옵션이 없다", !help.includes("--url"), help.split("\n").filter((line) => line.includes("--url")).join(" | "));
+check(
+	"도움말에 --delete-data 옵션이 없다 (delete 는 데이터까지 지운다)",
+	!help.includes("--delete-data") && help.includes("--yes"),
+	help.split("\n").filter((line) => line.includes("--delete-data") || line.includes("--yes")).join(" | ")
+);
+check(
+	"README 에 --delete-data 가 남아 있지 않다",
+	!readFileSync(join(packageRoot, "README.md"), "utf8").includes("--delete-data"),
+	readFileSync(join(packageRoot, "README.md"), "utf8").split("\n").filter((line) => line.includes("--delete-data")).join(" | ")
+);
 check("모르는 옵션 오류가 영어다", parse(["-x"]).error === "Unknown option: -x", String(parse(["-x"]).error));
 
 // ── 가짜 타깃 ───────────────────────────────────────────────────────────
@@ -1647,6 +1659,128 @@ check(
 );
 
 cleanStages();
+
+// ── gcp delete 는 서비스와 전용 Firestore DB 를 한 번에 지운다 (회귀) ──────
+// 예전에는 DB 를 함께 지울지 따로 물었고(`--delete-data` 또는 확인 질문),
+// 비대화형에서는 스크립트가 답할 수 없어 DB 만 남는 길이 있었다. 이제 cf·server 와 같이
+// `approveDestroy`(이름 입력 또는 --yes) 하나로 서비스와 그 에이전트의 agent-<name> DB 가
+// 함께 사라진다. (default) 와 다른 에이전트의 DB 는 여전히 건드리지 않는다.
+const gcpDeleteAnswers = (command, args) => {
+	if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+	if (args[0] === "auth" && args[1] === "print-access-token") return { code: 0, output: "ya29.access-token" };
+	return { code: 0, output: "" };
+};
+
+/** A gcp destroy context: what it ran, what it asked, and the Firestore calls it made (fetch is replaced). */
+function gcpDeleteCtx(name, options = {}) {
+	const recorded = recordingCtx(name, { project: "my-project", ...(options.values ?? {}) }, gcpDeleteAnswers);
+	const asked = [];
+	const firestore = [];
+	recorded.ctx.dryRun = options.dryRun === true;
+	recorded.ctx.approveDestroy = async () => options.approve === true;
+	recorded.ctx.confirmNo = async (question) => {
+		asked.push(question);
+		return false;
+	};
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = async (url, init = {}) => {
+		firestore.push({ url: String(url), method: init.method ?? "GET" });
+		return {
+			ok: true,
+			status: 200,
+			text: async () => JSON.stringify({ name: "projects/my-project/operations/del", done: true })
+		};
+	};
+	return { ...recorded, asked, firestore, restore: () => (globalThis.fetch = savedFetch) };
+}
+
+const deleting = gcpDeleteCtx("mybot", { approve: true });
+let deleteError = null;
+const deleteLines = await withLogs(async () => {
+	deleteError = await errorOf(() => realGcp.destroy(deleting.ctx));
+});
+deleting.restore();
+check("gcp delete 가 오류 없이 끝난다", deleteError === null, String(deleteError?.message));
+check(
+	"gcp delete 가 Cloud Run 서비스를 지운다",
+	deleting.ran.some((entry) => entry.args[0] === "run" && entry.args[1] === "services" && entry.args[2] === "delete"),
+	JSON.stringify(deleting.ran.map((entry) => entry.args))
+);
+check(
+	"gcp delete 가 전용 Firestore DB(agent-mybot)를 함께 지운다",
+	deleting.firestore.some((call) => call.method === "DELETE" && call.url.endsWith("/databases/agent-mybot")),
+	JSON.stringify(deleting.firestore)
+);
+check(
+	"gcp delete 는 (default)나 다른 에이전트의 DB 를 건드리지 않는다",
+	deleting.firestore.length === 1 && !deleting.firestore.some((call) => call.url.includes("(default)")),
+	JSON.stringify(deleting.firestore)
+);
+check("gcp delete 가 DB 를 따로 묻지 않는다", deleting.asked.length === 0, JSON.stringify(deleting.asked));
+check(
+	"gcp delete 계획이 DB 삭제를 미리 알린다",
+	deleteLines.some((line) => line.includes("Firestore database: delete — agent-mybot whole")),
+	deleteLines.join(" | ")
+);
+check(
+	"gcp delete 가 서비스와 DB 를 지웠다고 알린다",
+	deleteLines.some((line) => line.includes("Deleted: mybot")) &&
+		deleteLines.some((line) => line.includes("deleted database agent-mybot")),
+	deleteLines.join(" | ")
+);
+check(
+	"gcp delete 출력에 'DB 를 남긴다'는 안내가 없다",
+	!deleteLines.some((line) => line.includes("Keeping the Firestore database")),
+	deleteLines.join(" | ")
+);
+
+// --dry-run(또는 이름 확인 거절)이면 아무것도 지우지 않는다.
+const dryDeleting = gcpDeleteCtx("mybot", { values: { "dry-run": true }, dryRun: true });
+const dryDeleteLines = await withLogs(async () => realGcp.destroy(dryDeleting.ctx));
+dryDeleting.restore();
+check(
+	"gcp delete --dry-run 은 서비스도 DB 도 지우지 않는다",
+	dryDeleting.ran.length === 0 && dryDeleting.firestore.length === 0,
+	`${JSON.stringify(dryDeleting.ran.map((entry) => entry.args))} ${JSON.stringify(dryDeleting.firestore)}`
+);
+check(
+	"gcp delete --dry-run 도 계획에는 DB 삭제를 적는다",
+	dryDeleteLines.some((line) => line.includes("delete — agent-mybot whole")),
+	dryDeleteLines.join(" | ")
+);
+
+// DB 이름으로 쓸 수 없는 이름이면 그런 DB 는 만든 적이 없다: 서비스만 지운다.
+const oddDeleting = gcpDeleteCtx("MyBot", { approve: true });
+let oddDeleteError = null;
+const oddDeleteLines = await withLogs(async () => {
+	oddDeleteError = await errorOf(() => realGcp.destroy(oddDeleting.ctx));
+});
+oddDeleting.restore();
+check(
+	"gcp delete 는 DB 로 쓸 수 없는 이름에서 멈추지 않고 서비스만 지운다",
+	oddDeleteError === null &&
+		oddDeleting.ran.some((entry) => entry.args[0] === "run" && entry.args[2] === "delete") &&
+		oddDeleting.firestore.length === 0,
+	`${String(oddDeleteError?.message)} ${JSON.stringify(oddDeleting.firestore)}`
+);
+check(
+	"gcp delete 는 그런 이름에서 지울 DB 가 없다고 알린다",
+	oddDeleteLines.some((line) => line.includes("nothing to delete")),
+	oddDeleteLines.join(" | ")
+);
+
+// DB 삭제가 실패하면 서비스는 이미 지워졌으니 다시 실행할 명령을 알려 준다 (--delete-data 없이).
+// 그 경로는 kit 의 fail() 이 프로세스를 끝내므로, 문구가 옛 플래그를 다시 들여오지 않았는지만 원본에서 본다.
+check(
+	"gcp 타깃·도움말·README 어디에도 --delete-data 가 남아 있지 않다",
+	!readFileSync(join(packageRoot, "src/cli/targets/gcp.ts"), "utf8").includes("--delete-data") &&
+		!readFileSync(join(packageRoot, "src/cli/index.ts"), "utf8").includes("--delete-data"),
+	readFileSync(join(packageRoot, "src/cli/targets/gcp.ts"), "utf8")
+		.split("\n")
+		.filter((line) => line.includes("--delete-data"))
+		.join(" | ")
+);
 
 // ── list: 타깃마다 지금 있는 에이전트를 스스로 조회 (로컬 캐시 없음) ─
 // server 는 `--dir`(기본 ~/.ownagent) 의 agents/<이름>/agent.env 와 pid 로, gcp 는 Cloud Run 서비스의
