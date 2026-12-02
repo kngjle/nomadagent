@@ -29,7 +29,7 @@ import { HttpStatusError, parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
+import { cleanStages, ensureBundle, extensionSpecs, runInteractive, stage } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -479,7 +479,8 @@ function locateCtx(name, values, answerCapture) {
 			portOf: () => 8787,
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
-			ensureBundle
+			ensureBundle,
+			extensionSpecs
 		}
 	};
 }
@@ -639,7 +640,8 @@ const stageCtx = {
 	portOf: () => 8787,
 	textOf: () => "",
 	stage,
-	ensureBundle
+	ensureBundle,
+	extensionSpecs
 };
 
 for (const command of ["deploy", "upgrade"]) {
@@ -700,7 +702,8 @@ function recordingCtx(name, values, answerCapture) {
 			portOf: () => 8123,
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
-			ensureBundle
+			ensureBundle,
+			extensionSpecs
 		}
 	};
 }
@@ -1222,7 +1225,8 @@ function gcloudCtx(answerCapture, options = {}) {
 			portOf: () => 8787,
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
-			ensureBundle
+			ensureBundle,
+			extensionSpecs
 		}
 	};
 }
