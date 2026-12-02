@@ -10,6 +10,7 @@
 //  - 웹 UI: 스크립트가 문법에 맞고, 그린 줄이 Package/MCP 배지를 구분하며 토글 주소가 맞다.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,10 +20,13 @@ import {
 	MemoryExtensionStore,
 	PackageExtensions,
 	bundledExtensions,
+	extensionPath,
+	extensionResponse,
 	extensionsState,
 	setBundledExtensions,
 	SqlExtensionStore
 } from "../src/agent/extensions.ts";
+import { Agent } from "../src/agent/core.ts";
 import { exportSnapshot, importSnapshot } from "../src/agent/ownership.ts";
 import { handle } from "../src/agent/routes.ts";
 import { page } from "../src/agent/ui.ts";
@@ -59,6 +63,29 @@ function helloExtension(name = "hello") {
 			})
 		]
 	});
+}
+
+/**
+ * An `ownagent` extension: pi-durable's `Extension` plus the two optional
+ * things ownagent adds — settings its owner fills in, and a `fetch` under
+ * `/ext/<name>` that echoes what it got.
+ */
+function settingsExtension(name = "hello") {
+	return {
+		...helloExtension(name),
+		config: [
+			{ key: "apiKey", label: "API key", secret: true, placeholder: "sk-..." },
+			{ key: "channel", label: "Channel" }
+		],
+		fetch: async (request, context) =>
+			Response.json({
+				url: new URL(request.url).pathname,
+				method: request.method,
+				body: await request.text(),
+				subpath: context.subpath,
+				config: context.config
+			})
+	};
 }
 
 /** A registry's tool names, sorted, for comparing what is installed. */
@@ -134,6 +161,211 @@ function installed(registry) {
 	db.close();
 }
 
+// ── 설정(config): 선언·저장·비밀값 ────────────────────────────────────
+{
+	const store = new MemoryExtensionStore();
+	const extensions = new PackageExtensions({
+		bundled: [settingsExtension("hello"), helloExtension("plain")],
+		store,
+		registry: createRegistry()
+	});
+	await extensions.restore();
+
+	const fresh = (await extensions.state()).find((one) => one.name === "hello");
+	const plain = (await extensions.state()).find((one) => one.name === "plain");
+	check(
+		"설정을 선언한 확장은 입력할 항목을 알려 준다",
+		fresh.configFields.length === 2 && fresh.configFields[0].key === "apiKey" && fresh.configFields[0].secret === true,
+		JSON.stringify(fresh.configFields)
+	);
+	check("저장 전에는 빈 값이다", fresh.config.channel === "" && fresh.secrets.length === 0, JSON.stringify(fresh.config));
+	check("선언한 비밀 항목은 값으로 오지 않는다", !("apiKey" in fresh.config), JSON.stringify(fresh.config));
+	check(
+		"설정을 선언하지 않은 확장은 항목도 값도 없다",
+		plain.configFields.length === 0 && plain.secrets.length === 0 && JSON.stringify(plain.config) === "{}",
+		JSON.stringify(plain)
+	);
+
+	let refused = "";
+	try {
+		await extensions.setConfig("hello", { nope: "x" });
+	} catch (error) {
+		refused = error instanceof Error ? error.message : String(error);
+	}
+	check("선언하지 않은 설정은 거부한다", refused.includes("declares no setting"), refused);
+
+	refused = "";
+	try {
+		await extensions.setConfig("ghost", { channel: "x" });
+	} catch (error) {
+		refused = error instanceof Error ? error.message : String(error);
+	}
+	check("모르는 확장의 설정은 거부한다", refused.includes("Unknown package extension"), refused);
+
+	const saved = (await extensions.setConfig("hello", { apiKey: "s3cret", channel: "#ops" })).find(
+		(one) => one.name === "hello"
+	);
+	check(
+		"밖으로 나가는 목록은 비밀값 대신 있다는 사실만 알려 준다",
+		!("apiKey" in saved.config) && saved.secrets.join(",") === "apiKey" && saved.config.channel === "#ops",
+		JSON.stringify(saved)
+	);
+	check("에이전트는 비밀값을 그대로 들고 있다", (await extensions.config("hello")).apiKey === "s3cret");
+	check("행에는 설정이 JSON 으로 남는다", (await store.get("hello")).config.includes("s3cret"), (await store.get("hello")).config);
+
+	const kept = (await extensions.setConfig("hello", { channel: "#dev" })).find((one) => one.name === "hello");
+	check("일부만 보내면 나머지 설정은 그대로다", kept.config.channel === "#dev" && kept.secrets.includes("apiKey"), JSON.stringify(kept));
+
+	await extensions.toggle("hello", false);
+	check("스위치를 내려도 설정은 남는다", (await store.get("hello")).config.includes("#dev"));
+	await extensions.toggle("hello", true);
+
+	const cleared = (await extensions.setConfig("hello", { apiKey: "" })).find((one) => one.name === "hello");
+	check("빈 값을 보내면 비밀값을 지운다", cleared.secrets.length === 0 && (await extensions.config("hello")).apiKey === "", JSON.stringify(cleared.secrets));
+}
+
+// ── 예전 표에 config 열을 더한다 ───────────────────────────────────────
+{
+	const { DatabaseSync } = await import("node:sqlite");
+	const db = new DatabaseSync(":memory:");
+	// The table exactly as the build before settings created it.
+	db.exec("CREATE TABLE package_extensions (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+	db.prepare("INSERT INTO package_extensions (name, enabled, updated_at) VALUES (?, ?, ?)").run("old", 0, 1);
+	const sql = {
+		exec(query, ...bindings) {
+			const statement = db.prepare(query);
+			if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query)) {
+				const rows = statement.all(...bindings);
+				return { toArray: () => rows };
+			}
+			statement.run(...bindings);
+			return { toArray: () => [] };
+		}
+	};
+	const store = new SqlExtensionStore(sql);
+	const kept = await store.get("old");
+	check("예전 표에 config 열이 더해지고 기존 행은 {}", kept !== undefined && kept.enabled === 0 && kept.config === "{}", JSON.stringify(kept));
+	await store.put({ name: "old", enabled: 0, config: JSON.stringify({ apiKey: "k" }), updated_at: 2 });
+	check("예전 행에도 설정을 쓴다", (await store.get("old")).config === '{"apiKey":"k"}', (await store.get("old")).config);
+	const again = new SqlExtensionStore(sql);
+	check("이미 열이 있으면 다시 만들지 않는다", (await again.get("old")).config === '{"apiKey":"k"}');
+	db.close();
+}
+
+// ── /ext/<name>: 확장의 라우트 ──────────────────────────────────────────
+{
+	check(
+		"경로에서 확장 이름과 나머지를 읽는다",
+		JSON.stringify(extensionPath("/ext/hello/webhook")) === '{"name":"hello","subpath":"/webhook"}',
+		JSON.stringify(extensionPath("/ext/hello/webhook"))
+	);
+	check("/ext/<이름> 의 하위 경로는 빈 문자열", extensionPath("/ext/hello")?.subpath === "");
+	check("/ext/ 로 끝나면 확장이 아니다", extensionPath("/ext/") === undefined);
+	check("/extensions 는 확장 라우트가 아니다", extensionPath("/extensions") === undefined && extensionPath("/extensions/hello/toggle") === undefined);
+	check("다른 경로는 확장이 아니다", extensionPath("/threads") === undefined);
+
+	const extensions = new PackageExtensions({
+		bundled: [settingsExtension("hello"), helloExtension("plain")],
+		store: new MemoryExtensionStore(),
+		registry: createRegistry()
+	});
+	await extensions.restore();
+	await extensions.setConfig("hello", { apiKey: "s3cret", channel: "#ops" });
+	const hooks = {
+		run: async (input) => ({ threadId: input.threadId, status: "done", text: `echo:${input.message}` }),
+		waitUntil: () => undefined
+	};
+
+	const answer = await extensionResponse(
+		extensions,
+		"hello",
+		new Request("https://a/ext/hello/ping?x=1", { method: "POST", body: "raw-body", headers: { "X-Signature": "sig" } }),
+		"/ping",
+		hooks
+	);
+	const body = await answer.json();
+	check(
+		"확장의 fetch 가 요청을 그대로 받는다",
+		answer.ok && body.method === "POST" && body.body === "raw-body" && body.url === "/ext/hello/ping",
+		JSON.stringify(body)
+	);
+	check("fetch 의 ctx 에 설정과 하위 경로가 있다", body.subpath === "/ping" && body.config.apiKey === "s3cret" && body.config.channel === "#ops", JSON.stringify(body));
+
+	check("모르는 확장의 /ext 는 404", (await extensionResponse(extensions, "ghost", new Request("https://a/ext/ghost"), "", hooks)).status === 404);
+	check("fetch 가 없는 확장은 404", (await extensionResponse(extensions, "plain", new Request("https://a/ext/plain"), "", hooks)).status === 404);
+	await extensions.toggle("hello", false);
+	check("꺼진 확장의 /ext 는 503", (await extensionResponse(extensions, "hello", new Request("https://a/ext/hello"), "", hooks)).status === 503);
+	await extensions.toggle("hello", true);
+
+	const failing = { name: "boom", fetch: async () => { throw new Error("kaboom"); } };
+	const wrong = { name: "wrong", fetch: () => "not a response" };
+	const managers = new PackageExtensions({ bundled: [failing, wrong], store: new MemoryExtensionStore(), registry: createRegistry() });
+	await managers.restore();
+	const thrown = await extensionResponse(managers, "boom", new Request("https://a/ext/boom"), "", hooks);
+	check("fetch 가 던지면 500 이고 이유를 말한다", thrown.status === 500 && (await thrown.json()).error.includes("kaboom"));
+	check("Response 가 아니면 500", (await extensionResponse(managers, "wrong", new Request("https://a/ext/wrong"), "", hooks)).status === 500);
+}
+
+// ── ctx.run: 스레드에 메시지를 넣고 답을 받는다 ──────────────────────────
+{
+	const submitted = [];
+	const session = {
+		id: "7",
+		exists: async () => true,
+		messages: async () => [],
+		entries: async () => ({ items: [] }),
+		settings: async () => ({}),
+		configure: async () => undefined,
+		setModel: async () => undefined,
+		watch: async () => ({ start: () => undefined, stop: async () => undefined }),
+		submit: async (message) => {
+			submitted.push(message);
+			return { operationId: "op" };
+		},
+		wait: async () => ({ status: "done", text: "  답  " })
+	};
+	const agent = new Agent({
+		sessions: {
+			create: async () => {
+				throw new Error("an extension run must reuse the thread's session");
+			},
+			get: () => session,
+			list: async () => []
+		},
+		threads: {
+			session: async () => "7",
+			link: async () => undefined,
+			list: async () => [],
+			state: async () => ({}),
+			saveState: async () => undefined
+		},
+		models: [],
+		switchable: new Map(),
+		defaultModel: { provider: "fake", id: "fake-model" },
+		systemPrompt: ""
+	});
+
+	const result = await agent.runForExtension({ threadId: "hook", message: "요약해 줘" });
+	check("ctx.run 이 스레드의 답을 돌려준다", result.status === "done" && result.text === "답" && result.threadId === "hook", JSON.stringify(result));
+	check("ctx.run 이 그 세션에 메시지를 넣는다", submitted.join("|") === "요약해 줘", JSON.stringify(submitted));
+
+	let refused = "";
+	try {
+		await agent.runForExtension({ threadId: " ", message: "x" });
+	} catch (error) {
+		refused = error instanceof Error ? error.message : String(error);
+	}
+	check("ctx.run 은 빈 threadId 를 거부한다", refused.includes("threadId"), refused);
+
+	refused = "";
+	try {
+		await agent.runForExtension({ threadId: "hook", message: "  " });
+	} catch (error) {
+		refused = error instanceof Error ? error.message : String(error);
+	}
+	check("ctx.run 은 빈 메시지를 거부한다", refused.includes("message"), refused);
+}
+
 // ── --ext 가 넘기는 목록 ────────────────────────────────────────────────
 {
 	setBundledExtensions([]);
@@ -170,8 +402,22 @@ function installed(registry) {
 
 // ── 라우트 ──────────────────────────────────────────────────────────────
 {
-	const unified = { extensions: [{ kind: "package", name: "hello", enabled: true, tools: ["hello_tool"] }], tools: ["hello_tool"] };
+	const unified = {
+		extensions: [
+			{
+				kind: "package",
+				name: "hello",
+				enabled: true,
+				tools: ["hello_tool"],
+				configFields: [{ key: "apiKey", secret: true }, { key: "channel" }],
+				config: { channel: "#ops" },
+				secrets: ["apiKey"]
+			}
+		],
+		tools: ["hello_tool"]
+	};
 	const toggles = [];
+	const configs = [];
 	const agent = {
 		modelList: () => ({ default: "m", models: [] }),
 		listThreads: async () => [],
@@ -179,6 +425,14 @@ function installed(registry) {
 		toggleExtension: async (name, enabled) => {
 			toggles.push({ name, enabled });
 			if (name === "nope") throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
+			return unified;
+		},
+		setExtensionConfig: async (name, config) => {
+			configs.push({ name, config });
+			if (name === "nope") throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
+			if (Object.prototype.hasOwnProperty.call(config, "bad")) {
+				throw new Error(`Package extension "hello" declares no setting "bad".`);
+			}
 			return unified;
 		},
 		mcpState: async () => ({ servers: [], tools: [] }),
@@ -224,6 +478,69 @@ function installed(registry) {
 	check("모르는 확장의 토글은 400", unknown.status === 400, String(unknown.status));
 	const unknownBody = await unknown.json();
 	check("400 이 이유를 말한다", typeof unknownBody.error === "string" && unknownBody.error.length > 0, JSON.stringify(unknownBody));
+
+	// Settings: saved behind the token, and the secret's value never leaves the agent.
+	const listedBody = await (await handle(new Request("https://a/extensions", { headers: auth }), env, agent, ownership)).json();
+	check("GET /extensions 가 입력 항목과 저장된 값을 준다", listedBody.extensions[0].configFields.length === 2 && listedBody.extensions[0].config.channel === "#ops", JSON.stringify(listedBody));
+	check("비밀값은 응답 어디에도 없다", !JSON.stringify(listedBody).includes("s3cret") && listedBody.extensions[0].secrets.join(",") === "apiKey", JSON.stringify(listedBody));
+
+	const config401 = await handle(
+		new Request("https://a/extensions/hello/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config: { channel: "#x" } }) }),
+		env,
+		agent,
+		ownership
+	);
+	check("설정 저장은 토큰 없이 401", config401.status === 401, String(config401.status));
+
+	const configOk = await handle(
+		new Request("https://a/extensions/hello/config", { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ config: { channel: "#dev", apiKey: "new" } }) }),
+		env,
+		agent,
+		ownership
+	);
+	check("POST /extensions/:name/config 가 설정을 저장한다", configOk.ok && configs.at(-1)?.name === "hello" && configs.at(-1)?.config.apiKey === "new", JSON.stringify(configs));
+
+	for (const [label, payload] of [
+		["config 가 객체가 아니면", { config: "x" }],
+		["값이 문자열이 아니면", { config: { channel: 3 } }],
+		["모르는 키면", { config: { bad: "x" } }]
+	]) {
+		const refused = await handle(
+			new Request("https://a/extensions/hello/config", { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify(payload) }),
+			env,
+			agent,
+			ownership
+		);
+		check(`설정 저장: ${label} 400`, refused.status === 400, String(refused.status));
+	}
+
+	// `/ext/<name>`: answered by the extension, before the token gate.
+	const served = [];
+	const extensionHttp = {
+		serve: async (name, request, subpath) => {
+			served.push({ name, subpath, method: request.method, body: await request.text() });
+			return Response.json({ name, subpath });
+		}
+	};
+	const extNoToken = await handle(
+		new Request("https://a/ext/hello/webhook?x=1", { method: "POST", body: "raw" }),
+		env,
+		agent,
+		ownership,
+		extensionHttp
+	);
+	check(
+		"/ext 는 AUTH_TOKEN 없이 확장에 닿는다",
+		extNoToken.ok && served.at(-1)?.name === "hello" && served.at(-1)?.subpath === "/webhook",
+		JSON.stringify(served)
+	);
+	check("확장은 원본 body 와 method 를 받는다", served.at(-1)?.body === "raw" && served.at(-1)?.method === "POST", JSON.stringify(served.at(-1)));
+
+	const extWithoutRuntime = await handle(new Request("https://a/ext/hello"), env, agent, ownership);
+	check("런타임이 /ext 를 모르면 404", extWithoutRuntime.status === 404, String(extWithoutRuntime.status));
+
+	const bareExt = await handle(new Request("https://a/ext"), env, agent, ownership, extensionHttp);
+	check("/ext 자체는 확장이 아니다", bareExt.status === 404, String(bareExt.status));
 }
 
 // ── 옮기기: 스위치가 스냅샷을 따라간다 ──────────────────────────────────
@@ -261,13 +578,27 @@ function installed(registry) {
 	};
 
 	const source = memoryState();
-	await source.extensions.put({ name: "hello", enabled: 0, updated_at: 1 });
+	await source.extensions.put({ name: "hello", enabled: 0, config: JSON.stringify({ channel: "#ops", apiKey: "s" }), updated_at: 1 });
 	const snapshot = await exportSnapshot(source, { name: "mybot" });
 	check("스냅샷이 꺼진 스위치를 담는다", snapshot.extensions?.length === 1 && snapshot.extensions[0].enabled === 0, JSON.stringify(snapshot.extensions));
+	check("스냅샷이 설정도 담는다", snapshot.extensions?.[0]?.config.includes("#ops"), JSON.stringify(snapshot.extensions));
 
 	const target = memoryState();
 	const result = await importSnapshot(target, JSON.parse(JSON.stringify(snapshot)));
 	check("가져오기가 스위치를 옮긴다", result.extensions === 1 && (await target.extensions.get("hello"))?.enabled === 0, JSON.stringify(result));
+	check("가져오기가 설정도 옮긴다", (await target.extensions.get("hello"))?.config.includes("#ops"), JSON.stringify(await target.extensions.get("hello")));
+
+	// A snapshot from before settings existed: its rows have no `config`, and
+	// they must still import (as an extension with no settings yet).
+	const older = memoryState();
+	const olderSnapshot = JSON.parse(JSON.stringify(snapshot));
+	olderSnapshot.extensions = [{ name: "history", enabled: 1, updated_at: 1 }];
+	const olderResult = await importSnapshot(older, olderSnapshot);
+	check(
+		"설정이 없던 스냅샷도 가져온다",
+		olderResult.extensions === 1 && (await older.extensions.get("history"))?.config === "{}",
+		JSON.stringify(await older.extensions.get("history"))
+	);
 
 	const twice = await importSnapshot(target, snapshot);
 	check("다시 가져와도 스위치를 다시 맞춘다", twice.extensions === 1, JSON.stringify(twice));
@@ -296,7 +627,7 @@ mkdirSync(fixture, { recursive: true });
 writeFileSync(
 	join(fixture, "hello-ext.mjs"),
 	`import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-export default defineExtension({
+const hello = defineExtension({
 	name: "hello",
 	tools: [
 		defineTool({
@@ -307,6 +638,22 @@ export default defineExtension({
 		})
 	]
 });
+// An ownagent extension: settings the owner fills in, and a route under /ext/hello.
+export default {
+	...hello,
+	config: [
+		{ key: "greeting", label: "Greeting" },
+		{ key: "token", label: "Token", secret: true }
+	],
+	fetch: async (request, ctx) =>
+		Response.json({
+			url: new URL(request.url).pathname,
+			method: request.method,
+			body: await request.text(),
+			subpath: ctx.subpath,
+			config: ctx.config
+		})
+};
 `
 );
 
@@ -363,12 +710,45 @@ try {
 	check("번들의 /extensions 가 패키지 확장을 보여 준다", listed.extensions.length === 1 && listed.extensions[0].kind === "package" && listed.extensions[0].name === "hello", JSON.stringify(listed));
 	check("설치된 도구가 보인다", listed.tools.includes("hello_tool"), JSON.stringify(listed.tools));
 
+	// `/ext/<name>`: the extension's own route. It is not behind AUTH_TOKEN — a
+	// webhook verifies itself — and it reads the settings the owner saved.
+	const ping = await fetch(`${a.url}/ext/hello/ping?x=1`, { method: "POST", body: "raw" });
+	const pingBody = await ping.json();
+	check(
+		"/ext 는 토큰 없이 확장에 닿는다",
+		ping.ok && pingBody.subpath === "/ping" && pingBody.body === "raw" && pingBody.url === "/ext/hello/ping",
+		JSON.stringify(pingBody)
+	);
+	check("설정을 저장하기 전에는 빈 값이다", pingBody.config.greeting === "" && pingBody.config.token === "", JSON.stringify(pingBody.config));
+	const unknownExt = await fetch(`${a.url}/ext/nope/ping`);
+	check("모르는 확장의 /ext 는 404", unknownExt.status === 404, String(unknownExt.status));
+
+	const configSaved = await fetch(`${a.url}/extensions/hello/config`, {
+		method: "POST",
+		headers: json,
+		body: JSON.stringify({ config: { greeting: "안녕", token: "t0k" } })
+	});
+	check("POST /extensions/:name/config 가 200", configSaved.ok, String(configSaved.status));
+	const withConfig = await (await fetch(`${a.url}/extensions`, { headers })).json();
+	check(
+		"목록은 비밀값 대신 있다는 사실만 준다",
+		!JSON.stringify(withConfig).includes("t0k") &&
+			withConfig.extensions[0].secrets.join(",") === "token" &&
+			withConfig.extensions[0].config.greeting === "안녕",
+		JSON.stringify(withConfig.extensions)
+	);
+	const pingSaved = await (await fetch(`${a.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
+	check("확장이 저장된 설정을 읽는다", pingSaved.config.greeting === "안녕" && pingSaved.config.token === "t0k", JSON.stringify(pingSaved.config));
+
 	const off = await (await fetch(`${a.url}/extensions/hello/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: false }) })).json();
 	check("토글이 도구를 레지스트리에서 뺀다", !off.tools.includes("hello_tool"), JSON.stringify(off.tools));
 	check("토글한 확장은 꺼짐으로 남는다", off.extensions[0].enabled === false);
+	const offRoute = await fetch(`${a.url}/ext/hello/ping`, { method: "POST" });
+	check("꺼진 확장의 /ext 는 503", offRoute.status === 503, String(offRoute.status));
 
 	const exported = await (await fetch(`${a.url}/_export`, { headers })).json();
 	check("/_export 가 확장 스위치를 담는다", Array.isArray(exported.extensions) && exported.extensions[0]?.enabled === 0, JSON.stringify(exported.extensions));
+	check("/_export 가 설정도 담는다", String(exported.extensions[0]?.config ?? "").includes("t0k"), JSON.stringify(exported.extensions));
 	await a.stop();
 
 	a = start(nodeBundle, dataA, "sqlite");
@@ -376,6 +756,11 @@ try {
 	const kept = await (await fetch(`${a.url}/extensions`, { headers })).json();
 	check("재시작 뒤 스위치가 꺼짐이다", kept.extensions[0].enabled === false, JSON.stringify(kept.extensions));
 	check("재시작 뒤 도구도 빠져 있다", !kept.tools.includes("hello_tool"), JSON.stringify(kept.tools));
+	check(
+		"재시작 뒤에도 설정이 남아 있다",
+		kept.extensions[0].config.greeting === "안녕" && !JSON.stringify(kept).includes("t0k"),
+		JSON.stringify(kept.extensions)
+	);
 	await a.stop();
 
 	// A moved agent: the target started fresh (extension on), the snapshot says off.
@@ -387,10 +772,40 @@ try {
 	check("/_import 가 확장 스위치를 옮긴다", imported.extensions === 1, JSON.stringify(imported));
 	const after = await (await fetch(`${b.url}/extensions`, { headers })).json();
 	check("옮긴 뒤 바로 꺼짐으로 맞춘다", after.extensions[0].enabled === false && !after.tools.includes("hello_tool"), JSON.stringify(after));
+	check("옮기기가 설정도 가져간다", after.extensions[0].config.greeting === "안녕" && after.extensions[0].secrets.join(",") === "token", JSON.stringify(after.extensions));
 	const skipped = await (await fetch(`${b.url}/_import`, { method: "POST", headers: json, body: JSON.stringify(exported) })).json();
 	const again = await (await fetch(`${b.url}/extensions`, { headers })).json();
 	check("같은 스냅샷을 다시 넣어도 스위치는 하나다", skipped.extensions === 1 && again.extensions.length === 1 && again.extensions[0].enabled === false, JSON.stringify({ skipped, again }));
 	await b.stop();
+
+	// A database from the build before settings: its `package_extensions` table
+	// has no `config` column and still an old row. The server must add the column
+	// instead of failing on the table it finds.
+	const dataOld = join(base, "old");
+	mkdirSync(join(dataOld, "data"), { recursive: true });
+	{
+		const db = new DatabaseSync(join(dataOld, "data", "agent.sqlite"));
+		db.exec("CREATE TABLE package_extensions (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+		db.prepare("INSERT INTO package_extensions (name, enabled, updated_at) VALUES (?, ?, ?)").run("hello", 1, 1);
+		db.close();
+	}
+	const old = start(nodeBundle, dataOld, "sqlite");
+	check("예전 표를 가진 DB 로 서버가 뜬다", await old.ready(), old.output().slice(0, 400));
+	const oldListed = await (await fetch(`${old.url}/extensions`, { headers })).json();
+	check(
+		"예전 행은 그대로 켜진 채이고 설정 자리는 빌 수 있다",
+		oldListed.extensions[0]?.enabled === true && oldListed.extensions[0]?.configFields.length === 2,
+		JSON.stringify(oldListed.extensions)
+	);
+	const oldPing = await (await fetch(`${old.url}/ext/hello/ping`, { method: "POST" })).json();
+	check("예전 표 위에서도 /ext 가 설정을 읽는다", oldPing.config.greeting === "", JSON.stringify(oldPing.config));
+	await old.stop();
+	{
+		const db = new DatabaseSync(join(dataOld, "data", "agent.sqlite"));
+		const columns = db.prepare("PRAGMA table_info(package_extensions)").all().map((row) => String(row.name));
+		db.close();
+		check("예전 표에 config 열이 더해졌다", columns.includes("config"), columns.join(","));
+	}
 
 	// cf-worker: the extension travels, and wrangler still finds the class and the handler.
 	const cfBundle = await bundleExtensions({ packageRoot: ROOT, specs: ["./hello-ext.mjs"], target: "cf-worker", cwd: fixture });
@@ -577,6 +992,57 @@ try {
 		await sleep(10);
 		const mcpCall = selected.find((one) => one.path === "/mcp/srv_1/toggle");
 		check("MCP 스위치는 /mcp/:id/toggle 로 간다", mcpCall !== undefined && mcpCall.body.enabled === false, JSON.stringify(mcpCall));
+
+		// A package extension that declares settings gets its form under the name row:
+		// non-secret values are shown, a secret only says one is saved.
+		context.renderExtensions({
+			extensions: [
+				{
+					kind: "package",
+					name: "hello",
+					enabled: true,
+					tools: ["hello_tool"],
+					configFields: [
+						{ key: "apiKey", label: "API key", secret: true, placeholder: "sk-..." },
+						{ key: "channel", label: "Channel" }
+					],
+					config: { channel: "#ops" },
+					secrets: ["apiKey"]
+				}
+			],
+			tools: ["hello_tool"]
+		});
+		const configured = byId.get("ext-list").children[0];
+		check("설정을 선언한 패키지는 폼을 하나 더 그린다", configured.children.length === 3, String(configured.children.length));
+		const form = configured.children[1];
+		check("폼은 항목마다 입력칸을 둔다", form.className === "mcp-config" && form.children.length === 3, JSON.stringify(form.children.map((one) => one.className)));
+		const keyRow = form.children[0];
+		const channelRow = form.children[1];
+		const keyInput = keyRow.children[1];
+		const channelInput = channelRow.children[1];
+		check("비밀 항목은 password 입력이고 값이 비어 있다", keyInput.type === "password" && keyInput.value === "", JSON.stringify({ type: keyInput.type, value: keyInput.value }));
+		check("저장된 비밀값은 있다는 것만 알려 준다", String(keyInput.placeholder).includes("Saved"), String(keyInput.placeholder));
+		check("아닌 항목은 저장된 값을 보여 준다", channelInput.type === "text" && channelInput.value === "#ops", JSON.stringify({ type: channelInput.type, value: channelInput.value }));
+		check("저장된 비밀값은 지우는 버튼이 있다", keyRow.children[2]?.className === "mcp-clear" && keyRow.children[2].textContent === "Clear", JSON.stringify(keyRow.children.map((one) => one.className)));
+
+		// Save sends what changed — and never an empty secret.
+		const configCalls = [];
+		context.fetch = (path, init) => {
+			configCalls.push({ path, body: init?.body === undefined ? null : JSON.parse(init.body) });
+			return Promise.resolve({ status: 200, ok: true, json: async () => ({ extensions: [], tools: [] }) });
+		};
+		channelInput.value = "#dev";
+		form.children[2].listeners.click[0]?.();
+		await sleep(10);
+		const savedCall = configCalls.find((one) => one.path === "/extensions/hello/config");
+		check("저장은 /extensions/:name/config 로 간다", savedCall !== undefined, JSON.stringify(configCalls));
+		check("바뀐 항목만 보낸다", savedCall?.body?.config.channel === "#dev" && !("apiKey" in (savedCall?.body?.config ?? {})), JSON.stringify(savedCall?.body));
+
+		// Clearing a secret is its own explicit act.
+		form.children[0].children[2].listeners.click[0]?.();
+		await sleep(10);
+		const clearCall = configCalls.filter((one) => one.path === "/extensions/hello/config").at(-1);
+		check("비밀값 지우기는 빈 값을 보낸다", clearCall?.body?.config.apiKey === "" && Object.keys(clearCall?.body?.config ?? {}).length === 1, JSON.stringify(clearCall?.body));
 	}
 }
 
