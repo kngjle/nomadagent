@@ -37,7 +37,7 @@ import { configuredProviders } from "../agent/models.ts";
 import { keyedProvider } from "../agent/providers.ts";
 import { ModelCatalog, type AuthContext } from "../agent/registry.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type ThreadInfo } from "../agent/routes.ts";
+import { CORS, handle, type AgentApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -45,9 +45,9 @@ export interface Env {
 	/** The one Durable Object that hosts the agent: every conversation lives in it. */
 	AGENT: DurableObjectNamespace<Agent>;
 	/**
-	 * The bearer token the agent's routes require, set as a Worker secret so the
-	 * deployment is the owner's alone. Left unset (local dev, a preview) the
-	 * routes stay open.
+	 * The bearer token the agent's routes require. It is written as a Worker var
+	 * (`wrangler.jsonc` `vars`), so this CLI can read it back and keep it on an
+	 * upgrade or a move. Left unset (local dev, a preview) the routes stay open.
 	 */
 	AUTH_TOKEN?: string;
 	/** The name the chat page shows, set per deployment. */
@@ -82,6 +82,7 @@ const INSTANCE = "agent";
 interface AgentRpc {
 	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
 	listThreads(): Promise<ThreadInfo[]>;
+	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -125,6 +126,7 @@ function workerApi(env: Env): AgentApi {
 		// of the list, and only the object knows which providers it registered.
 		modelList: () => agentFor(env).modelList(),
 		listThreads: () => agentFor(env).listThreads(),
+		threadHistory: (id, limit) => agentFor(env).threadHistory(id, limit),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
 		toggleMcp: (id, enabled) => agentFor(env).toggleMcp(id, enabled),
@@ -279,6 +281,11 @@ export class Agent extends DurableObject<Env> {
 	/** `GET /threads`: the newest conversations. */
 	async listThreads(): Promise<ThreadInfo[]> {
 		return this.agent.listThreads();
+	}
+
+	/** `GET /threads/:id`: one conversation's transcript and state. */
+	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
+		return this.agent.threadHistory(id, limit);
 	}
 
 	/**

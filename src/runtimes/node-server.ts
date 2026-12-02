@@ -267,6 +267,7 @@ function nodeApi(agent: Agent, mcp: Mcp, catalog: ModelCatalog): AgentApi {
 	return {
 		modelList: () => Promise.resolve(catalog.modelList()),
 		listThreads: () => agent.listThreads(),
+		threadHistory: (id, limit) => agent.threadHistory(id, limit),
 		mcpState: () => Promise.resolve(mcp.state()),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),

@@ -13,6 +13,11 @@
 //  - server 는 --port 로 준 포트가 이미 쓰이면 파일을 쓰기 전에 멈추고, --port 가 없으면 기본
 //    포트부터 20개를 보고 첫 빈 포트를 쓰며(다 차 있으면 그 범위를 알려 주고 멈춘다), 시작 직후
 //    방금 띄운 pid 가 죽었으면 다른 프로세스가 /health 에 답해도 배포 성공으로 넘기지 않는다.
+//  - cf 타깃의 스테이징·vars: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞고,
+//    AUTH_TOKEN 은 secret put 이 아니라 wrangler.jsonc 의 vars 로 간다.
+//  - cf 의 upgrade·locate 는 그 vars 를 Cloudflare API(.../workers/scripts/<name>/settings)로 되읽어
+//    기존 토큰·모델·프롬프트를 지킨다 (예전 secret Worker 는 --token 을 안내하며 멈춘다).
+//  - move 는 세 타깃 모두 원본 토큰을 지킨다: 원본이 읽어 준 토큰으로 /_export 하고, 원본은 바뀌지 않는다.
 //  - gcp create 는 Cloud Run API 가 꺼져 있어 describe 가 실패해도 멈추지 않고 API 활성화·배포로 넘어간다.
 //  - gcp create 는 Firestore 인덱스 만들기를 먼저 요청만 하고(READY 를 기다리지 않고),
 //    그 사이에 `gcloud run deploy` 를 돌린 뒤, 배포가 끝난 다음에 남은 인덱스가 READY 인지 확인한다.
@@ -20,17 +25,17 @@
 //  - gcp delete 는 cf·server 처럼 한 번의 확인으로 서비스와 전용 Firestore DB(agent-<name>)를 함께 지운다
 //    (--delete-data 는 없다). (default) 와 다른 에이전트의 DB 는 건드리지 않는다.
 //  - gcp 존재 확인이 정말 알 수 없는 오류로 실패하면 gcloud 가 한 말을 함께 보여 준다.
-//  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
 //  - list 가 타깃마다 지금 있는 에이전트를 스스로 조회한다: server 는 agents/<이름>/agent.env 와 pid,
 //    gcp 는 FIRESTORE_DATABASE 가 agent-<이름>·<이름>-db 인 서비스만, cf 는 AGENT DO 바인딩이 있는 Worker 만.
 //    읽을 수 없는 타깃은 건너뛰고 나머지는 계속 내되, --target 으로 지목한 타깃이면 실패한다.
+//  - cf list 도 같은 vars 를 Cloudflare API 로 읽어 DEFAULT_MODEL 을 붙인다.
 //  - gcloud: 로그인한 계정이 없을 때의 "No credentialed accounts." 를 계정으로 읽지 않고 로그인하며,
 //    ~/google-cloud-sdk 에 이미 있는 gcloud 는 PATH 에 붙여 쓰고, 새 설치는 사용자가 직접 답하도록
 //    터미널을 붙여(runInteractive) 실행한다 (셸 rc 파일은 직접 읽거나 고치지 않는다).
 //    list 가 쓰는 gcloudProblem 도 같은 경로를 조용히 찾아 쓴다.
 //  - gcloud: 프로젝트 목록이 비면 어떤 계정으로 조회했는지와 gcloud auth login·projects create 를 안내한다.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -41,7 +46,7 @@ import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { FIRESTORE_INDEXES, ensureIndexes } from "../src/cli/lib/firestore-admin.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, modelText, portOf, providerKeys, promptText, runInteractive, stage, textOf, tokenText } from "../src/cli/kit.ts";
+import { capture, cleanStages, ensureBundle, modelText, portOf, providerKeys, promptText, runInteractive, stage, textOf, tokenText } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
 import { DATABASE_PREFIX, MAX_AGENT_NAME, databaseIdError, databaseIdFor } from "../src/cli/lib/firestore-admin.ts";
 
@@ -441,18 +446,15 @@ const chooseOther = await withLogs(() =>
 );
 check("번호를 비우면 첫 번째를 고른다", chooseOther.some((line) => line.includes("From: cf")), chooseOther.join(" | "));
 
-// 새 시크릿 직후의 401 은 잠깐 재시도하고, 그대로 준 토큰의 401 은 재시도하지 않는다.
-let flakyAttempts = 0;
-const flakySeen = [];
-const flakyTransport = {
+// 원본은 자기 토큰을 지킨다: 원본 타깃이 읽은 토큰으로 /_export 하고, 대상은 그 토큰을 받지 않는다.
+const keptSeen = [];
+const keptTransport = {
 	async export(url, token) {
-		flakyAttempts += 1;
-		if (flakyAttempts < 3) throw new HttpStatusError("Source /_export failed: HTTP 401", 401);
-		flakySeen.push({ kind: "export", url, token });
+		keptSeen.push({ kind: "export", url, token });
 		return snapshot;
 	},
 	async import(url, token) {
-		flakySeen.push({ kind: "import", url, token });
+		keptSeen.push({ kind: "import", url, token });
 		return { conversations: 1, entries: 0, tasks: 0, submissions: 0, documents: 0, threads: 0, mcp: 0, skipped: 0 };
 	},
 	async health() {
@@ -462,14 +464,21 @@ const flakyTransport = {
 		return 1;
 	}
 };
-const flakyCf = fakeTarget("cf", [], null, { locate: () => ({ url: "https://cf.test/mybot", token: "new-token", replacedToken: true }) });
-const retried = await runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--yes"], {
-	targets: [flakyCf, fakeTarget("gcp", [], null, {})],
-	move: flakyTransport,
-	moveRetry: { attempts: 6, delayMs: 0 }
+const varCf = fakeTarget("cf", [], null, { locate: () => ({ url: "https://cf.test/mybot", token: "var-token" }) });
+const kept = await runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--yes"], {
+	targets: [varCf, fakeTarget("gcp", [], null, {})],
+	move: keptTransport
 });
-check("새로 넣은 AUTH_TOKEN 이 퍼지기 전의 401 은 재시도한다", flakyAttempts === 3 && retried.code === 0, `${flakyAttempts}`);
-check("cf 가 원본 토큰을 새로 넣었어도 대상은 그 토큰이 아닌 새 토큰을 쓴다", retried.token !== "new-token" && flakySeen.find((entry) => entry.kind === "import")?.token === retried.token, JSON.stringify({ retried, flakySeen }));
+check(
+	"원본 cf 가 vars 에서 읽은 토큰으로 /_export 한다",
+	keptSeen.find((entry) => entry.kind === "export")?.token === "var-token",
+	JSON.stringify(keptSeen)
+);
+check(
+	"대상은 원본 토큰을 받지 않고 새 토큰을 쓴다 (원본 토큰은 그대로)",
+	kept.code === 0 && kept.token !== "var-token" && keptSeen.find((entry) => entry.kind === "import")?.token === kept.token,
+	JSON.stringify({ kept, keptSeen })
+);
 
 let strictAttempts = 0;
 const strictTransport = {
@@ -487,13 +496,18 @@ const strictTransport = {
 		return 0;
 	}
 };
+const strictCalls = [];
 const strictError = await errorOf(() =>
 	runCli(["move", "mybot", "--from", "gcp", "--to", "server", "--token", "given", "--yes"], {
-		targets: [sourceTarget("gcp", []), fakeTarget("server", [], null, {})],
+		targets: [sourceTarget("gcp", []), fakeTarget("server", strictCalls, null, {})],
 		move: strictTransport
 	})
 );
-check("직접 준 토큰의 401 은 재시도하지 않는다", strictAttempts === 1 && strictError !== null, `${strictAttempts}`);
+check(
+	"원본 토큰이 틀리면 401 에서 멈추고 대상을 만들지 않는다",
+	strictAttempts === 1 && strictError !== null && !strictCalls.some((entry) => entry.kind === "deploy"),
+	`${strictAttempts} ${JSON.stringify(strictCalls)}`
+);
 
 // ── move: 새로 만든 대상이 준비될 때까지 기다린다 ─────────────────────────
 // `create` 직후의 대상(특히 새 Cloudflare Worker)은 엣지에 퍼지는 데 몇 초가 걸리고,
@@ -599,7 +613,7 @@ check("일시적이지 않은 401 은 재시도하지 않는다", refusedImport.
 // 끝내 답하지 않는 대상: /_import 를 부르지 않고, 만든 대상과 지운 적 없는 원본, 새로 넣은 원본 토큰을 알린다.
 const deadCalls = [];
 const deadCf = fakeTarget("cf", deadCalls, null, {
-	locate: () => ({ url: "https://cf.test/mybot", token: "source-after-replace", replacedToken: true })
+	locate: () => ({ url: "https://cf.test/mybot", token: "source-token" })
 });
 const deadDestination = waitTransport([false]);
 const { result: deadRun, lines: deadLines } = await withOutput(() =>
@@ -625,11 +639,6 @@ check(
 	deadLines.some((line) => line.includes("did not answer /health")) &&
 		deadLines.some((line) => line.includes("https://gcp.test/mybot")) &&
 		deadLines.some((line) => line.includes("ownagent delete mybot --target gcp")),
-	deadLines.join(" | ")
-);
-check(
-	"새로 넣은 원본 토큰을 잊지 않고 알린다",
-	deadLines.some((line) => line.includes("source-after-replace")),
 	deadLines.join(" | ")
 );
 
@@ -659,8 +668,8 @@ function locateCtx(name, values, answerCapture) {
 				ran.push({ command, args, shown, input });
 				return { code: 0, output: "" };
 			},
-			capture: async (command, args, shown) => {
-				captured.push({ command, args, shown });
+			capture: async (command, args, shown, cwd, log) => {
+				captured.push({ command, args, shown, cwd, log });
 				return answerCapture(command, args, shown);
 			},
 			fail: (message) => {
@@ -754,49 +763,182 @@ check(
 	String(noService?.message)
 );
 
-// cf: 주소는 계정의 workers.dev 서브도메인, 토큰은 secret put 으로 새로 넣는다
+// ── cf: AUTH_TOKEN 은 Worker 의 vars, 주소는 계정의 workers.dev 서브도메인 ──
+// `create` 는 wrangler.jsonc 의 vars 로 토큰을 넣고, `upgrade`·`locate` 는 Cloudflare API
+// (GET …/workers/scripts/<name>/settings)로 그 값을 되읽는다. 테스트가 이 PC 의 wrangler
+// 로그인을 집지 않도록 HOME·XDG_CONFIG_HOME 을 빈 디렉터리로 돌려 둔다.
 const realFetchForCf = globalThis.fetch;
-const apiSeen = [];
-const cfApi = async (url, init) => {
-	apiSeen.push({ url: String(url), headers: init?.headers ?? {} });
-	if (String(url).endsWith("/accounts")) return { ok: true, json: async () => ({ result: [{ id: "acc1", name: "Me" }] }) };
-	if (String(url).endsWith("/accounts/acc1/workers/subdomain")) return { ok: true, json: async () => ({ result: { subdomain: "gjc" } }) };
-	return { ok: false, json: async () => ({}) };
+const savedCfEnv = {
+	token: process.env.CLOUDFLARE_API_TOKEN,
+	account: process.env.CLOUDFLARE_ACCOUNT_ID,
+	home: process.env.HOME,
+	xdg: process.env.XDG_CONFIG_HOME
 };
-const cfUrlSource = locateCtx("cfbot", {}, (command, args) =>
-	args.includes("token") ? { code: 0, output: JSON.stringify({ type: "oauth", token: "cf-token" }) } : { code: 1, output: "" }
-);
-globalThis.fetch = cfApi;
+const cfHome = mkdtempSync(join(tmpdir(), "ownagent-cf-home-"));
+process.env.HOME = cfHome;
+process.env.XDG_CONFIG_HOME = join(cfHome, "xdg");
+delete process.env.CLOUDFLARE_API_TOKEN;
+delete process.env.CLOUDFLARE_ACCOUNT_ID;
+
+/** wrangler 의 답: whoami 의 계정, auth token 의 토큰 (테스트는 로그인을 가지지 않는다). */
+const wranglerTells = () => (command, args) => {
+	if (args.includes("whoami")) return { code: 0, output: JSON.stringify({ loggedIn: true, accounts: [{ id: "acc1", name: "Me" }] }) };
+	if (args.includes("auth") && args.includes("token")) return { code: 0, output: JSON.stringify({ type: "oauth", token: "cf-token" }) };
+	return { code: 1, output: "" };
+};
+
+/** A Cloudflare API that answers what this CLI asks, and records every call. */
+function cfApi({ bindings = [], subdomain = "gjc", accounts = [{ id: "acc1", name: "Me" }] } = {}) {
+	const calls = [];
+	const answer = (result) => ({ ok: true, status: 200, json: async () => ({ result, success: true }) });
+	return {
+		calls,
+		fetch: async (url, init = {}) => {
+			const text = String(url);
+			calls.push({ url: text, method: init.method ?? "GET", headers: init.headers ?? {} });
+			if (text.endsWith("/accounts")) return answer(accounts);
+			if (text.endsWith("/workers/subdomain")) return answer({ subdomain });
+			if (text.includes("/settings")) {
+				if (bindings === null) return { ok: false, status: 404, json: async () => ({ errors: [{ code: 10007, message: "workers.api.error.script_not_found" }] }) };
+				return answer({ bindings });
+			}
+			if (init.method === "DELETE" && /\/workers\/scripts\/[^/]+\/secrets\//.test(text)) return answer(null);
+			return { ok: false, status: 404, json: async () => ({ errors: [{ code: 10007, message: "not found" }] }) };
+		}
+	};
+}
+
+const cfUrlSource = locateCtx("cfbot", {}, wranglerTells());
+const urlApi = cfApi({ bindings: [{ name: "AUTH_TOKEN", type: "plain_text", text: "var-token" }] });
+globalThis.fetch = urlApi.fetch;
 const foundCfUrl = await realCf.locate(cfUrlSource.ctx, { token: false });
 globalThis.fetch = realFetchForCf;
 check("cf 는 계정 서브도메인으로 workers.dev 주소를 만든다", foundCfUrl.url === "https://cfbot.gjc.workers.dev", JSON.stringify(foundCfUrl));
 check(
-	"cf 의 주소 조회는 wrangler auth token --json 을 쓴다",
-	cfUrlSource.captured.some((entry) => entry.args.includes("auth") && entry.args.includes("token") && entry.args.includes("--json")),
+	"cf 는 계정 id 를 wrangler whoami --json 에서 읽는다",
+	cfUrlSource.captured.some((entry) => entry.args.includes("whoami") && entry.args.includes("--json")),
 	JSON.stringify(cfUrlSource.captured.map((entry) => entry.args))
 );
 check(
-	"cf 의 주소 조회는 wrangler 가 쥔 토큰으로 계정 API 를 부른다",
-	apiSeen.some((entry) => entry.headers.Authorization === "Bearer cf-token") && apiSeen.some((entry) => entry.url.includes("/accounts/acc1/workers/subdomain")),
-	JSON.stringify(apiSeen.map((entry) => entry.url))
+	"cf 의 API 호출은 wrangler 가 쥔 토큰으로 그 계정에 간다",
+	urlApi.calls.some((entry) => entry.headers.Authorization === "Bearer cf-token") &&
+		urlApi.calls.some((entry) => entry.url.includes("/accounts/acc1/workers/subdomain")),
+	JSON.stringify(urlApi.calls.map((entry) => entry.url))
 );
-check("cf 주소만 필요할 때는 secret put 을 하지 않는다", !cfUrlSource.ran.some((entry) => entry.args.includes("secret")), JSON.stringify(cfUrlSource.ran.map((entry) => entry.args)));
+check("주소만 찾을 때는 Worker 의 settings 를 읽지 않는다", !urlApi.calls.some((entry) => entry.url.includes("/settings")), JSON.stringify(urlApi.calls.map((entry) => entry.url)));
+check(
+	"cf 의 인증 조회(auth token·whoami)는 log=false 로 조용히 부른다",
+	cfUrlSource.captured.length > 0 && cfUrlSource.captured.every((entry) => entry.log === false),
+	JSON.stringify(cfUrlSource.captured.map((entry) => ({ args: entry.args, log: entry.log })))
+);
 
-const cfTokenSource = locateCtx("cfbot", {}, (command, args) =>
-	args.includes("token") ? { code: 0, output: JSON.stringify({ type: "oauth", token: "cf-token" }) } : { code: 1, output: "" }
+// 인증 조회는 화면에도 남지 않는다: 진짜 capture() 로 가짜 wrangler 를 불러 stdout 을 본다.
+const quietDir = join(cfHome, "quiet");
+mkdirSync(quietDir, { recursive: true });
+const quietWrangler = join(quietDir, "wrangler");
+const quietCalls = join(quietDir, "calls.log");
+writeFileSync(
+	quietWrangler,
+	`#!/bin/sh\necho "$@" >> "${quietCalls}"\ncase "$*" in\n  *"auth token"*) echo '{"type":"oauth","token":"cf-token"}' ;;\n  *whoami*) echo '{"accounts":[{"id":"acc1","name":"Me"}]}' ;;\n  *) echo "" ;;\nesac\n`
 );
-globalThis.fetch = cfApi;
+chmodSync(quietWrangler, 0o755);
+const cfQuietCtx = locateCtx("cfbot", {}, () => ({ code: 1, output: "" }));
+cfQuietCtx.ctx.capture = (...args) => capture(...args);
+cfQuietCtx.ctx.findBinary = (_dir, binary) => (binary === "wrangler" ? quietWrangler : null);
+const quietApi = cfApi({ bindings: [] });
+globalThis.fetch = quietApi.fetch;
+const quiet = await withOutput(() => realCf.locate(cfQuietCtx.ctx, { token: false }));
+globalThis.fetch = realFetchForCf;
+const quietAsked = existsSync(quietCalls) ? readFileSync(quietCalls, "utf8").trim().split("\n") : [];
+check(
+	"cf 의 인증 조회는 진짜 실행에서도 $ wrangler auth token·whoami 줄을 찍지 않는다",
+	quietAsked.some((line) => line.includes("auth token")) &&
+		quietAsked.some((line) => line.includes("whoami")) &&
+		!quiet.lines.some((line) => line.includes("auth token") || line.includes("whoami")),
+	`asked=${JSON.stringify(quietAsked)} printed=${JSON.stringify(quiet.lines)}`
+);
+check("cf 는 인증 조회를 조용히 해도 주소를 찾는다", quiet.result.url === "https://cfbot.gjc.workers.dev", JSON.stringify(quiet.result));
+
+// 토큰은 Worker 의 vars 에서 읽는다: 원본은 자기 토큰을 그대로 지킨다.
+const cfTokenSource = locateCtx("cfbot", {}, wranglerTells());
+const tokenApi = cfApi({
+	bindings: [
+		{ name: "AGENT_NAME", type: "plain_text", text: "cfbot" },
+		{ name: "AUTH_TOKEN", type: "plain_text", text: "var-token" }
+	]
+});
+globalThis.fetch = tokenApi.fetch;
 const foundCfToken = await realCf.locate(cfTokenSource.ctx, { token: true });
 globalThis.fetch = realFetchForCf;
-const cfPut = cfTokenSource.ran.find((entry) => entry.args.includes("secret") && entry.args.includes("put"));
-check("cf 는 새 AUTH_TOKEN 을 secret put 으로 넣는다", cfPut !== undefined && cfPut.args.includes("AUTH_TOKEN") && cfPut.input === foundCfToken.token, JSON.stringify(cfTokenSource.ran));
+check("cf 는 Worker 의 vars 에서 AUTH_TOKEN 을 읽는다", foundCfToken.token === "var-token" && foundCfToken.url === "https://cfbot.gjc.workers.dev", JSON.stringify(foundCfToken));
 check(
-	"cf 는 새로 만든 토큰과 replacedToken 을 돌려준다",
-	typeof foundCfToken.token === "string" && foundCfToken.token.length >= 40 && foundCfToken.replacedToken === true,
-	JSON.stringify(foundCfToken)
+	"cf 의 AUTH_TOKEN 조회는 workers/scripts/<name>/settings 다",
+	tokenApi.calls.some((entry) => entry.url.endsWith("/accounts/acc1/workers/scripts/cfbot/settings")),
+	JSON.stringify(tokenApi.calls.map((entry) => entry.url))
 );
-check("cf 는 토큰만 필요할 때도 자기 주소를 찾는다", foundCfToken.url === "https://cfbot.gjc.workers.dev", JSON.stringify(foundCfToken));
+check(
+	"cf 는 토큰을 읽기만 하고 원본을 바꾸지 않는다 (secret put·삭제 없음)",
+	!cfTokenSource.ran.some((entry) => entry.args.includes("secret")) && tokenApi.calls.every((entry) => entry.method === "GET"),
+	JSON.stringify({ ran: cfTokenSource.ran.map((entry) => entry.args), calls: tokenApi.calls.map((entry) => entry.method) })
+);
 cleanStages();
+
+// 예전 방식 Worker(AUTH_TOKEN 이 secret): 값을 읽을 수 없으니 --token 을 안내하고 아무것도 바꾸지 않는다.
+const legacySource = locateCtx("cfbot", {}, wranglerTells());
+const legacyApi = cfApi({ bindings: [{ name: "AUTH_TOKEN", type: "secret_text" }] });
+globalThis.fetch = legacyApi.fetch;
+const legacyError = await errorOf(() => realCf.locate(legacySource.ctx, { token: true }));
+globalThis.fetch = realFetchForCf;
+check(
+	"secret 으로 둔 AUTH_TOKEN 은 --token 을 안내하며 멈춘다",
+	legacyError !== null && legacyError.message.includes("--token") && legacyError.message.includes("secret"),
+	String(legacyError?.message)
+);
+check(
+	"secret Worker 를 건드리지 않는다 (secret put·삭제 없음)",
+	!legacySource.ran.some((entry) => entry.args.includes("secret")) && legacyApi.calls.every((entry) => entry.method === "GET"),
+	JSON.stringify({ ran: legacySource.ran.map((entry) => entry.args), calls: legacyApi.calls.map((entry) => entry.method) })
+);
+
+// AUTH_TOKEN 이 아예 없으면 열린 Worker 로 보고 토큰 없이 진행한다.
+const openSource = locateCtx("cfbot", {}, wranglerTells());
+globalThis.fetch = cfApi({ bindings: [{ name: "AGENT_NAME", type: "plain_text", text: "cfbot" }] }).fetch;
+const foundOpen = await realCf.locate(openSource.ctx, { token: true });
+globalThis.fetch = realFetchForCf;
+check("AUTH_TOKEN 이 없는 Worker 는 빈 토큰으로 돌려준다", foundOpen.token === "" && foundOpen.url === "https://cfbot.gjc.workers.dev", JSON.stringify(foundOpen));
+
+// wrangler auth token 이 안 되면 wrangler 가 디스크에 둔 OAuth 토큰을 쓴다 (만료된 것은 쓰지 않는다).
+const wranglerDir = join(cfHome, "xdg", ".wrangler", "config");
+mkdirSync(wranglerDir, { recursive: true });
+const oauthFile = join(wranglerDir, "default.toml");
+writeFileSync(oauthFile, `oauth_token = "disk-token"\nexpiration_time = "${new Date(Date.now() + 3_600_000).toISOString()}"\nrefresh_token = "r"\n`);
+const diskSource = locateCtx("cfbot", {}, (command, args) =>
+	args.includes("auth") ? { code: 1, output: "Not logged in. Please run `wrangler login`." } : { code: 0, output: JSON.stringify({ accounts: [{ id: "acc1" }] }) }
+);
+const diskApi = cfApi({ bindings: [] });
+globalThis.fetch = diskApi.fetch;
+const foundDisk = await realCf.locate(diskSource.ctx, { token: false });
+globalThis.fetch = realFetchForCf;
+check(
+	"wrangler auth token 이 없으면 디스크의 OAuth 토큰(default.toml)을 쓴다",
+	foundDisk.url === "https://cfbot.gjc.workers.dev" && diskApi.calls.some((entry) => entry.headers.Authorization === "Bearer disk-token"),
+	JSON.stringify(diskApi.calls.map((entry) => entry.headers))
+);
+
+writeFileSync(oauthFile, `oauth_token = "stale-token"\nexpiration_time = "2020-01-01T00:00:00.000Z"\n`);
+const staleSource = locateCtx("cfbot", {}, (command, args) =>
+	args.includes("auth") ? { code: 1, output: "Not logged in. Please run `wrangler login`." } : { code: 0, output: JSON.stringify({ accounts: [{ id: "acc1" }] }) }
+);
+const staleApi = cfApi({ bindings: [] });
+globalThis.fetch = staleApi.fetch;
+const staleError = await errorOf(() => realCf.locate(staleSource.ctx, { token: false }));
+globalThis.fetch = realFetchForCf;
+check(
+	"만료된 디스크 OAuth 토큰은 쓰지 않는다",
+	staleError !== null && staleApi.calls.length === 0,
+	`${String(staleError?.message)} ${JSON.stringify(staleApi.calls.map((entry) => entry.url))}`
+);
+rmSync(oauthFile, { force: true });
 
 const cfNoUrl = locateCtx("cfbot", {}, () => ({ code: 1, output: "Not logged in. Please run `wrangler login`." }));
 const noCfUrl = await errorOf(() => realCf.locate(cfNoUrl.ctx, { token: false }));
@@ -805,57 +947,227 @@ check(
 	noCfUrl !== null && noCfUrl.message.includes("wrangler") && noCfUrl.message.includes("workers.dev") && !noCfUrl.message.includes("--url"),
 	String(noCfUrl?.message)
 );
+rmSync(cfHome, { recursive: true, force: true });
+if (savedCfEnv.token === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+else process.env.CLOUDFLARE_API_TOKEN = savedCfEnv.token;
+if (savedCfEnv.account === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
+else process.env.CLOUDFLARE_ACCOUNT_ID = savedCfEnv.account;
+if (savedCfEnv.home === undefined) delete process.env.HOME;
+else process.env.HOME = savedCfEnv.home;
+if (savedCfEnv.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+else process.env.XDG_CONFIG_HOME = savedCfEnv.xdg;
 rmSync(locateRoot, { recursive: true, force: true });
 
-// ── cf 스테이징 (회귀: 놓인 번들과 wrangler 설정·인자가 같은 파일을 가리켜야 한다) ──
-// 실제 cf 타깃의 stage()·명령 구성를 그대로 쓰고 실행만 가짜로 바꿔, 스테이징 폴더 안에서
-// wrangler.jsonc 의 "main" 과 `wrangler deploy <entry>` 의 인자가 실제 있는 파일을 가리키는지 본다.
-const stageRuns = [];
-const stageCtx = {
-	name: "stagetest",
-	values: {},
-	dryRun: false,
-	cwd: packageRoot,
-	packageRoot,
-	keys: {},
-	run: async (command, args, shown, input, dir) => {
-		stageRuns.push({ command, args, shown, dir });
-		return { code: 0, output: "" };
-	},
-	capture: async () => ({ code: 1, output: "Worker stagetest does not exist" }),
-	fail: (message) => {
-		throw new Error(message);
-	},
-	askText: async () => "",
-	confirm: async () => true,
-	confirmNo: async () => false,
-	approveDestroy: async () => false,
-	findBinary: () => null,
-	promptText: () => "",
-	tokenText: () => ({ token: "test-token", generated: false }),
-	modelText: () => undefined,
-	portOf: () => 8787,
-	textOf: () => "",
-	stage,
-	ensureBundle
-};
-
-for (const command of ["deploy", "upgrade"]) {
-	const before = stageRuns.length;
-	await realCf[command](stageCtx);
-	const deployRun = stageRuns.slice(before).find((entry) => entry.args.includes("deploy"));
-	check(`${command}: wrangler deploy 를 부른다`, deployRun !== undefined, JSON.stringify(stageRuns.slice(before)));
-	if (deployRun === undefined) continue;
-	const entry = deployRun.args[deployRun.args.indexOf("deploy") + 1];
-	check(`${command}: deploy 인자가 dist/cf-worker.mjs 다`, entry === "dist/cf-worker.mjs", String(entry));
-	check(`${command}: 스테이징 폴더에 그 번들이 있다`, existsSync(join(deployRun.dir, "dist/cf-worker.mjs")), deployRun.dir);
-	const configPath = join(deployRun.dir, "wrangler.jsonc");
-	const config = existsSync(configPath) ? JSON.parse(readFileSync(configPath, "utf8")) : {};
-	check(`${command}: wrangler.jsonc 의 main 이 deploy 인자와 같다`, config.main === entry, `main=${String(config.main)} entry=${String(entry)}`);
-	check(`${command}: main 이 스테이징 폴더의 실제 파일을 가리킨다`, existsSync(resolve(deployRun.dir, config.main ?? "")), String(config.main));
-	check(`${command}: Worker 이름을 그대로 싣는다`, config.name === "stagetest", String(config.name));
+// ── cf 스테이징·vars (회귀: 놓인 번들과 wrangler 설정·인자가 같은 파일을 가리키고, 토큰은 vars 로 간다) ──
+// 실제 cf 타깃의 stage()·명령 구성를 그대로 쓰고 실행·조회만 가짜로 바꾼다.
+/** One cf target context: records the commands, answers wrangler, never touches a platform. */
+function cfCtx(name, values, capture = wranglerTells(), dryRun = false, keys = {}) {
+	const runs = [];
+	const captured = [];
+	return {
+		runs,
+		captured,
+		ctx: {
+			name,
+			values,
+			dryRun,
+			cwd: packageRoot,
+			packageRoot,
+			geminiKey: "",
+			keys,
+			run: async (command, args, shown, input, dir) => {
+				runs.push({ command, args, shown, input, dir });
+				return { code: 0, output: "" };
+			},
+			capture: async (command, args, shown, cwd, log) => {
+				captured.push({ command, args, shown, cwd, log });
+				return capture(command, args, shown);
+			},
+			fail: (message) => {
+				throw new Error(message);
+			},
+			askText: async () => "",
+			confirm: async () => true,
+			confirmNo: async () => false,
+			approveDestroy: async () => false,
+			findBinary: () => null,
+			promptText: (given) => (typeof given.prompt === "string" ? given.prompt : ""),
+			tokenText: (given, fallback = "generate") => {
+				if (typeof given.token === "string") return { token: given.token, generated: false };
+				if (given["generate-token"] === true) return { token: "generated-token", generated: true };
+				return fallback === "generate" ? { token: "test-token", generated: true } : { token: "", generated: false };
+			},
+			modelText: (given) => (typeof given.model === "string" ? given.model : undefined),
+			portOf: () => 8787,
+			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
+			stage,
+			ensureBundle
+		}
+	};
 }
+
+/** 워커가 없을 때의 answerCapture: deployments list 는 not found, 나머지는 wranglerTells. */
+const wranglerNoWorker = () => (command, args) =>
+	args.includes("deployments") ? { code: 1, output: "Worker stagetest does not exist" } : wranglerTells()(command, args);
+
+/** The wrangler.jsonc in a run's staging directory. */
+function configOf(run) {
+	const path = join(run.dir, "wrangler.jsonc");
+	return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+}
+
+const stageHome = mkdtempSync(join(tmpdir(), "ownagent-cf-stage-"));
+const savedStageEnv = { home: process.env.HOME, xdg: process.env.XDG_CONFIG_HOME };
+process.env.HOME = stageHome;
+process.env.XDG_CONFIG_HOME = join(stageHome, "xdg");
+
+// create: AUTH_TOKEN·AGENT_NAME 이 wrangler.jsonc 의 vars 로 가고, deploy 한 번으로 끝난다.
+const createRun = cfCtx("stagetest", {}, wranglerNoWorker());
+const createApi = cfApi({ bindings: [] });
+globalThis.fetch = createApi.fetch;
+await realCf.deploy(createRun.ctx);
+globalThis.fetch = realFetchForCf;
+const createDeploy = createRun.runs.find((entry) => entry.args.includes("deploy"));
+check("cf create 는 deploy 하나를 부른다", createDeploy !== undefined, JSON.stringify(createRun.runs.map((entry) => entry.args)));
+if (createDeploy !== undefined) {
+	const config = configOf(createDeploy);
+	const entry = createDeploy.args[createDeploy.args.indexOf("deploy") + 1];
+	check("cf create: deploy 인자가 dist/cf-worker.mjs 다", entry === "dist/cf-worker.mjs", String(entry));
+	check("cf create: 스테이징 폴더에 그 번들이 있다", existsSync(join(createDeploy.dir, "dist/cf-worker.mjs")), createDeploy.dir);
+	check("cf create: wrangler.jsonc 의 main 이 deploy 인자와 같다", config.main === entry, `main=${String(config.main)} entry=${String(entry)}`);
+	check("cf create: main 이 스테이징 폴더의 실제 파일을 가리킨다", existsSync(resolve(createDeploy.dir, config.main ?? "")), String(config.main));
+	check("cf create: Worker 이름을 그대로 싣는다", config.name === "stagetest", String(config.name));
+	check(
+		"cf create: AUTH_TOKEN·AGENT_NAME 이 wrangler.jsonc 의 vars 로 간다",
+		config.vars?.AUTH_TOKEN === "test-token" && config.vars?.AGENT_NAME === "stagetest",
+		JSON.stringify(config.vars)
+	);
+}
+check(
+	"cf create 는 secret put 을 부르지 않는다",
+	!createRun.runs.some((entry) => entry.args.includes("secret")),
+	JSON.stringify(createRun.runs.map((entry) => entry.args))
+);
+
+// create: --model·--prompt 도 vars 로 간다 (여러 줄 프롬프트도 유효한 JSON).
+const createWithRun = cfCtx("stagetest", { model: "@cf/test-model", prompt: "first line\nsecond line" }, wranglerNoWorker());
+globalThis.fetch = cfApi({ bindings: [] }).fetch;
+await realCf.deploy(createWithRun.ctx);
+globalThis.fetch = realFetchForCf;
+const withDeploy = createWithRun.runs.find((entry) => entry.args.includes("deploy"));
+const withConfig = withDeploy === undefined ? {} : configOf(withDeploy);
+check(
+	"cf create: --model·--prompt 가 vars 로 간다",
+	withConfig.vars?.DEFAULT_MODEL === "@cf/test-model" && withConfig.vars?.SYSTEM_PROMPT === "first line\nsecond line",
+	JSON.stringify(withConfig.vars)
+);
+
+// upgrade: 기존 vars 를 되읽어 그대로 지키고, 명한 것만 바꿈다.
+const existingBindings = [
+	{ name: "AUTH_TOKEN", type: "plain_text", text: "kept-token" },
+	{ name: "AGENT_NAME", type: "plain_text", text: "stagetest" },
+	{ name: "DEFAULT_MODEL", type: "plain_text", text: "@cf/old-model" },
+	{ name: "SYSTEM_PROMPT", type: "plain_text", text: "be kind" }
+];
+const upgradeRun = cfCtx("stagetest", {}, wranglerTells());
+const upgradeApi = cfApi({ bindings: existingBindings });
+globalThis.fetch = upgradeApi.fetch;
+await realCf.upgrade(upgradeRun.ctx);
+globalThis.fetch = realFetchForCf;
+const upgradeDeploy = upgradeRun.runs.find((entry) => entry.args.includes("deploy"));
+const upgradeVars = upgradeDeploy === undefined ? {} : configOf(upgradeDeploy).vars ?? {};
+check(
+	"cf upgrade: 기존 vars(AUTH_TOKEN·DEFAULT_MODEL·SYSTEM_PROMPT)를 그대로 싣는다",
+	upgradeVars.AUTH_TOKEN === "kept-token" && upgradeVars.DEFAULT_MODEL === "@cf/old-model" && upgradeVars.SYSTEM_PROMPT === "be kind" && upgradeVars.AGENT_NAME === "stagetest",
+	JSON.stringify(upgradeVars)
+);
+check("cf upgrade: 바꿀 것이 없으면 deploy 만 부른다 (secret 명령 없음)", upgradeRun.runs.every((entry) => entry.args.includes("deploy")), JSON.stringify(upgradeRun.runs.map((entry) => entry.args)));
+check(
+	"cf upgrade 의 인증 조회(auth token·whoami)도 log=false 로 조용히 부른다",
+	upgradeRun.captured.some((entry) => entry.args.includes("auth")) &&
+		upgradeRun.captured.some((entry) => entry.args.includes("whoami")) &&
+		upgradeRun.captured.every((entry) => entry.log === false),
+	JSON.stringify(upgradeRun.captured.map((entry) => ({ args: entry.args, log: entry.log })))
+);
+check("cf upgrade: secret·삭제 API 를 부르지 않는다", upgradeApi.calls.every((entry) => entry.method === "GET"), JSON.stringify(upgradeApi.calls.map((entry) => entry.method)));
+
+const modelRun = cfCtx("stagetest", { model: "@cf/new-model" }, wranglerTells());
+globalThis.fetch = cfApi({ bindings: existingBindings }).fetch;
+await realCf.upgrade(modelRun.ctx);
+globalThis.fetch = realFetchForCf;
+const modelDeploy = modelRun.runs.find((entry) => entry.args.includes("deploy"));
+const modelVars = modelDeploy === undefined ? {} : configOf(modelDeploy).vars ?? {};
+check(
+	"cf upgrade --model 은 DEFAULT_MODEL 만 바꾸고 나머지는 지킨다",
+	modelVars.DEFAULT_MODEL === "@cf/new-model" && modelVars.AUTH_TOKEN === "kept-token" && modelVars.SYSTEM_PROMPT === "be kind",
+	JSON.stringify(modelVars)
+);
+
+// upgrade: 준 프로바이더 키만 secret put 으로 더하고, vars(AUTH_TOKEN·모델·프롬프트)는 그대로 지킨다.
+const keyUpgradeRun = cfCtx("stagetest", {}, wranglerTells(), false, { openai: "o-key" });
+globalThis.fetch = cfApi({ bindings: existingBindings }).fetch;
+await realCf.upgrade(keyUpgradeRun.ctx);
+globalThis.fetch = realFetchForCf;
+const keyUpgradeDeploy = keyUpgradeRun.runs.find((entry) => entry.args.includes("deploy"));
+const keyUpgradeVars = keyUpgradeDeploy === undefined ? {} : configOf(keyUpgradeDeploy).vars ?? {};
+const openaiPut = keyUpgradeRun.runs.find((entry) => entry.args.includes("OPENAI_API_KEY") && entry.args.includes("put"));
+check(
+	"cf upgrade: 준 프로바이더 키를 secret put(값은 stdin)으로 더한다",
+	openaiPut !== undefined && openaiPut.input === "o-key" && !openaiPut.args.some((arg) => String(arg).includes("o-key")),
+	JSON.stringify(keyUpgradeRun.runs.map((entry) => ({ args: entry.args, input: entry.input })))
+);
+check(
+	"cf upgrade: 키는 vars 로 가지 않고, AUTH_TOKEN·모델·프롬프트는 그대로다",
+	keyUpgradeVars.AUTH_TOKEN === "kept-token" && keyUpgradeVars.DEFAULT_MODEL === "@cf/old-model" && keyUpgradeVars.OPENAI_API_KEY === undefined,
+	JSON.stringify(keyUpgradeVars)
+);
+
+// upgrade: 예전 secret Worker + 새 토큰 없음 → 빈 AUTH_TOKEN 을 덮어쓰지 않고 secret 을 그대로 둔다.
+const legacyUpgrade = cfCtx("stagetest", {}, wranglerTells());
+const legacyUpgradeApi = cfApi({ bindings: [{ name: "AUTH_TOKEN", type: "secret_text" }, { name: "AGENT_NAME", type: "plain_text", text: "stagetest" }] });
+globalThis.fetch = legacyUpgradeApi.fetch;
+await realCf.upgrade(legacyUpgrade.ctx);
+globalThis.fetch = realFetchForCf;
+const legacyDeploy = legacyUpgrade.runs.find((entry) => entry.args.includes("deploy"));
+const legacyVars = legacyDeploy === undefined ? { AUTH_TOKEN: "set" } : configOf(legacyDeploy).vars ?? {};
+check("cf upgrade: secret AUTH_TOKEN 은 vars 에 빈 값으로 쓰지 않는다", legacyVars.AUTH_TOKEN === undefined, JSON.stringify(legacyVars));
+check(
+	"cf upgrade: secret 을 지우거나 다시 넣지 않는다",
+	legacyUpgradeApi.calls.every((entry) => entry.method === "GET") && !legacyUpgrade.runs.some((entry) => entry.args.includes("secret")),
+	JSON.stringify({ calls: legacyUpgradeApi.calls.map((entry) => entry.method), runs: legacyUpgrade.runs.map((entry) => entry.args) })
+);
+
+// upgrade: 예전 secret Worker + --generate-token → secret 을 먼저 지우고 vars 로 옮긴다.
+const switchRun = cfCtx("stagetest", { "generate-token": true }, wranglerTells());
+const switchApi = cfApi({ bindings: [{ name: "AUTH_TOKEN", type: "secret_text" }] });
+globalThis.fetch = switchApi.fetch;
+await realCf.upgrade(switchRun.ctx);
+globalThis.fetch = realFetchForCf;
+const switchDeploy = switchRun.runs.find((entry) => entry.args.includes("deploy"));
+const switchVars = switchDeploy === undefined ? {} : configOf(switchDeploy).vars ?? {};
+check(
+	"cf upgrade --generate-token: secret 을 지운 뒤 그 값을 vars 로 넣는다",
+	switchApi.calls.some((entry) => entry.method === "DELETE" && entry.url.includes("/secrets/AUTH_TOKEN")) && switchVars.AUTH_TOKEN === "generated-token",
+	JSON.stringify({ calls: switchApi.calls.map((entry) => `${entry.method} ${entry.url}`), vars: switchVars })
+);
+
+// upgrade: vars 를 못 읽으면 덮어쓰지 않고 멈춘다.
+const unreadableRun = cfCtx("stagetest", {}, wranglerTells());
+globalThis.fetch = cfApi({ bindings: null }).fetch;
+const unreadableError = await errorOf(() => realCf.upgrade(unreadableRun.ctx));
+globalThis.fetch = realFetchForCf;
+check(
+	"cf upgrade: 기존 vars 를 못 읽으면 아무것도 배포하지 않는다",
+	unreadableError !== null && !unreadableRun.runs.some((entry) => entry.args.includes("deploy")),
+	`${String(unreadableError?.message)} ${JSON.stringify(unreadableRun.runs.map((entry) => entry.args))}`
+);
+
 cleanStages();
+rmSync(stageHome, { recursive: true, force: true });
+if (savedStageEnv.home === undefined) delete process.env.HOME;
+else process.env.HOME = savedStageEnv.home;
+if (savedStageEnv.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+else process.env.XDG_CONFIG_HOME = savedStageEnv.xdg;
 
 // ── create 는 이미 있는 에이전트를 덮어쓰지 않는다 (회귀) ──────────────
 // 같은 이름 위로 create 가 다시 올라가면 agent.env(토큰·프롬프트)와 시크릿이 조용히
