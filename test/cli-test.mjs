@@ -3,7 +3,9 @@
 //   node test/cli-test.mjs
 //  - 인자 파싱: --이름 값 · --이름=값 · 불리언 · 위치 인자 · 모르는 옵션.
 //  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
-//  - move 가 원본 /_export → 대상 create(새 토큰 발급) → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - move 가 원본 /_export → 대상 create(새 토큰 발급) → /health 준비 대기 → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - move 는 새로 만든 대상의 /health 가 답할 때까지 기다린 뒤에 /_import 하고, 그래도 404/503·연결 실패가 오면
+//    잠깐 재시도한다. 끝내 답하지 않으면 /_import 없이 실패하고, 만든 대상은 지울 수 있게 주소·토큰을 남긴다.
 //  - move 는 --url 을 받지 않는다: 주소는 언제나 원본 타깃이 찾고, --token 은 원본 토큰이다.
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
@@ -205,8 +207,8 @@ const moved = await runCli(
 	{ targets: [sourceTarget("cf", calls, timeline), gcp, server], move: moveTransport }
 );
 check(
-	"move 순서: 원본 조회(주소) → export → deploy → import → 확인 → 원본 정리",
-	JSON.stringify(timeline) === JSON.stringify(["locate:cf", "export", "deploy:gcp", "import", "health", "threads", "destroy:cf"]),
+	"move 순서: 원본 조회(주소) → export → deploy → /health 준비 확인 → import → 확인 → 원본 정리",
+	JSON.stringify(timeline) === JSON.stringify(["locate:cf", "export", "deploy:gcp", "health", "import", "health", "threads", "destroy:cf"]),
 	timeline.join(" → ")
 );
 check(
@@ -455,6 +457,144 @@ const strictError = await errorOf(() =>
 	})
 );
 check("직접 준 토큰의 401 은 재시도하지 않는다", strictAttempts === 1 && strictError !== null, `${strictAttempts}`);
+
+// ── move: 새로 만든 대상이 준비될 때까지 기다린다 ─────────────────────────
+// `create` 직후의 대상(특히 새 Cloudflare Worker)은 엣지에 퍼지는 데 몇 초가 걸리고,
+// 그동안 `/_import` 는 404 를 준다. `/health` 가 답한 뒤에만 가져오고, 그래도 404/503
+// 또는 연결 실패가 오면 잠깐 더 재시도한다. 끝내 답하지 않으면 원본은 두고 실패한다.
+/** A transport whose `/health` and `/_import` answers are a list, with the order it was called in. */
+function waitTransport(healthAnswers, importAnswers = []) {
+	const order = [];
+	let healthCalls = 0;
+	let importCalls = 0;
+	return {
+		order,
+		get healthCalls() {
+			return healthCalls;
+		},
+		get importCalls() {
+			return importCalls;
+		},
+		async export() {
+			order.push("export");
+			return snapshot;
+		},
+		async health() {
+			healthCalls += 1;
+			order.push("health");
+			return healthAnswers[Math.min(healthCalls - 1, healthAnswers.length - 1)];
+		},
+		async import() {
+			importCalls += 1;
+			order.push("import");
+			const refuse = importAnswers[importCalls - 1];
+			if (refuse !== undefined) throw refuse;
+			return { conversations: 1, entries: 0, tasks: 0, submissions: 0, documents: 0, threads: 0, mcp: 0, skipped: 0 };
+		},
+		async threads() {
+			order.push("threads");
+			return 1;
+		}
+	};
+}
+
+const slowStart = waitTransport([false, false, true]);
+const { result: slowRun, lines: slowLines } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+		targets: [sourceTarget("cf", []), fakeTarget("gcp", [], null, {})],
+		move: slowStart,
+		moveReady: { attempts: 5, delayMs: 0 },
+		moveImportRetry: { attempts: 3, delayMs: 0 }
+	})
+);
+check(
+	"대상의 /health 가 답할 때까지 세 번 확인한 뒤에 /_import 한다",
+	slowStart.healthCalls === 4 &&
+		slowStart.importCalls === 1 &&
+		slowStart.order.join(" ") === "export health health health import health threads",
+	JSON.stringify({ healthCalls: slowStart.healthCalls, importCalls: slowStart.importCalls, order: slowStart.order })
+);
+check("끝내 답하면 이사는 끝난다", slowRun.code === 0, `${slowRun.code} ${slowLines.join(" | ")}`);
+check(
+	"기다린 사실을 영어로 알린다",
+	slowLines.some((line) => line.includes("no answer yet (1/5)")) && slowLines.some((line) => line.includes("ready after 0s (3 checks)")),
+	slowLines.join(" | ")
+);
+
+const flakyImport = waitTransport(
+	[true],
+	[
+		new HttpStatusError("Destination /_import failed: HTTP 404", 404),
+		new TypeError("fetch failed"),
+		new HttpStatusError("Destination /_import failed: HTTP 503", 503)
+	]
+);
+const { result: flakyImportRun, lines: flakyImportLines } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+		targets: [sourceTarget("cf", []), fakeTarget("gcp", [], null, {})],
+		move: flakyImport,
+		moveReady: { attempts: 3, delayMs: 0 },
+		moveImportRetry: { attempts: 5, delayMs: 0 }
+	})
+);
+check(
+	"생성 직후의 /_import 404·연결 실패·503 은 재시도하고 성공한다",
+	flakyImport.importCalls === 4 && flakyImportRun.code === 0,
+	JSON.stringify({ importCalls: flakyImport.importCalls, code: flakyImportRun.code, lines: flakyImportLines })
+);
+check(
+	"재시도하는 이유를 영어로 알린다",
+	flakyImportLines.some((line) => line.includes("HTTP 404")) && flakyImportLines.some((line) => line.includes("a network error")),
+	flakyImportLines.join(" | ")
+);
+
+const refusedImport = waitTransport([true], [new HttpStatusError("Destination /_import failed: HTTP 401", 401)]);
+const { result: refusedImportRun } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+		targets: [sourceTarget("cf", []), fakeTarget("gcp", [], null, {})],
+		move: refusedImport,
+		moveReady: { attempts: 3, delayMs: 0 },
+		moveImportRetry: { attempts: 5, delayMs: 0 }
+	})
+);
+check("일시적이지 않은 401 은 재시도하지 않는다", refusedImport.importCalls === 1 && refusedImportRun.code === 1, `${refusedImport.importCalls} ${refusedImportRun.code}`);
+
+// 끝내 답하지 않는 대상: /_import 를 부르지 않고, 만든 대상과 지운 적 없는 원본, 새로 넣은 원본 토큰을 알린다.
+const deadCalls = [];
+const deadCf = fakeTarget("cf", deadCalls, null, {
+	locate: () => ({ url: "https://cf.test/mybot", token: "source-after-replace", replacedToken: true })
+});
+const deadDestination = waitTransport([false]);
+const { result: deadRun, lines: deadLines } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--yes"], {
+		targets: [deadCf, fakeTarget("gcp", deadCalls, null, {})],
+		move: deadDestination,
+		moveReady: { attempts: 3, delayMs: 0 },
+		moveImportRetry: { attempts: 3, delayMs: 0 }
+	})
+);
+check(
+	"대상이 끝내 답하지 않으면 /_import 없이 실패한다",
+	deadRun.code === 1 && deadDestination.healthCalls === 3 && deadDestination.importCalls === 0 && !deadDestination.order.includes("threads"),
+	JSON.stringify({ code: deadRun.code, healthCalls: deadDestination.healthCalls, importCalls: deadDestination.importCalls, order: deadDestination.order })
+);
+check(
+	"실패해도 원본은 지우지 않고 그대로 둔다",
+	deadCalls.map((entry) => entry.kind).join(",") === "locate,deploy",
+	JSON.stringify(deadCalls.map((entry) => entry.kind))
+);
+check(
+	"만든 대상의 주소·토큰을 남겨 지울 수 있게 한다",
+	deadLines.some((line) => line.includes("did not answer /health")) &&
+		deadLines.some((line) => line.includes("https://gcp.test/mybot")) &&
+		deadLines.some((line) => line.includes("ownagent delete mybot --target gcp")),
+	deadLines.join(" | ")
+);
+check(
+	"새로 넣은 원본 토큰을 잊지 않고 알린다",
+	deadLines.some((line) => line.includes("source-after-replace")),
+	deadLines.join(" | ")
+);
 
 // 비대화형에서 --from/--to 가 없으면 사용법 에러이고, 같은 타깃끼리는 옮길 수 없다 (자식 프로세스로 확인).
 const cliEntry = fileURLToPath(new URL("../src/cli/index.ts", import.meta.url));
