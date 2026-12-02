@@ -22,7 +22,7 @@
 		"dev": "STORAGE=memory node --watch src/runtimes/node-server.ts",
 		"prepack": "npm run build",
 		"check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
-		"test": "node test/ownership-test.mjs && node test/routes-test.mjs && node test/ui-test.mjs && node test/firestore-test.mjs && node test/server-test.mjs && node test/cli-test.mjs"
+		"test": "node test/ownership-test.mjs && node test/routes-test.mjs && node test/ui-test.mjs && node test/firestore-test.mjs && node test/cf-worker-test.mjs && node test/server-test.mjs && node test/cli-test.mjs"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^5.20261123.1",
