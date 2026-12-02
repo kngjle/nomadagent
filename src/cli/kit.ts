@@ -131,6 +131,16 @@ export function capture(
 const STAGES = new Set<string>();
 
 /**
+ * A temporary directory this run removes however it ends. `stage` builds its
+ * deploy folders in one; `--ext` writes its generated entry and bundle in one.
+ */
+export function temporaryDir(prefix = "ownagent-"): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	STAGES.add(dir);
+	return dir;
+}
+
+/**
  * A throwaway working directory holding only what one deploy uploads. A
  * package installed through `npx` sits inside someone's `node_modules`, so
  * every command that writes (`wrangler` leaves `.wrangler`, `gcloud` reads a
@@ -143,8 +153,7 @@ export function stage(
 	extra: Record<string, string> = {},
 	prefix = "ownagent-"
 ): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
-	STAGES.add(dir);
+	const dir = temporaryDir(prefix);
 	for (const entry of files) {
 		const from = resolve(packageRoot, entry);
 		if (existsSync(from)) cpSync(from, resolve(dir, entry), { recursive: true });
@@ -310,6 +319,20 @@ export function tokenText(
 	return { token: "", generated: false };
 }
 
+/**
+ * `--ext`, repeatable: each value names a pi-durable extension — a package
+ * (`@scope/ext`, `ext`) or a path to a module (`./my-ext.ts`). The values are
+ * kept as given; a target resolves and bundles them.
+ */
+export function extensionSpecs(values: Values): string[] {
+	const given = values.ext;
+	if (given === undefined) return [];
+	return (Array.isArray(given) ? given : [given]).map((value) => {
+		if (typeof value !== "string" || value.trim() === "") fail("--ext needs a package or a path.");
+		return value.trim();
+	});
+}
+
 /** `--model`, checked against what the target can run. */
 export function modelText(
 	values: Values,
@@ -372,6 +395,7 @@ export interface TargetContext {
 	findBinary: typeof findBinary;
 	promptText: typeof promptText;
 	tokenText: typeof tokenText;
+	extensionSpecs: typeof extensionSpecs;
 	modelText: typeof modelText;
 	portOf: typeof portOf;
 	textOf: typeof textOf;

@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { WORKERS_AI_MODELS } from "../../agent/models.ts";
+import { bundleExtensions } from "../lib/extensions.ts";
 import {
 	fail,
 	randomToken,
@@ -87,11 +88,40 @@ function hint(output: string): void {
 }
 
 /** Everything both `create` and `upgrade` need staged for wrangler. */
-async function prepare(ctx: TargetContext): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf> }> {
-	await ctx.ensureBundle(ctx.packageRoot, "cf-worker.mjs");
-	const dir = ctx.stage(ctx.packageRoot, ["dist/cf-worker.mjs"], { "wrangler.jsonc": wranglerConfig(ctx.name) });
+async function prepare(
+	ctx: TargetContext
+): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf>; extensions: readonly string[] }> {
+	const extensions = ctx.extensionSpecs(ctx.values);
+	const wrangler = wranglerOf(ctx);
+	// `--ext`: one bundle carrying the extensions replaces the prebuilt Worker.
+	// A dry run plans only, so it stages the config without building anything.
+	if (extensions.length > 0 && !ctx.dryRun) {
+		console.log(
+			`\nBundling ${extensions.length} extension${extensions.length === 1 ? "" : "s"} into dist/cf-worker.mjs: ${extensions.join(", ")}`
+		);
+		const bundle = await bundleExtensions({
+			packageRoot: ctx.packageRoot,
+			specs: extensions,
+			target: "cf-worker",
+			cwd: ctx.cwd
+		});
+		const dir = ctx.stage(ctx.packageRoot, [], {
+			"wrangler.jsonc": wranglerConfig(ctx.name),
+			"dist/cf-worker.mjs": readFileSync(bundle, "utf8")
+		});
+		return { dir, wrangler, extensions };
+	}
+	if (extensions.length === 0) await ctx.ensureBundle(ctx.packageRoot, "cf-worker.mjs");
+	const dir = ctx.stage(ctx.packageRoot, extensions.length === 0 ? ["dist/cf-worker.mjs"] : [], {
+		"wrangler.jsonc": wranglerConfig(ctx.name)
+	});
 	// wrangler reads `main` from this copy, so the staged bundle keeps its path (`dist/cf-worker.mjs`).
-	return { dir, wrangler: wranglerOf(ctx) };
+	return { dir, wrangler, extensions };
+}
+
+/** The `Extensions:` line of a deploy or upgrade plan. */
+function extensionLine(specs: readonly string[]): string {
+	return specs.length === 0 ? "none" : `${specs.join(", ")} (bundled into dist/cf-worker.mjs)`;
 }
 
 /** The `.workers.dev` URL wrangler printed, or the shape one would have. */
@@ -157,7 +187,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	const model = ctx.modelText(ctx.values, MODELS);
 	const prompt = ctx.promptText(ctx.values);
 	const { token, generated } = ctx.tokenText(ctx.values);
-	const { dir, wrangler } = await prepare(ctx);
+	const { dir, wrangler, extensions } = await prepare(ctx);
 
 	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
 	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
@@ -168,6 +198,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Worker: ${ctx.name}`);
 	console.log(`  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)`);
 	console.log(`  - Default model: ${model ?? `${MODELS[0]} (runtime default)`}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
@@ -223,7 +254,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 
 async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const model = ctx.modelText(ctx.values, MODELS);
-	const { dir, wrangler } = await prepare(ctx);
+	const { dir, wrangler, extensions } = await prepare(ctx);
 
 	// Secrets stay on the Worker: they are not part of a deploy and are not touched here.
 	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
@@ -236,6 +267,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	console.log("  - Kept: conversations and memory in the Durable Object SQLite, AUTH_TOKEN, system prompt");
 	console.log("  - Replaced: the Worker code (dist/cf-worker.mjs)");
 	console.log(`  - Default model: ${model ?? "unchanged (new sessions use the runtime default)"}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)} (a later upgrade without --ext removes them)`);
 	console.log("\nCommands to run");
 	console.log(`  ${shown}`);
 

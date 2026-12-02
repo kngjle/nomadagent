@@ -10,10 +10,11 @@
  * `--max-instances=1` is not a cost choice: pi keeps one process writing a
  * storage at a time, so the agent runs as one instance.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
+import { bundleExtensions } from "../lib/extensions.ts";
 import {
 	fail,
 	type ListedAgent,
@@ -108,6 +109,11 @@ function plannedSteps(input: { name: string; project: string; region: string; da
 		`gcloud run deploy ${input.name} --source . --region=${input.region}${flag} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi --env-vars-file=<temp file>`,
 		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)`
 	];
+}
+
+/** The `Extensions:` line of a deploy or upgrade plan. */
+function extensionLine(specs: readonly string[]): string {
+	return specs.length === 0 ? "none" : `${specs.join(", ")} (bundled into dist/node-server.mjs)`;
 }
 
 /**
@@ -255,9 +261,23 @@ async function runDeploy(
 	}
 ): Promise<string> {
 	await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
-	const dir = ctx.stage(ctx.packageRoot, ["dist/node-server.mjs", "Dockerfile", ".dockerignore"], {
-		".gcloudignore": GCLOUDIGNORE
-	});
+	const extensions = ctx.extensionSpecs(ctx.values);
+	// `--ext`: a bundle carrying the extensions replaces the prebuilt server in
+	// the build context, so the image needs nothing else.
+	const server =
+		extensions.length === 0
+			? null
+			: await bundleExtensions({
+					packageRoot: ctx.packageRoot,
+					specs: extensions,
+					target: "node-server",
+					cwd: ctx.cwd
+				});
+	const files = server === null ? ["dist/node-server.mjs", "Dockerfile", ".dockerignore"] : ["Dockerfile", ".dockerignore"];
+	const dir = ctx.stage(ctx.packageRoot, files, {
+		".gcloudignore": GCLOUDIGNORE,
+			...(server === null ? {} : { "dist/node-server.mjs": readFileSync(server, "utf8") })
+		});
 	const args = [
 		"run",
 		"deploy",
@@ -327,6 +347,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	const { token, generated } = ctx.tokenText(ctx.values);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
 	const database = databaseOf(ctx);
+	const extensions = ctx.extensionSpecs(ctx.values);
 	await ensureGcloud(ctx);
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
@@ -344,6 +365,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · wait until READY)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
 	console.log(`  - Default model: ${model}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
@@ -406,6 +428,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const model = ctx.modelText(ctx.values, MODELS);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
 	const database = databaseIdFor(ctx.name);
+	const extensions = ctx.extensionSpecs(ctx.values);
 	if (databaseIdError(database) !== null) databaseOf(ctx);
 	await ensureGcloud(ctx);
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
@@ -418,6 +441,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Kept: conversations and memory in Firestore database ${database}, the service's environment (AUTH_TOKEN, Gemini key, prompt)`);
 	console.log("  - Replaced: the container image (dist/node-server.mjs)");
 	console.log(`  - Default model: ${model ?? "unchanged"}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)} (a later upgrade without --ext removes them)`);
 	console.log("\nCommands to run");
 	console.log(
 		`  gcloud run deploy ${ctx.name} --source . --region=${region} --project=${shownProject} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi`

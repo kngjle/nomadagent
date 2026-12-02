@@ -47,14 +47,15 @@ await Promise.all([
 		external: REMOTE,
 		banner: { js: NODE_REQUIRE_BANNER }
 	}),
-	// CLI: Node 내장 모듈만 쓴다.
+	// CLI: Node 내장 모듈만 쓴다. `--ext` 일 때만 esbuild 를 동적으로 import 하므로
+	// 번들에 넣지 않고, 설치본의 dependencies 로 둔다(배포 시점에 확장을 묶는 데 쓴다).
 	build({
 		...common,
 		entryPoints: ["src/cli/index.ts"],
 		outfile: "dist/cli.mjs",
 		platform: "node",
 		target: "node22",
-		external: REMOTE,
+		external: ["esbuild", ...REMOTE],
 		banner: { js: NODE_REQUIRE_BANNER }
 	})
 ]);

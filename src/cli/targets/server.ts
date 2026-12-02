@@ -15,6 +15,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
+import { bundleExtensions } from "../lib/extensions.ts";
 import {
 	fail,
 	type SourceFound,
@@ -216,6 +217,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	const model = ctx.modelText(ctx.values, MODELS) ?? MODELS[0];
 	const prompt = ctx.promptText(ctx.values);
 	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
+	const extensions = ctx.extensionSpecs(ctx.values);
 
 	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
 	console.log("  - Target: server (Node + SQLite)");
@@ -223,6 +225,11 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
 	console.log(`  - Default model: ${model}`);
+	console.log(
+		`  - Extensions: ${
+			extensions.length === 0 ? "none" : `${extensions.join(", ")} (bundled into node-server.mjs)`
+		}`
+	);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
@@ -268,7 +275,15 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		console.log("\nNote: deploying without AUTH_TOKEN — anyone who can reach the port can use it. Lock it with `--token` or `--generate-token`.");
 	}
 
-	const bundle = await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
+	const bundle =
+		extensions.length === 0
+			? await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs")
+			: await bundleExtensions({
+					packageRoot: ctx.packageRoot,
+					specs: extensions,
+					target: "node-server",
+					cwd: ctx.cwd
+				});
 	const env = envText({ port, geminiKey: ctx.geminiKey, token: given.token, model, prompt, name: ctx.name });
 	if (host === "") writeLocal(ctx, dir, env, bundle);
 	else await writeRemote(ctx, host, dir, env, bundle);
