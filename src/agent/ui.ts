@@ -860,15 +860,23 @@ function renderThreads(){
     empty.textContent="No conversations yet.";threadList.appendChild(empty);
     return;
   }
-  threads.slice().sort(function(a,b){return Number(b.id)-Number(a.id)}).forEach(function(info){
+  /* /threads is oldest first and names a conversation by the thread id a run
+     was made on — a UUID from this page, not a number to sort. So the newest
+     conversation is the last one there, and the first one here. */
+  threads.slice().reverse().forEach(function(info){
     var item=document.createElement("button");item.type="button";item.className="thread-item";
     if(info.id===threadId)item.classList.add("active");
     var label=document.createElement("span");label.className="t-label";
     var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
-    label.textContent=title||("Conversation #"+info.id);
-    var meta=document.createElement("span");meta.className="t-meta";
-    meta.textContent="#"+info.id+(info.busy?" \\u00b7 busy":"");
-    item.appendChild(label);item.appendChild(meta);
+    label.textContent=title||"New conversation";
+    item.appendChild(label);
+    /* The sidebar names a conversation by its last answer, never by its id. The
+       only second line it ever shows is that the run is still going. */
+    if(info.busy){
+      var meta=document.createElement("span");meta.className="t-meta";
+      meta.textContent="running";
+      item.appendChild(meta);
+    }
     item.addEventListener("click",function(){open(info.id)});
     threadList.appendChild(item);
   });
@@ -887,10 +895,11 @@ function loadThreads(){
   }).catch(function(){});
 }
 /* Pick an existing conversation: its whole transcript comes from
-   GET /threads/:id, its pi session id becomes the threadId so the next run
-   continues it, and the state it carries is the one the next run merges into.
-   A reply for a thread the page has left (another was picked, or New chat) is
-   dropped, so a slow fetch cannot draw into the wrong conversation. */
+   GET /threads/:id, the thread id /threads listed becomes this page's
+   threadId so the next run continues it, and the state it carries is the one
+   the next run merges into. A reply for a thread the page has left (another
+   was picked, or New chat) is dropped, so a slow fetch cannot draw into the
+   wrong conversation. */
 function loadHistory(id){
   return fetch("/threads/"+encodeURIComponent(id),{headers:headers()}).then(function(r){
     if(r.status===401){
