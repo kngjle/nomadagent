@@ -33,7 +33,7 @@
 //    list 가 쓰는 gcloudProblem 도 같은 경로를 조용히 찾아 쓴다.
 //  - gcloud: 프로젝트 목록이 비면 어떤 계정으로 조회했는지와 gcloud auth login·projects create 를 안내한다.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -44,7 +44,7 @@ import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
 import { FIRESTORE_INDEXES, ensureIndexes } from "../src/cli/lib/firestore-admin.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
+import { capture, cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
 import { DATABASE_PREFIX, MAX_AGENT_NAME, databaseIdError, databaseIdFor } from "../src/cli/lib/firestore-admin.ts";
 
@@ -496,8 +496,8 @@ function locateCtx(name, values, answerCapture) {
 				ran.push({ command, args, shown, input });
 				return { code: 0, output: "" };
 			},
-			capture: async (command, args, shown) => {
-				captured.push({ command, args, shown });
+			capture: async (command, args, shown, cwd, log) => {
+				captured.push({ command, args, shown, cwd, log });
 				return answerCapture(command, args, shown);
 			},
 			fail: (message) => {
@@ -654,6 +654,38 @@ check(
 	JSON.stringify(urlApi.calls.map((entry) => entry.url))
 );
 check("주소만 찾을 때는 Worker 의 settings 를 읽지 않는다", !urlApi.calls.some((entry) => entry.url.includes("/settings")), JSON.stringify(urlApi.calls.map((entry) => entry.url)));
+check(
+	"cf 의 인증 조회(auth token·whoami)는 log=false 로 조용히 부른다",
+	cfUrlSource.captured.length > 0 && cfUrlSource.captured.every((entry) => entry.log === false),
+	JSON.stringify(cfUrlSource.captured.map((entry) => ({ args: entry.args, log: entry.log })))
+);
+
+// 인증 조회는 화면에도 남지 않는다: 진짜 capture() 로 가짜 wrangler 를 불러 stdout 을 본다.
+const quietDir = join(cfHome, "quiet");
+mkdirSync(quietDir, { recursive: true });
+const quietWrangler = join(quietDir, "wrangler");
+const quietCalls = join(quietDir, "calls.log");
+writeFileSync(
+	quietWrangler,
+	`#!/bin/sh\necho "$@" >> "${quietCalls}"\ncase "$*" in\n  *"auth token"*) echo '{"type":"oauth","token":"cf-token"}' ;;\n  *whoami*) echo '{"accounts":[{"id":"acc1","name":"Me"}]}' ;;\n  *) echo "" ;;\nesac\n`
+);
+chmodSync(quietWrangler, 0o755);
+const cfQuietCtx = locateCtx("cfbot", {}, () => ({ code: 1, output: "" }));
+cfQuietCtx.ctx.capture = (...args) => capture(...args);
+cfQuietCtx.ctx.findBinary = (_dir, binary) => (binary === "wrangler" ? quietWrangler : null);
+const quietApi = cfApi({ bindings: [] });
+globalThis.fetch = quietApi.fetch;
+const quiet = await withOutput(() => realCf.locate(cfQuietCtx.ctx, { token: false }));
+globalThis.fetch = realFetchForCf;
+const quietAsked = existsSync(quietCalls) ? readFileSync(quietCalls, "utf8").trim().split("\n") : [];
+check(
+	"cf 의 인증 조회는 진짜 실행에서도 $ wrangler auth token·whoami 줄을 찍지 않는다",
+	quietAsked.some((line) => line.includes("auth token")) &&
+		quietAsked.some((line) => line.includes("whoami")) &&
+		!quiet.lines.some((line) => line.includes("auth token") || line.includes("whoami")),
+	`asked=${JSON.stringify(quietAsked)} printed=${JSON.stringify(quiet.lines)}`
+);
+check("cf 는 인증 조회를 조용히 해도 주소를 찾는다", quiet.result.url === "https://cfbot.gjc.workers.dev", JSON.stringify(quiet.result));
 
 // 토큰은 Worker 의 vars 에서 읽는다: 원본은 자기 토큰을 그대로 지킨다.
 const cfTokenSource = locateCtx("cfbot", {}, wranglerTells());
@@ -759,8 +791,10 @@ rmSync(locateRoot, { recursive: true, force: true });
 /** One cf target context: records the commands, answers wrangler, never touches a platform. */
 function cfCtx(name, values, capture = wranglerTells(), dryRun = false) {
 	const runs = [];
+	const captured = [];
 	return {
 		runs,
+		captured,
 		ctx: {
 			name,
 			values,
@@ -772,7 +806,10 @@ function cfCtx(name, values, capture = wranglerTells(), dryRun = false) {
 				runs.push({ command, args, shown, input, dir });
 				return { code: 0, output: "" };
 			},
-			capture: async (command, args, shown) => capture(command, args, shown),
+			capture: async (command, args, shown, cwd, log) => {
+				captured.push({ command, args, shown, cwd, log });
+				return capture(command, args, shown);
+			},
 			fail: (message) => {
 				throw new Error(message);
 			},
@@ -872,6 +909,13 @@ check(
 	JSON.stringify(upgradeVars)
 );
 check("cf upgrade: 바꿀 것이 없으면 deploy 만 부른다 (secret 명령 없음)", upgradeRun.runs.every((entry) => entry.args.includes("deploy")), JSON.stringify(upgradeRun.runs.map((entry) => entry.args)));
+check(
+	"cf upgrade 의 인증 조회(auth token·whoami)도 log=false 로 조용히 부른다",
+	upgradeRun.captured.some((entry) => entry.args.includes("auth")) &&
+		upgradeRun.captured.some((entry) => entry.args.includes("whoami")) &&
+		upgradeRun.captured.every((entry) => entry.log === false),
+	JSON.stringify(upgradeRun.captured.map((entry) => ({ args: entry.args, log: entry.log })))
+);
 check("cf upgrade: secret·삭제 API 를 부르지 않는다", upgradeApi.calls.every((entry) => entry.method === "GET"), JSON.stringify(upgradeApi.calls.map((entry) => entry.method)));
 
 const modelRun = cfCtx("stagetest", { model: "@cf/new-model" }, wranglerTells());

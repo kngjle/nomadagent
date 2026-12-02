@@ -434,7 +434,9 @@ async function authHeaders(
 	const shown = await ctx.capture(
 		wrangler.command,
 		[...wrangler.prefix, "auth", "token", "--json"],
-		`${wrangler.shown} auth token --json`
+		`${wrangler.shown} auth token --json`,
+		undefined,
+		false
 	);
 	if (shown.code === 0) {
 		const auth = jsonOf(shown.output) as { token?: unknown; key?: unknown; email?: unknown } | undefined;
@@ -482,7 +484,9 @@ async function accountIdOf(
 	const shown = await ctx.capture(
 		wrangler.command,
 		[...wrangler.prefix, "whoami", "--json"],
-		`${wrangler.shown} whoami --json`
+		`${wrangler.shown} whoami --json`,
+		undefined,
+		false
 	);
 	if (shown.code === 0) {
 		const info = jsonOf(shown.output) as { accounts?: { id?: unknown }[] } | undefined;
