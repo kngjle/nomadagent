@@ -3,12 +3,22 @@
 //   node test/cli-test.mjs
 //  - 인자 파싱: --이름 값 · --이름=값 · 불리언 · 위치 인자 · 모르는 옵션.
 //  - create/upgrade/delete 가 고른 타깃의 그 명령을 부르고, AUTH_TOKEN 을 만들어 넘긴다.
-//  - move 가 원본 /_export → 대상 create(새 토큰 발급) → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - move 가 원본 /_export → 대상 create(새 토큰 발급) → /health 준비 대기 → /_import → 확인 → 원본 delete 순서로 움직인다.
+//  - move 는 새로 만든 대상의 /health 가 답할 때까지 기다린 뒤에 /_import 하고, 그래도 404/503·연결 실패가 오면
+//    잠깐 재시도한다. 끝내 답하지 않으면 /_import 없이 실패하고, 만든 대상은 지울 수 있게 주소·토큰을 남긴다.
 //  - move 는 --url 을 받지 않는다: 주소는 언제나 원본 타깃이 찾고, --token 은 원본 토큰이다.
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
+//  - server 는 --port 로 준 포트가 이미 쓰이면 파일을 쓰기 전에 멈추고, --port 가 없으면 기본
+//    포트부터 20개를 보고 첫 빈 포트를 쓰며(다 차 있으면 그 범위를 알려 주고 멈춘다), 시작 직후
+//    방금 띄운 pid 가 죽었으면 다른 프로세스가 /health 에 답해도 배포 성공으로 넘기지 않는다.
 //  - gcp create 는 Cloud Run API 가 꺼져 있어 describe 가 실패해도 멈추지 않고 API 활성화·배포로 넘어간다.
+//  - gcp create 는 Firestore 인덱스 만들기를 먼저 요청만 하고(READY 를 기다리지 않고),
+//    그 사이에 `gcloud run deploy` 를 돌린 뒤, 배포가 끝난 다음에 남은 인덱스가 READY 인지 확인한다.
+//  - ensureIndexes 의 waitForReady 는 이미 있는데 아직 READY 가 아닌 인덱스를 "있음"으로 넘기지 않고 기다린다.
+//  - gcp delete 는 cf·server 처럼 한 번의 확인으로 서비스와 전용 Firestore DB(agent-<name>)를 함께 지운다
+//    (--delete-data 는 없다). (default) 와 다른 에이전트의 DB 는 건드리지 않는다.
 //  - gcp 존재 확인이 정말 알 수 없는 오류로 실패하면 gcloud 가 한 말을 함께 보여 준다.
 //  - cf 타깃의 스테이징: 놓인 번들 경로와 wrangler.jsonc 의 "main"·deploy 인자가 서로 맞는다.
 //  - list 가 타깃마다 지금 있는 에이전트를 스스로 조회한다: server 는 agents/<이름>/agent.env 와 pid,
@@ -21,6 +31,7 @@
 //  - gcloud: 프로젝트 목록이 비면 어떤 계정으로 조회했는지와 gcloud auth login·projects create 를 안내한다.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -28,9 +39,11 @@ import { fileURLToPath } from "node:url";
 import { HttpStatusError, parse, runCli, usage } from "../src/cli/index.ts";
 import { cf as realCf } from "../src/cli/targets/cf.ts";
 import { gcp as realGcp } from "../src/cli/targets/gcp.ts";
+import { FIRESTORE_INDEXES, ensureIndexes } from "../src/cli/lib/firestore-admin.ts";
 import { server as realServer } from "../src/cli/targets/server.ts";
-import { cleanStages, ensureBundle, runInteractive, stage } from "../src/cli/kit.ts";
+import { cleanStages, ensureBundle, modelText, portOf, promptText, runInteractive, stage, textOf, tokenText } from "../src/cli/kit.ts";
 import { ensureGcloud, ensureGcloudAuth, gcloudProblem, resolveProject, sdkBin } from "../src/cli/lib/gcloud.ts";
+import { DATABASE_PREFIX, MAX_AGENT_NAME, databaseIdError, databaseIdFor } from "../src/cli/lib/firestore-admin.ts";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -62,6 +75,16 @@ check("도움말에 dev 명령이 없다", !help.includes("ownagent dev"));
 check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
 check("도움말이 영어다", ["Usage", "Targets (--target)", "Common options", "Target options", "Delete"].every((word) => help.includes(word)), help.split("\n")[0]);
 check("도움말에 --url 옵션이 없다", !help.includes("--url"), help.split("\n").filter((line) => line.includes("--url")).join(" | "));
+check(
+	"도움말에 --delete-data 옵션이 없다 (delete 는 데이터까지 지운다)",
+	!help.includes("--delete-data") && help.includes("--yes"),
+	help.split("\n").filter((line) => line.includes("--delete-data") || line.includes("--yes")).join(" | ")
+);
+check(
+	"README 에 --delete-data 가 남아 있지 않다",
+	!readFileSync(join(packageRoot, "README.md"), "utf8").includes("--delete-data"),
+	readFileSync(join(packageRoot, "README.md"), "utf8").split("\n").filter((line) => line.includes("--delete-data")).join(" | ")
+);
 check("모르는 옵션 오류가 영어다", parse(["-x"]).error === "Unknown option: -x", String(parse(["-x"]).error));
 
 // ── 가짜 타깃 ───────────────────────────────────────────────────────────
@@ -184,8 +207,8 @@ const moved = await runCli(
 	{ targets: [sourceTarget("cf", calls, timeline), gcp, server], move: moveTransport }
 );
 check(
-	"move 순서: 원본 조회(주소) → export → deploy → import → 확인 → 원본 정리",
-	JSON.stringify(timeline) === JSON.stringify(["locate:cf", "export", "deploy:gcp", "import", "health", "threads", "destroy:cf"]),
+	"move 순서: 원본 조회(주소) → export → deploy → /health 준비 확인 → import → 확인 → 원본 정리",
+	JSON.stringify(timeline) === JSON.stringify(["locate:cf", "export", "deploy:gcp", "health", "import", "health", "threads", "destroy:cf"]),
 	timeline.join(" → ")
 );
 check(
@@ -434,6 +457,144 @@ const strictError = await errorOf(() =>
 	})
 );
 check("직접 준 토큰의 401 은 재시도하지 않는다", strictAttempts === 1 && strictError !== null, `${strictAttempts}`);
+
+// ── move: 새로 만든 대상이 준비될 때까지 기다린다 ─────────────────────────
+// `create` 직후의 대상(특히 새 Cloudflare Worker)은 엣지에 퍼지는 데 몇 초가 걸리고,
+// 그동안 `/_import` 는 404 를 준다. `/health` 가 답한 뒤에만 가져오고, 그래도 404/503
+// 또는 연결 실패가 오면 잠깐 더 재시도한다. 끝내 답하지 않으면 원본은 두고 실패한다.
+/** A transport whose `/health` and `/_import` answers are a list, with the order it was called in. */
+function waitTransport(healthAnswers, importAnswers = []) {
+	const order = [];
+	let healthCalls = 0;
+	let importCalls = 0;
+	return {
+		order,
+		get healthCalls() {
+			return healthCalls;
+		},
+		get importCalls() {
+			return importCalls;
+		},
+		async export() {
+			order.push("export");
+			return snapshot;
+		},
+		async health() {
+			healthCalls += 1;
+			order.push("health");
+			return healthAnswers[Math.min(healthCalls - 1, healthAnswers.length - 1)];
+		},
+		async import() {
+			importCalls += 1;
+			order.push("import");
+			const refuse = importAnswers[importCalls - 1];
+			if (refuse !== undefined) throw refuse;
+			return { conversations: 1, entries: 0, tasks: 0, submissions: 0, documents: 0, threads: 0, mcp: 0, skipped: 0 };
+		},
+		async threads() {
+			order.push("threads");
+			return 1;
+		}
+	};
+}
+
+const slowStart = waitTransport([false, false, true]);
+const { result: slowRun, lines: slowLines } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+		targets: [sourceTarget("cf", []), fakeTarget("gcp", [], null, {})],
+		move: slowStart,
+		moveReady: { attempts: 5, delayMs: 0 },
+		moveImportRetry: { attempts: 3, delayMs: 0 }
+	})
+);
+check(
+	"대상의 /health 가 답할 때까지 세 번 확인한 뒤에 /_import 한다",
+	slowStart.healthCalls === 4 &&
+		slowStart.importCalls === 1 &&
+		slowStart.order.join(" ") === "export health health health import health threads",
+	JSON.stringify({ healthCalls: slowStart.healthCalls, importCalls: slowStart.importCalls, order: slowStart.order })
+);
+check("끝내 답하면 이사는 끝난다", slowRun.code === 0, `${slowRun.code} ${slowLines.join(" | ")}`);
+check(
+	"기다린 사실을 영어로 알린다",
+	slowLines.some((line) => line.includes("no answer yet (1/5)")) && slowLines.some((line) => line.includes("ready after 0s (3 checks)")),
+	slowLines.join(" | ")
+);
+
+const flakyImport = waitTransport(
+	[true],
+	[
+		new HttpStatusError("Destination /_import failed: HTTP 404", 404),
+		new TypeError("fetch failed"),
+		new HttpStatusError("Destination /_import failed: HTTP 503", 503)
+	]
+);
+const { result: flakyImportRun, lines: flakyImportLines } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+		targets: [sourceTarget("cf", []), fakeTarget("gcp", [], null, {})],
+		move: flakyImport,
+		moveReady: { attempts: 3, delayMs: 0 },
+		moveImportRetry: { attempts: 5, delayMs: 0 }
+	})
+);
+check(
+	"생성 직후의 /_import 404·연결 실패·503 은 재시도하고 성공한다",
+	flakyImport.importCalls === 4 && flakyImportRun.code === 0,
+	JSON.stringify({ importCalls: flakyImport.importCalls, code: flakyImportRun.code, lines: flakyImportLines })
+);
+check(
+	"재시도하는 이유를 영어로 알린다",
+	flakyImportLines.some((line) => line.includes("HTTP 404")) && flakyImportLines.some((line) => line.includes("a network error")),
+	flakyImportLines.join(" | ")
+);
+
+const refusedImport = waitTransport([true], [new HttpStatusError("Destination /_import failed: HTTP 401", 401)]);
+const { result: refusedImportRun } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+		targets: [sourceTarget("cf", []), fakeTarget("gcp", [], null, {})],
+		move: refusedImport,
+		moveReady: { attempts: 3, delayMs: 0 },
+		moveImportRetry: { attempts: 5, delayMs: 0 }
+	})
+);
+check("일시적이지 않은 401 은 재시도하지 않는다", refusedImport.importCalls === 1 && refusedImportRun.code === 1, `${refusedImport.importCalls} ${refusedImportRun.code}`);
+
+// 끝내 답하지 않는 대상: /_import 를 부르지 않고, 만든 대상과 지운 적 없는 원본, 새로 넣은 원본 토큰을 알린다.
+const deadCalls = [];
+const deadCf = fakeTarget("cf", deadCalls, null, {
+	locate: () => ({ url: "https://cf.test/mybot", token: "source-after-replace", replacedToken: true })
+});
+const deadDestination = waitTransport([false]);
+const { result: deadRun, lines: deadLines } = await withOutput(() =>
+	runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--yes"], {
+		targets: [deadCf, fakeTarget("gcp", deadCalls, null, {})],
+		move: deadDestination,
+		moveReady: { attempts: 3, delayMs: 0 },
+		moveImportRetry: { attempts: 3, delayMs: 0 }
+	})
+);
+check(
+	"대상이 끝내 답하지 않으면 /_import 없이 실패한다",
+	deadRun.code === 1 && deadDestination.healthCalls === 3 && deadDestination.importCalls === 0 && !deadDestination.order.includes("threads"),
+	JSON.stringify({ code: deadRun.code, healthCalls: deadDestination.healthCalls, importCalls: deadDestination.importCalls, order: deadDestination.order })
+);
+check(
+	"실패해도 원본은 지우지 않고 그대로 둔다",
+	deadCalls.map((entry) => entry.kind).join(",") === "locate,deploy",
+	JSON.stringify(deadCalls.map((entry) => entry.kind))
+);
+check(
+	"만든 대상의 주소·토큰을 남겨 지울 수 있게 한다",
+	deadLines.some((line) => line.includes("did not answer /health")) &&
+		deadLines.some((line) => line.includes("https://gcp.test/mybot")) &&
+		deadLines.some((line) => line.includes("ownagent delete mybot --target gcp")),
+	deadLines.join(" | ")
+);
+check(
+	"새로 넣은 원본 토큰을 잊지 않고 알린다",
+	deadLines.some((line) => line.includes("source-after-replace")),
+	deadLines.join(" | ")
+);
 
 // 비대화형에서 --from/--to 가 없으면 사용법 에러이고, 같은 타깃끼리는 옮길 수 없다 (자식 프로세스로 확인).
 const cliEntry = fileURLToPath(new URL("../src/cli/index.ts", import.meta.url));
@@ -744,6 +905,8 @@ check(
 // server: upgrade 는 그대로 진행하되 기존 AUTH_TOKEN 을 지킨다.
 const realFetch = globalThis.fetch;
 globalThis.fetch = async () => ({ ok: true });
+// startCommand 가 하는 일처럼 pid 를 적어 둔다: 방금 띄운 프로세스가 살아 있어야 성공이다.
+writeFileSync(join(dupDir, "pid"), `${process.pid}\n`);
 const allowedServer = recordingCtx("dupbot", { dir: dupRoot }, () => ({ code: 0, output: "" }));
 const upgradeError = await errorOf(() => realServer.upgrade(allowedServer.ctx));
 globalThis.fetch = realFetch;
@@ -756,6 +919,321 @@ check(
 	JSON.stringify(allowedServer.ran.map((entry) => entry.command))
 );
 rmSync(dupRoot, { recursive: true, force: true });
+
+// ── server upgrade 는 기존 agent.env 을 그대로 둔다 (회귀) ────────────
+// upgrade 가 agent.env 를 이번 실행의 기본값(PORT 8787·첫 모델·빈 키)으로 다시 쓰면,
+// 옵션 없이 코드만 올린 것만으로 실행 중이던 에이전트의 포트·모델·프롬프트가 바뀌고
+// GEMINI_API_KEY 가 지워져 답을 못 하게 된다. CLI 로 명시한 항목만 새 값이 되어야 한다.
+const keepRoot = mkdtempSync(join(tmpdir(), "ownagent-upgrade-"));
+const keepDir = join(keepRoot, "agents", "keepbot");
+mkdirSync(keepDir, { recursive: true });
+const keepEnvPath = join(keepDir, "agent.env");
+const keepPrompt = "You are careful.\nKeep answers short.";
+const keepEnv = [
+	"STORAGE=sqlite",
+	"HOST=0.0.0.0",
+	"PORT=9123",
+	"AGENT_NAME=keepbot",
+	"DEFAULT_MODEL=gemini-2.5-flash",
+	"DATA_DIR=./data",
+	"GEMINI_API_KEY='keep-gemini-key'",
+	"AUTH_TOKEN='keep-token-1234'",
+	`SYSTEM_PROMPT='${keepPrompt}'`
+].join("\n");
+writeFileSync(keepEnvPath, `${keepEnv}\n`);
+
+/** A context for the real server target: the kit's own option parsers, and no real platform. */
+function upgradeCtx(name, values) {
+	return {
+		name,
+		values,
+		dryRun: values["dry-run"] === true,
+		cwd: packageRoot,
+		packageRoot,
+		geminiKey: typeof values["gemini-key"] === "string" ? values["gemini-key"] : "",
+		// startCommand 가 하는 일처럼 pid 를 적어 둔다: 방금 띄운 프로세스가 살아 있어야
+		// 시작 확인이 성공한다(다른 프로세스의 /health 에 속지 않기 위한 검사).
+		run: async () => {
+			const started = join(values.dir, "agents", name);
+			mkdirSync(started, { recursive: true });
+			writeFileSync(join(started, "pid"), `${process.pid}\n`);
+			return { code: 0, output: "" };
+		},
+		capture: async () => ({ code: 1, output: "" }),
+		fail: (message) => {
+			throw new Error(message);
+		},
+		askText: async () => "",
+		confirm: async () => true,
+		confirmNo: async () => false,
+		approveDestroy: async () => false,
+		findBinary: () => null,
+		promptText,
+		tokenText,
+		modelText,
+		portOf,
+		textOf,
+		stage,
+		ensureBundle
+	};
+}
+
+/** Run the real upgrade with `GET /health` answering, and collect what it printed. */
+async function upgradeKeeping(name, values) {
+	globalThis.fetch = async () => ({ ok: true });
+	try {
+		return await withLogs(() => realServer.upgrade(upgradeCtx(name, values)));
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+}
+
+const keptLogs = await upgradeKeeping("keepbot", { dir: keepRoot });
+const keptEnv = readFileSync(keepEnvPath, "utf8");
+check("server upgrade 는 옵션이 없으면 PORT 를 지킨다 (8787 로 되돌리지 않는다)", keptEnv.includes("PORT=9123\n"), keptEnv);
+check("server upgrade 는 옵션이 없으면 DEFAULT_MODEL 을 지킨다", keptEnv.includes("DEFAULT_MODEL=gemini-2.5-flash\n"), keptEnv);
+check("server upgrade 는 옵션이 없으면 GEMINI_API_KEY 를 지킨다", keptEnv.includes("GEMINI_API_KEY='keep-gemini-key'"), keptEnv);
+check("server upgrade 는 옵션이 없으면 AUTH_TOKEN 을 지킨다", keptEnv.includes("AUTH_TOKEN='keep-token-1234'"), keptEnv);
+check(
+	"server upgrade 는 옵션이 없으면 여러 줄 SYSTEM_PROMPT 를 지킨다",
+	keptEnv.includes(`SYSTEM_PROMPT='${keepPrompt}'`),
+	keptEnv
+);
+check(
+	"Upgrade plan 이 지킨 값을 kept 로 보여준다",
+	["Port: 9123 (kept)", "Default model: gemini-2.5-flash (kept)", "Gemini key: kept", "Auth token: kept (…1234)"].every((line) =>
+		keptLogs.some((text) => text.includes(line))
+	),
+	keptLogs.filter((text) => text.startsWith("  - ")).join(" | ")
+);
+
+const modelLogs = await upgradeKeeping("keepbot", { dir: keepRoot, model: "gemini-2.5-flash-lite" });
+const modelEnv = readFileSync(keepEnvPath, "utf8");
+check(
+	"--model 만 주면 모델만 바뀐다",
+	modelEnv.includes("DEFAULT_MODEL=gemini-2.5-flash-lite\n") && !modelEnv.includes("DEFAULT_MODEL=gemini-2.5-flash\n"),
+	modelEnv
+);
+check(
+	"--model 만 줘도 PORT·키·토큰·프롬프트는 지킨다",
+	modelEnv.includes("PORT=9123\n") &&
+		modelEnv.includes("GEMINI_API_KEY='keep-gemini-key'") &&
+		modelEnv.includes("AUTH_TOKEN='keep-token-1234'") &&
+		modelEnv.includes(`SYSTEM_PROMPT='${keepPrompt}'`),
+	modelEnv
+);
+check(
+	"Upgrade plan 이 바뀐 모델만 updated 로 보여준다",
+	modelLogs.some((text) => text.includes("Default model: gemini-2.5-flash-lite (updated)")) &&
+		modelLogs.some((text) => text.includes("Gemini key: kept")) &&
+		modelLogs.some((text) => text.includes("Port: 9123 (kept)")),
+	modelLogs.filter((text) => text.startsWith("  - ")).join(" | ")
+);
+
+await upgradeKeeping("keepbot", { dir: keepRoot, port: "9999" });
+const portEnv = readFileSync(keepEnvPath, "utf8");
+check(
+	"--port 를 주면 포트만 바뀐다",
+	portEnv.includes("PORT=9999\n") && portEnv.includes("GEMINI_API_KEY='keep-gemini-key'") && portEnv.includes("AUTH_TOKEN='keep-token-1234'"),
+	portEnv
+);
+
+const ghostRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const ghostError = await errorOf(() => realServer.upgrade(upgradeCtx("ghostbot", { dir: ghostRoot })));
+check(
+	"server upgrade 는 agent.env 이 없으면 멈춘다",
+	ghostError !== null && ghostError.message.includes("No agent named ghostbot at"),
+	String(ghostError?.message)
+);
+check(
+	"server upgrade 안내가 create 명령이다",
+	ghostError !== null && ghostError.message.includes("ownagent create ghostbot --target server"),
+	String(ghostError?.message)
+);
+check("server upgrade 는 없는 에이전트에 아무것도 쓰지 않는다", !existsSync(join(ghostRoot, "agents", "ghostbot")));
+rmSync(keepRoot, { recursive: true, force: true });
+rmSync(ghostRoot, { recursive: true, force: true });
+
+// ── server: 포트 충돌을 파일을 쓰기 전에 막고, 시작 직후 죽은 프로세스를 성공으로 넘기지 않는다 (회귀) ──
+// 다른 프로세스가 /health 에 200 을 주는 포트로 새 에이전트를 띄우면, 새 프로세스는 EADDRINUSE 로
+// 죽었는데도 “/health 가 대답했다”는 이유로 배포가 성공한 것처럼 보였다(그 뒤 /_import 는 401).
+// 그래서 (1) create·move 목적지는 파일을 쓰기 전에 포트를 확인하고, (2) 시작 뒤에는 방금 띄운
+// pid 가 살아 있는지 본다.
+
+// (1) --port 로 지목한 포트가 이미 쓰이고 있으면 옆 포트로 넘어가지 않고 아무것도 쓰지 않는다.
+const busyHttp = createServer((_request, response) => {
+	response.writeHead(200, { "Content-Type": "application/json" });
+	response.end('{"ok":true}');
+});
+await new Promise((settle) => busyHttp.listen(0, "127.0.0.1", settle));
+const busyPort = busyHttp.address().port;
+const busyRoot = mkdtempSync(join(tmpdir(), "ownagent-busy-"));
+const busyCtx = recordingCtx("busybot", { dir: busyRoot, port: String(busyPort) }, () => ({ code: 1, output: "" }));
+busyCtx.ctx.portOf = () => busyPort;
+const busyError = await errorOf(() => realServer.deploy(busyCtx.ctx));
+await new Promise((settle) => busyHttp.close(settle));
+check(
+	"server create 는 --port 로 준 포트가 이미 쓰이면 멈춘다",
+	busyError !== null && busyError.message.includes(`Port ${busyPort} is already in use`) && busyError.message.includes("--port"),
+	String(busyError?.message)
+);
+check(
+	"--port 가 점유면 옆 포트로 넘어가지 않는다 (그 자리에서 멈춘다)",
+	busyError !== null && busyError.message.includes("Stop the other process or pass --port"),
+	String(busyError?.message)
+);
+check("포트 충돌이면 파일을 쓰지 않는다 (agent.env·data·디렉터리)", !existsSync(join(busyRoot, "agents")), join(busyRoot, "agents"));
+check("포트 충돌이면 프로세스를 띄우지 않는다", busyCtx.ran.length === 0, JSON.stringify(busyCtx.ran.map((entry) => entry.command)));
+rmSync(busyRoot, { recursive: true, force: true });
+
+// (2) 방금 띄운 pid 가 이미 죽었으면, 그 포트에서 대답하는 다른 프로세스의 /health 에 속지 않는다.
+const dead = spawnSync(process.execPath, ["-e", ""]);
+const crashRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const crashDir = join(crashRoot, "agents", "ghostbot");
+const crashCtx = recordingCtx("ghostbot", { dir: crashRoot }, () => ({ code: 1, output: "" }));
+crashCtx.ctx.portOf = () => 8787;
+crashCtx.ctx.run = async (command, args, shown) => {
+	// startCommand 가 하는 일: pid 를 적는다. 다만 그 프로세스는 곧바로 죽는다.
+	mkdirSync(crashDir, { recursive: true });
+	writeFileSync(join(crashDir, "pid"), `${dead.pid}\n`);
+	writeFileSync(join(crashDir, "ownagent.log"), "Error: listen EADDRINUSE: address already in use 0.0.0.0:8787\n");
+	crashCtx.ran.push({ command, args, shown });
+	return { code: 0, output: "" };
+};
+const crashFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ ok: true }); // 8787 에서 다른 프로세스가 /health 에 답한다
+const crashError = await errorOf(() => realServer.deploy(crashCtx.ctx));
+globalThis.fetch = crashFetch;
+check(
+	"server 는 시작 직후 죽은 프로세스를 배포 성공으로 넘기지 않는다",
+	crashError !== null && crashError.message.includes("not running"),
+	String(crashError?.message)
+);
+check(
+	"그 실패가 EADDRINUSE 와 --port 를 알려 준다",
+	crashError !== null && crashError.message.includes("EADDRINUSE") && crashError.message.includes("--port"),
+	String(crashError?.message)
+);
+check(
+	"그 실패가 ownagent.log 마지막 줄을 보여 준다",
+	crashError !== null && crashError.message.includes("listen EADDRINUSE: address already in use 0.0.0.0:8787"),
+	String(crashError?.message)
+);
+rmSync(crashRoot, { recursive: true, force: true });
+
+// (3) --host 면 SSH 로 그 머신의 LISTEN 소켓을 한 번 읽어 포트 점유를 판단한다.
+const ssListing = (ports) =>
+	["State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process", ...ports.map((port) => `LISTEN 0      511          0.0.0.0:${port}       0.0.0.0:*`)].join("\n");
+const remoteRoot = mkdtempSync(join(tmpdir(), "ownagent-remotebusy-"));
+let remoteProbe = null;
+const remoteCtx = recordingCtx("remotebot", { dir: remoteRoot, host: "me@box", port: "8787" }, (command, args, shown) => {
+	if (String(shown).includes("ss -ltn")) {
+		remoteProbe = args;
+		return { code: 0, output: ssListing([22, 8787]) }; // 그 머신은 8787 을 듣고 있다
+	}
+	return { code: 1, output: "" }; // agent.env·pid 는 없다
+});
+remoteCtx.ctx.portOf = () => 8787;
+const remoteError = await errorOf(() => realServer.deploy(remoteCtx.ctx));
+check(
+	"server --host 는 SSH 로 LISTEN 소켓을 한 번 읽어 포트 점유를 확인한다",
+	remoteProbe !== null && String(remoteProbe[1] ?? "").includes("ss -ltn"),
+	JSON.stringify(remoteProbe)
+);
+check(
+	"server --host 도 포트 충돌이면 파일을 쓰기 전에 멈춘다",
+	remoteError !== null && remoteError.message.includes("Port 8787 is already in use") && remoteCtx.ran.length === 0,
+	String(remoteError?.message)
+);
+rmSync(remoteRoot, { recursive: true, force: true });
+
+// (4) --port 를 주지 않으면 기본 포트부터 20개를 차례로 보고 첫 빈 포트를 쓴다.
+// 다른 에이전트가 기본 포트(8787)에 떠 있다고 새 create 가 멈추면 안 된다.
+const autoHttp = createServer((_request, response) => {
+	response.writeHead(200, { "Content-Type": "application/json" });
+	response.end('{"ok":true}');
+});
+await new Promise((settle) => autoHttp.listen(0, "127.0.0.1", settle));
+const autoBase = autoHttp.address().port; // 8787 이 명령줄에서 들어오는 자리
+const autoRoot = mkdtempSync(join(tmpdir(), "ownagent-autoport-"));
+const autoDir = join(autoRoot, "agents", "autobot");
+const autoCtx = recordingCtx("autobot", { dir: autoRoot }, () => ({ code: 1, output: "" }));
+autoCtx.ctx.portOf = () => autoBase;
+// startCommand 가 하는 일처럼 pid 를 적는다: 방금 띄운 프로세스가 살아 있어야 성공이다.
+autoCtx.ctx.run = async (command, args, shown) => {
+	mkdirSync(autoDir, { recursive: true });
+	writeFileSync(join(autoDir, "pid"), `${process.pid}\n`);
+	autoCtx.ran.push({ command, args, shown });
+	return { code: 0, output: "" };
+};
+const autoFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ ok: true });
+const autoLines = await withLogs(() => realServer.deploy(autoCtx.ctx));
+globalThis.fetch = autoFetch;
+await new Promise((settle) => autoHttp.close(settle));
+const autoEnv = existsSync(join(autoDir, "agent.env")) ? readFileSync(join(autoDir, "agent.env"), "utf8") : "";
+const autoPort = Number((/^PORT=(\d+)$/m.exec(autoEnv) ?? [])[1]);
+check(
+	"--port 없이 create 하면 점유된 기본 포트를 건너뛰고 다음 빈 포트를 쓴다",
+	autoPort > autoBase && autoPort <= autoBase + 19 && autoEnv.includes(`PORT=${autoPort}`),
+	`${autoBase} → ${autoPort} ${autoEnv}`
+);
+check(
+	"--port 없이 포트를 옮겼으면 계획에 그 사실과 고른 포트를 적는다",
+	autoLines.some((line) => line.includes(`${autoBase} is already in use`)) && autoLines.some((line) => line.includes(`:${autoPort}/`)),
+	JSON.stringify(autoLines.slice(0, 6))
+);
+check(
+	"--port 없이 옮긴 포트로 배포를 마친다",
+	autoPort > 0 && autoLines.some((line) => line.trim() === "Deployed: autobot"),
+	JSON.stringify(autoLines.slice(-5))
+);
+rmSync(autoRoot, { recursive: true, force: true });
+
+// (5) --port 없이 20개가 모두 차 있으면 더 가지 않고 그 범위를 알려 주며 멈춘다.
+// 연속한 20개 포트를 실제로 잡을 수 있는 구간을 찾아 점유한 뒤 create 를 부른다.
+async function occupyBlock(size) {
+	for (let base = 20000; base + size <= 40000; base += size) {
+		const servers = [];
+		try {
+			for (let step = 0; step < size; step++) {
+				const server = createServer(() => {});
+				await new Promise((settle, reject) => {
+					server.once("error", reject);
+					server.listen(base + step, "127.0.0.1", settle);
+				});
+				servers.push(server);
+			}
+			return { base, servers };
+		} catch {
+			for (const server of servers) server.close();
+		}
+	}
+	return null;
+}
+
+const block = await occupyBlock(20);
+check("시험용으로 연속한 20개 포트를 잡았다", block !== null, "빈 연속 구간을 찾지 못함");
+if (block !== null) {
+	const fullRoot = mkdtempSync(join(tmpdir(), "ownagent-fullports-"));
+	const fullCtx = recordingCtx("fullbot", { dir: fullRoot }, () => ({ code: 1, output: "" }));
+	fullCtx.ctx.portOf = () => block.base;
+	const fullError = await errorOf(() => realServer.deploy(fullCtx.ctx));
+	for (const server of block.servers) server.close();
+	check(
+		"--port 없이 20개가 다 차 있으면 범위와 --port 를 알려 주며 멈춘다",
+		fullError !== null &&
+			fullError.message.includes(`Ports ${block.base} to ${block.base + 19} are all in use`) &&
+			fullError.message.includes("--port"),
+		String(fullError?.message)
+	);
+	check(
+		"20개가 다 차 있으면 파일도 프로세스도 없다",
+		!existsSync(join(fullRoot, "agents")) && fullCtx.ran.length === 0,
+		`${join(fullRoot, "agents")} ran=${fullCtx.ran.length}`
+	);
+	rmSync(fullRoot, { recursive: true, force: true });
+}
 
 // cf: deployments list 가 0 이면 배포·시크릿 설정을 하지 않는다.
 const blockedCf = recordingCtx("dupbot", {}, () => ({ code: 0, output: "" }));
@@ -910,7 +1388,420 @@ for (const { why, text } of absentServiceCases) {
 	);
 }
 
+// ── gcp create: 인덱스 빌드와 Cloud Run 배포를 겹친다 (회귀) ──────────────────
+// 인덱스 6개가 READY 가 되기를 다 기다린 뒤에야 `gcloud run deploy` 를 시작하면 같은
+// 시간을 두 번 기다린다(인덱스 몇 분 + Cloud Run 빌드 몇 분). create 는 인덱스 생성
+// 요청만 먼저 보내고 배포를 그 사이에 돌린 뒤, 배포가 끝난 다음에 남은 인덱스가
+// READY 인지 확인해야 한다. `gcloud run deploy` 를 기다리는 동안 흘러간 시간이
+// 인덱스 빌드에도 그대로 흘러가기 때문이다.
+const indexCount = FIRESTORE_INDEXES.length;
+
+// ensureIndexes: 다시 볼 때는 "목록에 있음"이 아니라 "READY" 여야 끝난 것이다.
+// create 가 배포 뒤에 남은 인덱스를 확인하는 길이 바로 이것이다.
+const creatingIndexBody = (url, state) => ({
+	status: 200,
+	body: {
+		indexes: [
+			{
+				name: url.replace(/\/indexes$/, "/indexes/idx"),
+				queryScope: "COLLECTION",
+				fields: [{ fieldPath: "__name__", order: "DESCENDING" }],
+				state
+			}
+		]
+	}
+});
+
+const buildingAsks = [];
+const stillBuilding = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	waitForReady: true,
+	waitMs: 40,
+	intervalMs: 10,
+	request: async ({ method, url }) => {
+		buildingAsks.push(method);
+		return creatingIndexBody(url, "CREATING");
+	}
+});
+check(
+	"waitForReady 는 CREATING 인덱스를 기다리고 pending 으로 남긴다",
+	stillBuilding.pending.length === 1 && stillBuilding.pending[0] === "documents" && stillBuilding.kept.length === 0,
+	JSON.stringify({ result: stillBuilding, asks: buildingAsks })
+);
+check(
+	"waitForReady 는 READY 가 될 때까지 다시 확인한다",
+	buildingAsks.filter((method) => method === "GET").length > 1,
+	JSON.stringify(buildingAsks)
+);
+
+const readyAsks = [];
+const alreadyReady = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	waitForReady: true,
+	request: async ({ method, url }) => {
+		readyAsks.push(method);
+		return creatingIndexBody(url, "READY");
+	}
+});
+check(
+	"waitForReady 는 READY 인 인덱스를 kept 로 본다 (만들지도 기다리지도 않는다)",
+	alreadyReady.kept.length === 1 && alreadyReady.pending.length === 0 && readyAsks.join(",") === "GET",
+	JSON.stringify({ result: alreadyReady, asks: readyAsks })
+);
+
+const plainAsks = [];
+const plainSkip = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	request: async ({ method, url }) => {
+		plainAsks.push(method);
+		return creatingIndexBody(url, "CREATING");
+	}
+});
+check(
+	"waitForReady 가 없으면 지금처럼 목록에 있으면 건너뛴다",
+	plainSkip.kept.length === 1 && plainSkip.pending.length === 0 && plainAsks.join(",") === "GET",
+	JSON.stringify({ result: plainSkip, asks: plainAsks })
+);
+
+// waitMs: 0 은 요청만 보내고 기다리지 않는다: create 가 배포를 겹치는 길이다.
+const requestOnlyAsks = [];
+const requestOnly = await ensureIndexes({
+	project: "my-project",
+	database: "newbot-db",
+	token: "access-token",
+	collections: ["documents"],
+	waitMs: 0,
+	intervalMs: 10,
+	request: async ({ method }) => {
+		requestOnlyAsks.push(method);
+		return { status: 200, body: {} };
+	}
+});
+check(
+	"waitMs: 0 은 생성 요청만 보내고 확인하지 않는다",
+	requestOnlyAsks.join(",") === "GET,POST" && requestOnly.created.length === 1 && requestOnly.pending[0] === "documents",
+	JSON.stringify({ result: requestOnly, asks: requestOnlyAsks })
+);
+
+/** A gcp create whose indexes are new and become READY only once the deploy is done. */
+function overlapSetup() {
+	const timeline = [];
+	const requested = new Set();
+	let deployed = false;
+	const recording = recordingCtx("newbot", { project: "my-project" }, (command, args) => {
+		if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+		if (args[0] === "auth" && args[1] === "print-access-token") return { code: 0, output: "ya29.access-token" };
+		if (args[0] === "run" && args[2] === "describe")
+			return deployed
+				? { code: 0, output: "https://newbot-abc.a.run.app\n" }
+				: { code: 1, output: "ERROR: (gcloud.run.services.describe) Cannot find service [newbot]" };
+		if (args[0] === "firestore" && args[2] === "describe")
+			return { code: 0, output: "name: projects/my-project/databases/newbot-db\n" };
+		return { code: 0, output: "" };
+	});
+	const recordedRun = recording.ctx.run;
+	recording.ctx.run = async (command, args, shown, input, dir) => {
+		if (args[0] === "run" && args[1] === "deploy") {
+			timeline.push("deploy:start");
+			const result = await recordedRun(command, args, shown, input, dir);
+			deployed = true;
+			timeline.push("deploy:done");
+			return result;
+		}
+		return recordedRun(command, args, shown, input, dir);
+	};
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		const text = String(url);
+		if (text.endsWith("/health")) return { ok: true, status: 200, text: async () => "" };
+		const collection = text.split("/collectionGroups/")[1]?.split("/")[0] ?? "";
+		const method = init?.method ?? "GET";
+		if (method === "POST") {
+			timeline.push(`index:POST:${collection}`);
+			requested.add(collection);
+			return {
+				ok: true,
+				status: 200,
+				text: async () => JSON.stringify({ name: "projects/my-project/databases/newbot-db/operations/op" })
+			};
+		}
+		timeline.push(`index:GET:${collection}:${deployed ? "after-deploy" : "before-deploy"}`);
+		if (!requested.has(collection)) return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+		// 배포가 끝나기 전에는 아직 만드는 중이다: create 가 여기서 기다리면 배포와 겹치지 못한다.
+		return {
+			ok: true,
+			status: 200,
+			text: async () =>
+				JSON.stringify({
+					indexes: [
+						{
+							name: `projects/my-project/databases/newbot-db/collectionGroups/${collection}/indexes/idx`,
+							queryScope: "COLLECTION",
+							fields: [{ fieldPath: "__name__", order: "DESCENDING" }],
+							state: deployed ? "READY" : "CREATING"
+						}
+					]
+				})
+		};
+	};
+	return { timeline, recording, restore: () => (globalThis.fetch = savedFetch) };
+}
+
+const overlap = overlapSetup();
+const overlapStarted = Date.now();
+let overlapError = null;
+const overlapLines = await withLogs(async () => {
+	overlapError = await errorOf(() => realGcp.deploy(overlap.recording.ctx));
+});
+const overlapElapsed = Date.now() - overlapStarted;
+overlap.restore();
 cleanStages();
+
+const deployStart = overlap.timeline.indexOf("deploy:start");
+const deployDone = overlap.timeline.indexOf("deploy:done");
+const indexPosts = overlap.timeline.filter((entry) => entry.startsWith("index:POST:"));
+const getsBeforeDeploy = overlap.timeline.slice(0, Math.max(deployStart, 0)).filter((entry) => entry.startsWith("index:GET:"));
+const getsAfterDeploy = overlap.timeline.slice(deployDone + 1).filter((entry) => entry.startsWith("index:GET:"));
+check(
+	"gcp create 인덱스·배포 겹치기 시험이 배포까지 갔다",
+	overlapError === null && deployStart !== -1 && deployDone > deployStart,
+	`${String(overlapError?.message)} ${JSON.stringify(overlap.timeline)}`
+);
+check(
+	`gcp create 는 인덱스 ${indexCount}개 생성을 배포 전에 모두 요청한다`,
+	indexPosts.length === indexCount && indexPosts.every((entry) => overlap.timeline.indexOf(entry) < deployStart),
+	JSON.stringify(overlap.timeline)
+);
+check(
+	"gcp create 는 배포 전에 인덱스 READY 를 기다리지 않는다 (컬렉션당 목록 조회 한 번뿐)",
+	getsBeforeDeploy.length === indexCount && getsBeforeDeploy.length + indexPosts.length === indexCount * 2,
+	JSON.stringify(overlap.timeline.slice(0, Math.max(deployStart, 0)))
+);
+check(
+	"gcp create 는 배포가 끝난 뒤에야 남은 인덱스를 확인한다",
+	getsAfterDeploy.length === indexCount && overlap.timeline.slice(deployStart, deployDone + 1).every((entry) => !entry.startsWith("index:GET:")),
+	JSON.stringify(overlap.timeline.slice(deployDone + 1))
+);
+check(
+	"gcp create 는 배포 뒤 인덱스가 READY 라고 알린다",
+	overlapLines.some((line) => line.includes(`${indexCount} indexes READY`)),
+	overlapLines.filter((line) => line.includes("index")).join(" | ")
+);
+check(
+	"gcp create 는 인덱스를 기다리느라 배포를 미루지 않는다",
+	overlapElapsed < 2000,
+	`${overlapElapsed}ms`
+);
+
+// dry-run 계획도 실제 순서(인덱스 요청 → 배포 → 남은 인덱스 확인)를 보여야 한다.
+const plannedDry = recordingCtx("newbot", { project: "my-project", region: "us-central1" }, (command, args) =>
+	args.includes("--version") ? { code: 0, output: "Google Cloud SDK 500.0.0" } : { code: 0, output: "" }
+);
+plannedDry.ctx.dryRun = true;
+let planError = null;
+const planLines = await withLogs(async () => {
+	planError = await errorOf(() => realGcp.deploy(plannedDry.ctx));
+});
+const plannedIndexPost = planLines.findIndex((line) => line.includes("POST https://firestore.googleapis.com"));
+const plannedDeploy = planLines.findIndex((line) => line.includes("gcloud run deploy newbot"));
+const plannedReadyCheck = planLines.findIndex((line) => line.includes("GET https://firestore.googleapis.com"));
+check(
+	"gcp 계획이 인덱스 요청 → 배포 → 남은 인덱스 확인 순서다",
+	planError === null && plannedIndexPost !== -1 && plannedIndexPost < plannedDeploy && plannedDeploy < plannedReadyCheck,
+	JSON.stringify(planLines.filter((line) => line.includes("firestore.googleapis.com") || line.includes("gcloud run deploy")))
+);
+check(
+	"gcp 계획이 인덱스를 배포 뒤에 확인한다고 알린다",
+	planLines.some((line) => line.includes("READY checked after it")),
+	planLines.filter((line) => line.includes("Indexes:")).join(" | ")
+);
+check("gcp 계획(dry-run)은 아무것도 실행하지 않는다", plannedDry.ran.length === 0, JSON.stringify(plannedDry.ran.map((entry) => entry.args)));
+
+// ── Firestore 데이터베이스 이름: `agent-<에이전트명>` ───────────────────
+// 접두사가 앞에 붙으므로 숫자로 시작하는 이름이나 `goog…` 도 올바른 데이터베이스 이름이 된다.
+// 대신 전체 63자 제한을 접두사가 6자를 먹으므로 에이전트명은 57자까지다.
+check("데이터베이스 이름은 agent-<이름> 이다", databaseIdFor("mybot") === "agent-mybot", databaseIdFor("mybot"));
+check("접두사는 agent- 다", DATABASE_PREFIX === "agent-", DATABASE_PREFIX);
+check("보통 이름은 그대로 쓸 수 있다", databaseIdError(databaseIdFor("mybot")) === null, String(databaseIdError(databaseIdFor("mybot"))));
+check(
+	"숫자로 시작하는 에이전트명도 쓸 수 있다",
+	databaseIdFor("1bot") === "agent-1bot" && databaseIdError(databaseIdFor("1bot")) === null,
+	`${databaseIdFor("1bot")} ${String(databaseIdError(databaseIdFor("1bot")))}`
+);
+check(
+	"goog 로 시작하는 에이전트명도 쓸 수 있다 (접두사가 앞에 있다)",
+	databaseIdError(databaseIdFor("googlebot")) === null && databaseIdError(databaseIdFor("goog")) === null,
+	`${databaseIdFor("googlebot")} ${String(databaseIdError(databaseIdFor("googlebot")))}`
+);
+check("에이전트명은 57자까지다", MAX_AGENT_NAME === 57, String(MAX_AGENT_NAME));
+check(
+	"57자 이름은 그대로 쓸 수 있다",
+	databaseIdError(databaseIdFor("a".repeat(57))) === null,
+	String(databaseIdError(databaseIdFor("a".repeat(57))))
+);
+check(
+	"58자는 63자 제한에 걸려 거절된다 (안내에 57자가 있다)",
+	databaseIdError(databaseIdFor("a".repeat(58))) !== null && databaseIdError(databaseIdFor("a".repeat(58))).includes("57"),
+	String(databaseIdError(databaseIdFor("a".repeat(58))))
+);
+check(
+	"하이픈으로 끝나는 이름은 거절된다",
+	databaseIdError(databaseIdFor("mybot-")) !== null,
+	String(databaseIdError(databaseIdFor("mybot-")))
+);
+check(
+	"(default) 는 에이전트의 데이터베이스가 아니다",
+	databaseIdError("(default)") !== null && databaseIdError("(default)").includes("agent-"),
+	String(databaseIdError("(default)"))
+);
+
+// gcp create 는 그 이름을 배포 전에 막고, 무엇이 문제인지 말한다.
+const longNameGcp = recordingCtx("a".repeat(58), { project: "my-project" }, gcpAnswer);
+const longNameError = await errorOf(() => realGcp.deploy(longNameGcp.ctx));
+check(
+	"gcp create 는 57자를 넘는 이름을 배포 전에 멈춘다",
+	longNameError !== null && longNameError.message.includes("57") && longNameGcp.ran.length === 0,
+	`${String(longNameError?.message)} ${JSON.stringify(longNameGcp.ran.map((entry) => entry.args))}`
+);
+check(
+	"그 안내가 데이터베이스 이름 규칙(agent-<name>)을 말한다",
+	longNameError !== null && longNameError.message.includes("agent-<name>"),
+	String(longNameError?.message)
+);
+
+cleanStages();
+
+// ── gcp delete 는 서비스와 전용 Firestore DB 를 한 번에 지운다 (회귀) ──────
+// 예전에는 DB 를 함께 지울지 따로 물었고(`--delete-data` 또는 확인 질문),
+// 비대화형에서는 스크립트가 답할 수 없어 DB 만 남는 길이 있었다. 이제 cf·server 와 같이
+// `approveDestroy`(이름 입력 또는 --yes) 하나로 서비스와 그 에이전트의 agent-<name> DB 가
+// 함께 사라진다. (default) 와 다른 에이전트의 DB 는 여전히 건드리지 않는다.
+const gcpDeleteAnswers = (command, args) => {
+	if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+	if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com" };
+	if (args[0] === "auth" && args[1] === "print-access-token") return { code: 0, output: "ya29.access-token" };
+	return { code: 0, output: "" };
+};
+
+/** A gcp destroy context: what it ran, what it asked, and the Firestore calls it made (fetch is replaced). */
+function gcpDeleteCtx(name, options = {}) {
+	const recorded = recordingCtx(name, { project: "my-project", ...(options.values ?? {}) }, gcpDeleteAnswers);
+	const asked = [];
+	const firestore = [];
+	recorded.ctx.dryRun = options.dryRun === true;
+	recorded.ctx.approveDestroy = async () => options.approve === true;
+	recorded.ctx.confirmNo = async (question) => {
+		asked.push(question);
+		return false;
+	};
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = async (url, init = {}) => {
+		firestore.push({ url: String(url), method: init.method ?? "GET" });
+		return {
+			ok: true,
+			status: 200,
+			text: async () => JSON.stringify({ name: "projects/my-project/operations/del", done: true })
+		};
+	};
+	return { ...recorded, asked, firestore, restore: () => (globalThis.fetch = savedFetch) };
+}
+
+const deleting = gcpDeleteCtx("mybot", { approve: true });
+let deleteError = null;
+const deleteLines = await withLogs(async () => {
+	deleteError = await errorOf(() => realGcp.destroy(deleting.ctx));
+});
+deleting.restore();
+check("gcp delete 가 오류 없이 끝난다", deleteError === null, String(deleteError?.message));
+check(
+	"gcp delete 가 Cloud Run 서비스를 지운다",
+	deleting.ran.some((entry) => entry.args[0] === "run" && entry.args[1] === "services" && entry.args[2] === "delete"),
+	JSON.stringify(deleting.ran.map((entry) => entry.args))
+);
+check(
+	"gcp delete 가 전용 Firestore DB(agent-mybot)를 함께 지운다",
+	deleting.firestore.some((call) => call.method === "DELETE" && call.url.endsWith("/databases/agent-mybot")),
+	JSON.stringify(deleting.firestore)
+);
+check(
+	"gcp delete 는 (default)나 다른 에이전트의 DB 를 건드리지 않는다",
+	deleting.firestore.length === 1 && !deleting.firestore.some((call) => call.url.includes("(default)")),
+	JSON.stringify(deleting.firestore)
+);
+check("gcp delete 가 DB 를 따로 묻지 않는다", deleting.asked.length === 0, JSON.stringify(deleting.asked));
+check(
+	"gcp delete 계획이 DB 삭제를 미리 알린다",
+	deleteLines.some((line) => line.includes("Firestore database: delete — agent-mybot whole")),
+	deleteLines.join(" | ")
+);
+check(
+	"gcp delete 가 서비스와 DB 를 지웠다고 알린다",
+	deleteLines.some((line) => line.includes("Deleted: mybot")) &&
+		deleteLines.some((line) => line.includes("deleted database agent-mybot")),
+	deleteLines.join(" | ")
+);
+check(
+	"gcp delete 출력에 'DB 를 남긴다'는 안내가 없다",
+	!deleteLines.some((line) => line.includes("Keeping the Firestore database")),
+	deleteLines.join(" | ")
+);
+
+// --dry-run(또는 이름 확인 거절)이면 아무것도 지우지 않는다.
+const dryDeleting = gcpDeleteCtx("mybot", { values: { "dry-run": true }, dryRun: true });
+const dryDeleteLines = await withLogs(async () => realGcp.destroy(dryDeleting.ctx));
+dryDeleting.restore();
+check(
+	"gcp delete --dry-run 은 서비스도 DB 도 지우지 않는다",
+	dryDeleting.ran.length === 0 && dryDeleting.firestore.length === 0,
+	`${JSON.stringify(dryDeleting.ran.map((entry) => entry.args))} ${JSON.stringify(dryDeleting.firestore)}`
+);
+check(
+	"gcp delete --dry-run 도 계획에는 DB 삭제를 적는다",
+	dryDeleteLines.some((line) => line.includes("delete — agent-mybot whole")),
+	dryDeleteLines.join(" | ")
+);
+
+// DB 이름으로 쓸 수 없는 이름이면 그런 DB 는 만든 적이 없다: 서비스만 지운다.
+const oddDeleting = gcpDeleteCtx("MyBot", { approve: true });
+let oddDeleteError = null;
+const oddDeleteLines = await withLogs(async () => {
+	oddDeleteError = await errorOf(() => realGcp.destroy(oddDeleting.ctx));
+});
+oddDeleting.restore();
+check(
+	"gcp delete 는 DB 로 쓸 수 없는 이름에서 멈추지 않고 서비스만 지운다",
+	oddDeleteError === null &&
+		oddDeleting.ran.some((entry) => entry.args[0] === "run" && entry.args[2] === "delete") &&
+		oddDeleting.firestore.length === 0,
+	`${String(oddDeleteError?.message)} ${JSON.stringify(oddDeleting.firestore)}`
+);
+check(
+	"gcp delete 는 그런 이름에서 지울 DB 가 없다고 알린다",
+	oddDeleteLines.some((line) => line.includes("nothing to delete")),
+	oddDeleteLines.join(" | ")
+);
+
+// DB 삭제가 실패하면 서비스는 이미 지워졌으니 다시 실행할 명령을 알려 준다 (--delete-data 없이).
+// 그 경로는 kit 의 fail() 이 프로세스를 끝내므로, 문구가 옛 플래그를 다시 들여오지 않았는지만 원본에서 본다.
+check(
+	"gcp 타깃·도움말·README 어디에도 --delete-data 가 남아 있지 않다",
+	!readFileSync(join(packageRoot, "src/cli/targets/gcp.ts"), "utf8").includes("--delete-data") &&
+		!readFileSync(join(packageRoot, "src/cli/index.ts"), "utf8").includes("--delete-data"),
+	readFileSync(join(packageRoot, "src/cli/targets/gcp.ts"), "utf8")
+		.split("\n")
+		.filter((line) => line.includes("--delete-data"))
+		.join(" | ")
+);
 
 // ── list: 타깃마다 지금 있는 에이전트를 스스로 조회 (로컬 캐시 없음) ─
 // server 는 `--dir`(기본 ~/.ownagent) 의 agents/<이름>/agent.env 와 pid 로, gcp 는 Cloud Run 서비스의
