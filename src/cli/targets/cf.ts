@@ -3,19 +3,22 @@
  *
  * What goes up is one prebuilt bundle (`dist/cf-worker.mjs` — the Worker and
  * the `Agent` Durable Object, no install on the target) beside a generated
- * `wrangler.jsonc` that binds Workers AI and the object's SQLite. The agent's
- * conversations live in that object's SQLite, so upgrading the bundle keeps
- * them and deleting the Worker deletes them.
+ * `wrangler.jsonc` that binds Workers AI, the object's SQLite, and the agent's
+ * settings. The agent's conversations live in that object's SQLite, so
+ * upgrading the bundle keeps them and deleting the Worker deletes them.
  *
- * `AUTH_TOKEN` and the system prompt go in as Worker secrets over standard
- * input, so neither reaches the command line.
+ * `AUTH_TOKEN`, `AGENT_NAME`, `DEFAULT_MODEL` and `SYSTEM_PROMPT` ride as Worker
+ * `vars` (plain environment bindings) in that `wrangler.jsonc`, so one
+ * `wrangler deploy` sets them all. Unlike a secret, a var can be read back
+ * through the Cloudflare API: `upgrade` keeps the ones it was not asked to
+ * change, and `move` reads the source's `AUTH_TOKEN` instead of replacing it.
  */
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { WORKERS_AI_MODELS } from "../../agent/models.ts";
 import {
 	fail,
-	randomToken,
 	type ListedAgent,
 	type SourceFound,
 	type SourceLookup,
@@ -42,16 +45,25 @@ function wranglerVersion(): string {
 	}
 }
 
+/** The agent's settings that ride as Worker `vars`, by name. */
+type Vars = Record<string, string>;
+
 /**
  * The Worker's own `wrangler.jsonc`. The migration tag is fixed (`v1`): the
  * Durable Object class and its SQLite storage are what a later `upgrade`
- * finds again, so the tag must never change for an existing agent.
+ * finds again, so the tag must never change for an existing agent. `vars` is
+ * where the agent's settings are written; a Worker without any has no block.
  */
-function wranglerConfig(name: string): string {
+function wranglerConfig(name: string, vars: Vars = {}): string {
+	const entries = Object.entries(vars);
+	const varsBlock =
+		entries.length === 0
+			? ""
+			: `\t"vars": {\n${entries.map(([key, value]) => `\t\t${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(",\n")}\n\t},\n`;
 	return `{
-	"name": "${name}",
+	"name": ${JSON.stringify(name)},
 	"main": "dist/cf-worker.mjs",
-	"compatibility_date": "2026-11-20",
+${varsBlock}	"compatibility_date": "2026-11-20",
 	"compatibility_flags": ["nodejs_compat"],
 	"ai": { "binding": "AI" },
 	"durable_objects": {
@@ -79,6 +91,11 @@ function hint(output: string): void {
 		console.log("Hint: wrangler was not found. Check your network, or install it with `npm i -g wrangler`.");
 	} else if (/does not exist|no worker found|worker .* not found|not found \(10090\)/.test(text)) {
 		console.log("\nHint: no Worker with that name. Check the real name with `wrangler deployments list`.");
+	} else if (/code: 10053|already in use/.test(text)) {
+		console.log(
+			"\nHint: a secret and a var cannot share a name. Delete the secret first\n" +
+				"  (`npx wrangler secret delete AUTH_TOKEN --name <worker>`), or let `ownagent upgrade --generate-token` do it."
+		);
 	} else if (/code: 10007|already exists|duplicate/.test(text)) {
 		console.log("\nHint: a Worker with that name already exists. Use `ownagent upgrade` to replace only its code, or pick another name.");
 	} else if (/compatibility|bundle|esbuild/.test(text)) {
@@ -87,9 +104,9 @@ function hint(output: string): void {
 }
 
 /** Everything both `create` and `upgrade` need staged for wrangler. */
-async function prepare(ctx: TargetContext): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf> }> {
+async function prepare(ctx: TargetContext, vars: Vars): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf> }> {
 	await ctx.ensureBundle(ctx.packageRoot, "cf-worker.mjs");
-	const dir = ctx.stage(ctx.packageRoot, ["dist/cf-worker.mjs"], { "wrangler.jsonc": wranglerConfig(ctx.name) });
+	const dir = ctx.stage(ctx.packageRoot, ["dist/cf-worker.mjs"], { "wrangler.jsonc": wranglerConfig(ctx.name, vars) });
 	// wrangler reads `main` from this copy, so the staged bundle keeps its path (`dist/cf-worker.mjs`).
 	return { dir, wrangler: wranglerOf(ctx) };
 }
@@ -134,62 +151,44 @@ async function waitForHealth(url: string): Promise<boolean> {
 	return false;
 }
 
-/** Put one secret on the Worker over standard input. */
-async function putSecret(
-	ctx: TargetContext,
-	wrangler: ReturnType<typeof wranglerOf>,
-	dir: string,
-	key: string,
-	value: string
-): Promise<void> {
-	const args = [...wrangler.prefix, "secret", "put", key, "--name", ctx.name];
-	const put = await ctx.run(wrangler.command, args, `${wrangler.shown} secret put ${key} --name ${ctx.name}`, value, dir);
-	if (put.code !== 0) {
-		hint(put.output);
-		ctx.fail(
-			`Failed to set ${key}.\n` +
-				`  The Worker is already deployed. Retry: ${wrangler.shown} secret put ${key} --name ${ctx.name}`
-		);
-	}
-}
-
 async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	const model = ctx.modelText(ctx.values, MODELS);
 	const prompt = ctx.promptText(ctx.values);
 	const { token, generated } = ctx.tokenText(ctx.values);
-	const { dir, wrangler } = await prepare(ctx);
+	const vars: Vars = { AGENT_NAME: ctx.name, AUTH_TOKEN: token };
+	if (model !== undefined) vars.DEFAULT_MODEL = model;
+	if (prompt !== "") vars.SYSTEM_PROMPT = prompt;
+	const { dir, wrangler } = await prepare(ctx, vars);
 
-	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
-	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
+	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name];
 	const shown = `${wrangler.shown} deploy dist/cf-worker.mjs --name ${ctx.name}`;
 
 	console.log("\nDeploy plan");
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log(`  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)`);
+	console.log("  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)");
 	console.log(`  - Default model: ${model ?? `${MODELS[0]} (runtime default)`}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
 	console.log(`  - Auth token: ${generated ? "generated" : `given (…${token.slice(-4)})`}`);
+	console.log(`  - Vars: ${Object.keys(vars).join(" · ")} (written into wrangler.jsonc, one deploy sets them)`);
 	console.log(`  - Work directory: ${dir} (removed afterwards)`);
 	console.log("\nCommands to run");
 	console.log(`  ${wrangler.shown} deployments list --name ${ctx.name}   (stops if the Worker already exists)`);
 	console.log(`  ${shown}`);
-	if (prompt !== "") console.log(`  ${wrangler.shown} secret put SYSTEM_PROMPT --name ${ctx.name}   (value over stdin)`);
-	console.log(`  ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}   (value over stdin)`);
 
 	if (ctx.dryRun) {
-		console.log("\nDry run. Nothing was deployed and no secret was set.");
+		console.log("\nDry run. Nothing was deployed.");
 		return { url: `https://${ctx.name}.<account-subdomain>.workers.dev`, token, generated };
 	}
 
 	// `create` stops on a Worker that is already there: deploying would replace the
-	// code and the secrets of a live agent. `upgrade` replaces only the code.
+	// code and the vars of a live agent. `upgrade` replaces only the code.
 	const existing = await workerPresent(ctx, wrangler, dir);
 	if (existing.present) {
 		ctx.fail(
-			`A Worker named ${ctx.name} already exists — it was not deployed and no secret was replaced.\n` +
+			`A Worker named ${ctx.name} already exists — it was not deployed and no var was replaced.\n` +
 				"  To replace only its code, keeping the conversations, memory and AUTH_TOKEN:\n" +
 				`    ownagent upgrade ${ctx.name} --target cf\n` +
 				`  Or delete it first: ownagent delete ${ctx.name} --target cf\n` +
@@ -211,9 +210,6 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		ctx.fail("Deployment failed.");
 	}
 
-	if (prompt !== "") await putSecret(ctx, wrangler, dir, "SYSTEM_PROMPT", prompt);
-	await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token);
-
 	const url = urlOf(deployed.output, ctx.name);
 	console.log(`\nDeployed: ${ctx.name}`);
 	console.log(`  - URL: ${url}`);
@@ -223,30 +219,106 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 
 async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const model = ctx.modelText(ctx.values, MODELS);
-	const { dir, wrangler } = await prepare(ctx);
+	const prompt = ctx.promptText(ctx.values);
+	// Only `--token`/`--generate-token` replace the token; an upgrade on its own keeps it.
+	const { token } = ctx.tokenText(ctx.values, "none");
+	const wrangler = wranglerOf(ctx);
+	const read = await workerBindings(ctx, wrangler);
 
-	// Secrets stay on the Worker: they are not part of a deploy and are not touched here.
-	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name, "--var", `AGENT_NAME:${ctx.name}`];
-	if (model !== undefined) args.push("--var", `DEFAULT_MODEL:${model}`);
+	if ("error" in read) {
+		const detail = read.notFound
+			? `No Worker named ${ctx.name} was found.`
+			: `The Worker's settings could not be read: ${read.error}`;
+		if (!ctx.dryRun) {
+			ctx.fail(
+				`${detail}\n` +
+					"  Nothing was deployed: an upgrade writes the Worker's vars, and without reading them the\n" +
+					"  token and the system prompt would be replaced.\n" +
+					(read.notFound
+						? `  To create it: ownagent create ${ctx.name} --target cf`
+						: "  Check `npx wrangler login` (or set CLOUDFLARE_API_TOKEN) and try again.")
+			);
+		}
+		console.log(`\nNote: ${detail} A real run stops here instead of replacing the Worker's vars.`);
+	}
+
+	const kept: Vars = "bindings" in read ? { ...read.bindings.vars } : {};
+	const secretToken = "bindings" in read && read.bindings.secrets.includes("AUTH_TOKEN");
+	const vars: Vars = { ...kept, AGENT_NAME: ctx.name };
+	if (model !== undefined) vars.DEFAULT_MODEL = model;
+	if (prompt !== "") vars.SYSTEM_PROMPT = prompt;
+	if (token !== "") vars.AUTH_TOKEN = token;
+	// A secret keeps its name: a var cannot be written beside it, and its value
+	// cannot be read, so it is left exactly as it is.
+	else if (secretToken) delete vars.AUTH_TOKEN;
+	const switching = secretToken && token !== "";
+	const { dir } = await prepare(ctx, vars);
+
+	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name];
 	const shown = `${wrangler.shown} deploy dist/cf-worker.mjs --name ${ctx.name}`;
 
 	console.log("\nUpgrade plan");
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log("  - Kept: conversations and memory in the Durable Object SQLite, AUTH_TOKEN, system prompt");
+	console.log("  - Kept: conversations and memory in the Durable Object SQLite");
+	console.log(
+		`  - Kept vars: ${"bindings" in read ? Object.keys(kept).length === 0 ? "none yet" : Object.keys(kept).join(" · ") : "unknown (not readable)"}`
+	);
+	console.log(
+		`  - Default model: ${model ?? (kept.DEFAULT_MODEL === undefined ? "unchanged (new sessions use the runtime default)" : `unchanged (${kept.DEFAULT_MODEL})`)}`
+	);
+	console.log(`  - System prompt: ${prompt !== "" ? "replaced" : kept.SYSTEM_PROMPT === undefined ? "unchanged (none set)" : "unchanged"}`);
+	console.log(
+		`  - AUTH_TOKEN: ${
+			token !== ""
+				? switching
+					? "new value, moved from a secret into a var"
+					: "new value (var)"
+				: secretToken
+					? "unchanged (still a secret on the Worker)"
+					: kept.AUTH_TOKEN === undefined
+						? "unchanged (none set)"
+						: "unchanged (var)"
+		}`
+	);
 	console.log("  - Replaced: the Worker code (dist/cf-worker.mjs)");
-	console.log(`  - Default model: ${model ?? "unchanged (new sessions use the runtime default)"}`);
 	console.log("\nCommands to run");
 	console.log(`  ${shown}`);
+	if (switching) console.log("  DELETE /accounts/<id>/workers/scripts/" + ctx.name + "/secrets/AUTH_TOKEN   (only its name, not its value, comes off)");
+
+	if (secretToken && token === "") {
+		console.log(
+			"\n  This Worker keeps AUTH_TOKEN as a secret, and a secret can never be read back, so it stays as it is.\n" +
+				"  To move it into vars (what `ownagent move` reads), run:\n" +
+				`    ownagent upgrade ${ctx.name} --target cf --generate-token\n` +
+				"  or --token <the value this agent answers to>."
+		);
+	}
+	if (switching) {
+		console.log(
+			"\n  A var cannot share its name with a secret, so the secret is deleted just before the deploy.\n" +
+				"  For the few seconds the deploy takes, the Worker answers without a token (/health stays up)."
+		);
+	}
 
 	if (ctx.dryRun) {
-		console.log("\nDry run. Nothing was deployed.");
+		console.log("\nDry run. Nothing was deployed and no secret was deleted.");
 		return { url: `https://${ctx.name}.<account-subdomain>.workers.dev` };
 	}
+
+	if (switching) await deleteSecret(ctx, "AUTH_TOKEN");
 
 	const deployed = await ctx.run(wrangler.command, args, shown, undefined, dir);
 	if (deployed.code !== 0) {
 		hint(deployed.output);
+		if (switching) {
+			// The secret is gone; put the new value back so the Worker is not left open.
+			if (await putSecret(ctx, wrangler, token)) console.log("\n  The AUTH_TOKEN secret was put back, so the Worker is still locked.");
+			else
+				console.log(
+					`\n  WARNING: the AUTH_TOKEN secret is deleted and the deploy failed — the Worker answers without a token until you run:\n    ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}`
+				);
+		}
 		if (/does not exist|not found|10090/.test(deployed.output)) {
 			fail(`No Worker with that name: ${ctx.name}\n  To create it: ownagent create ${ctx.name} --target cf`);
 		}
@@ -256,6 +328,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const url = urlOf(deployed.output, ctx.name);
 	console.log(`\nUpgraded: ${ctx.name}`);
 	console.log(`  - URL: ${url}`);
+	if (switching) console.log("  - AUTH_TOKEN: now a var on the Worker (the secret was removed)");
 	console.log(`  - Check: ${(await waitForHealth(url)) ? "GET /health responded" : "no response yet — check again in a moment"}`);
 	return { url };
 }
@@ -269,7 +342,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 	console.log("\nDelete plan");
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
-	console.log("  - The Durable Object SQLite conversations and memory, and the secrets (AUTH_TOKEN, SYSTEM_PROMPT), go with it");
+	console.log("  - The Durable Object SQLite conversations and memory, and the vars (AUTH_TOKEN, system prompt), go with it");
 	console.log("\nCommands to run");
 	console.log(`  ${wrangler.shown} ${args.join(" ")}`);
 
@@ -298,21 +371,136 @@ function jsonOf(output: string): unknown {
 	}
 }
 
-/** The Cloudflare API. */
-const API = "https://api.cloudflare.com/client/v4";
+/** One string field of a TOML file, by key; `""` when it is not there. */
+function tomlString(raw: string, key: string): string {
+	const found = raw.match(new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`, "m"));
+	return found?.[1] === undefined ? "" : found[1].replace(/\\(.)/g, "$1");
+}
 
-/** One read-only Cloudflare API call's `result`, or `undefined` when it fails. */
-async function cfApi(headers: Record<string, string>, path: string): Promise<unknown> {
+/**
+ * Where `wrangler login` keeps its OAuth token. `wrangler` picks its directory
+ * by OS: `$XDG_CONFIG_HOME/.wrangler` when set, else `~/.config/.wrangler` on
+ * Linux, `~/Library/Preferences/.wrangler` on macOS and
+ * `%APPDATA%/xdg.config/.wrangler` on Windows, with `~/.wrangler` kept for an
+ * older install. The file is `<dir>/config/default.toml`; a current wrangler
+ * may hold the credentials in the OS keychain instead (`default.enc`), and
+ * then `wrangler auth token` is the way to them.
+ */
+function wranglerConfigFiles(): string[] {
+	const home = homedir();
+	const dirs: string[] = [];
+	const xdg = (process.env.XDG_CONFIG_HOME ?? "").trim();
+	if (xdg !== "") dirs.push(join(xdg, ".wrangler"));
+	if (process.platform === "darwin") dirs.push(join(home, "Library", "Preferences", ".wrangler"));
+	else if (process.platform === "win32") {
+		const appData = (process.env.APPDATA ?? "").trim();
+		if (appData !== "") dirs.push(join(appData, "xdg.config", ".wrangler"));
+	} else dirs.push(join(home, ".config", ".wrangler"));
+	dirs.push(join(home, ".wrangler"));
+	return dirs.map((dir) => join(dir, "config", "default.toml"));
+}
+
+/** The OAuth token wrangler has on disk, when it has one that has not expired. */
+function wranglerOAuthToken(): string {
+	for (const path of wranglerConfigFiles()) {
+		let raw: string;
+		try {
+			raw = readFileSync(path, "utf8");
+		} catch {
+			continue;
+		}
+		const token = tomlString(raw, "oauth_token");
+		if (token === "") continue;
+		const expiry = Date.parse(tomlString(raw, "expiration_time"));
+		// An expired token is wrangler's to refresh (`wrangler auth token` does), not this run's to send.
+		if (Number.isNaN(expiry) || expiry <= Date.now()) continue;
+		return token;
+	}
+	return "";
+}
+
+/**
+ * The headers the Cloudflare API takes: `CLOUDFLARE_API_TOKEN` when it is set,
+ * else the login wrangler holds (`wrangler auth token --json`, which also
+ * refreshes an expired OAuth token), else the OAuth token on disk. `null` when
+ * there is none — every caller then stops and says what to do.
+ */
+async function authHeaders(
+	ctx: TargetContext | TargetListContext,
+	wrangler: ReturnType<typeof wranglerOf>
+): Promise<Record<string, string> | null> {
+	const envToken = (process.env.CLOUDFLARE_API_TOKEN ?? "").trim();
+	if (envToken !== "") return { Authorization: `Bearer ${envToken}` };
+	const shown = await ctx.capture(
+		wrangler.command,
+		[...wrangler.prefix, "auth", "token", "--json"],
+		`${wrangler.shown} auth token --json`,
+		undefined,
+		false
+	);
+	if (shown.code === 0) {
+		const auth = jsonOf(shown.output) as { token?: unknown; key?: unknown; email?: unknown } | undefined;
+		if (typeof auth?.token === "string" && auth.token !== "") return { Authorization: `Bearer ${auth.token}` };
+		if (typeof auth?.key === "string" && typeof auth.email === "string") {
+			return { "X-Auth-Key": auth.key, "X-Auth-Email": auth.email };
+		}
+	}
+	const local = wranglerOAuthToken();
+	return local === "" ? null : { Authorization: `Bearer ${local}` };
+}
+
+/** One Cloudflare API call: `result` when it succeeded, the API's own message when it did not. */
+interface CfAnswer {
+	ok: boolean;
+	status: number;
+	result: unknown;
+	message: string;
+}
+
+async function cfCall(headers: Record<string, string>, path: string, init: RequestInit = {}): Promise<CfAnswer> {
 	try {
-		const response = await fetch(`${API}${path}`, { headers });
-		if (!response.ok) return undefined;
-		return ((await response.json()) as { result?: unknown }).result;
-	} catch {
-		return undefined;
+		const response = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
+			...init,
+			headers: { ...headers, ...((init.headers as Record<string, string> | undefined) ?? {}) }
+		});
+		const body = (await response.json().catch(() => ({}))) as { result?: unknown; errors?: { message?: unknown }[] };
+		const message = Array.isArray(body.errors)
+			? body.errors.map((error) => String(error?.message ?? "")).filter((line) => line !== "").join("; ")
+			: "";
+		return { ok: response.ok, status: response.status ?? 0, result: body.result, message };
+	} catch (error) {
+		return { ok: false, status: 0, result: undefined, message: error instanceof Error ? error.message : String(error) };
 	}
 }
 
-/** The account Wrangler is signed in to: the headers its API wants, its id, and its workers.dev host. */
+/** The account the API calls go to: `CLOUDFLARE_ACCOUNT_ID`, else the one wrangler is logged in to. */
+async function accountIdOf(
+	ctx: TargetContext | TargetListContext,
+	wrangler: ReturnType<typeof wranglerOf>,
+	headers: Record<string, string>
+): Promise<string> {
+	const given = (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
+	if (given !== "") return given;
+	const shown = await ctx.capture(
+		wrangler.command,
+		[...wrangler.prefix, "whoami", "--json"],
+		`${wrangler.shown} whoami --json`,
+		undefined,
+		false
+	);
+	if (shown.code === 0) {
+		const info = jsonOf(shown.output) as { accounts?: { id?: unknown }[] } | undefined;
+		const id = info?.accounts?.[0]?.id;
+		if (typeof id === "string" && id !== "") return id;
+	}
+	// A login that cannot read the user still lists the accounts it may act on.
+	const answer = await cfCall(headers, "/accounts");
+	const list = Array.isArray(answer.result) ? (answer.result as { id?: unknown }[]) : [];
+	const id = list[0]?.id;
+	return typeof id === "string" ? id : "";
+}
+
+/** The account the API calls go to: the login, the id, and the workers.dev host it answers on. */
 interface CfAccount {
 	headers: Record<string, string>;
 	id: string;
@@ -321,91 +509,23 @@ interface CfAccount {
 }
 
 /**
- * The account behind this machine's Wrangler login: `wrangler auth token` hands
- * over the credentials wrangler already keeps (`CLOUDFLARE_ACCOUNT_ID` picks
- * the account when there are several), and the Cloudflare API answers with the
- * account's `workers.dev` subdomain. `null` when there is no login.
+ * The account behind this machine's Wrangler login: the headers the API takes
+ * (`authHeaders`), the account id (`accountIdOf`), and the account's
+ * `workers.dev` subdomain. `null` when there is no login or no account id, so
+ * every caller stops and says what to do.
  */
 async function accountOf(
 	ctx: TargetContext | TargetListContext,
 	wrangler: ReturnType<typeof wranglerOf>
 ): Promise<CfAccount | null> {
-	const shown = await ctx.capture(
-		wrangler.command,
-		[...wrangler.prefix, "auth", "token", "--json"],
-		`${wrangler.shown} auth token --json`,
-		undefined,
-		false
-	);
-	if (shown.code !== 0) return null;
-	const auth = jsonOf(shown.output) as { token?: unknown; key?: unknown; email?: unknown } | undefined;
-	const headers: Record<string, string> = {};
-	if (typeof auth?.token === "string" && auth.token !== "") headers.Authorization = `Bearer ${auth.token}`;
-	else if (typeof auth?.key === "string" && typeof auth.email === "string") {
-		headers["X-Auth-Key"] = auth.key;
-		headers["X-Auth-Email"] = auth.email;
-	} else return null;
-
-	const accounts = await cfApi(headers, "/accounts");
-	const list = Array.isArray(accounts) ? (accounts as { id?: unknown }[]) : [];
-	const wanted = (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
-	const account = list.find((entry) => entry.id === wanted) ?? list[0];
-	if (typeof account?.id !== "string") return null;
-	const subdomain = (await cfApi(headers, `/accounts/${account.id}/workers/subdomain`)) as { subdomain?: unknown } | undefined;
-	const name = typeof subdomain?.subdomain === "string" ? subdomain.subdomain : "";
-	return {
-		headers,
-		id: account.id,
-		host: name === "" ? "" : name.endsWith(".workers.dev") ? name : `${name}.workers.dev`
-	};
-}
-
-/**
- * The account's `workers.dev` subdomain, or `""`. `wrangler 4.166.0` has no
- * `subdomain` command, and neither `deployments list` nor `deployments status
- * --json` carries the Worker's URL, so this read-only API call is the stable
- * way to the address.
- */
-async function workersDevSubdomain(
-	ctx: TargetContext,
-	wrangler: ReturnType<typeof wranglerOf>
-): Promise<string> {
-	return (await accountOf(ctx, wrangler))?.host ?? "";
-}
-
-/**
- * Find the agent that already runs as this Worker. The address is the account's
- * `workers.dev` subdomain with the Worker's name in front. The `AUTH_TOKEN`
- * cannot be read (a Worker secret is write-only), so unless `--token` gave it, a
- * new one is put on the source and reported — the source keeps running with it.
- */
-async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
-	const wrangler = wranglerOf(ctx);
-	const subdomain = await workersDevSubdomain(ctx, wrangler);
-	if (subdomain === "") {
-		ctx.fail(
-			"Could not find the Worker's address (the account's workers.dev subdomain).\n" +
-				`  It is read through \`${wrangler.shown} auth token\` — check that wrangler is logged in\n` +
-				"  (npx wrangler login) and that the account has a workers.dev subdomain,\n" +
-				"  or name the account with CLOUDFLARE_ACCOUNT_ID."
-		);
-	}
-	const host = subdomain.endsWith(".workers.dev") ? subdomain : `${subdomain}.workers.dev`;
-	const url = `https://${ctx.name}.${host}`;
-	let token = "";
-	if (want.token) {
-		// A Worker secret can be written but never read, so a fresh token is put on
-		// the source and used for /_export. The source keeps it from now on.
-		token = randomToken();
-		const dir = ctx.stage(ctx.packageRoot, [], { "wrangler.jsonc": wranglerConfig(ctx.name) });
-		await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token);
-		console.log(
-			"  A Worker secret can be written but never read, so this new token replaces the source's AUTH_TOKEN.\n" +
-				`  Source AUTH_TOKEN: ${token}\n` +
-				"  The source keeps it; the destination issues a new one of its own."
-		);
-	}
-	return { url, token, replacedToken: want.token };
+	const headers = await authHeaders(ctx, wrangler);
+	if (headers === null) return null;
+	const id = await accountIdOf(ctx, wrangler, headers);
+	if (id === "") return null;
+	const answer = await cfCall(headers, `/accounts/${id}/workers/subdomain`);
+	const subdomain = (answer.result as { subdomain?: unknown } | undefined)?.subdomain;
+	const name = typeof subdomain === "string" ? subdomain : "";
+	return { headers, id, host: name === "" ? "" : name.endsWith(".workers.dev") ? name : `${name}.workers.dev` };
 }
 
 /** One binding of a Worker's settings, as the API gives it. */
@@ -423,6 +543,131 @@ function bindingsOf(settings: unknown): Binding[] {
 	return Array.isArray(bindings) ? (bindings as Binding[]) : [];
 }
 
+/** A Worker's own environment: the `vars` by value, the names of its secrets only. */
+interface WorkerBindings {
+	vars: Vars;
+	secrets: string[];
+}
+
+/**
+ * Read a deployed Worker's bindings. A `plain_text` binding comes back with its
+ * value; a `secret_text` one only with its name (Cloudflare never returns a
+ * secret's value). `error` means the API could not be asked at all — the caller
+ * must not deploy over settings it could not read.
+ */
+async function workerBindings(
+	ctx: TargetContext,
+	wrangler: ReturnType<typeof wranglerOf>
+): Promise<{ bindings: WorkerBindings } | { error: string; notFound: boolean }> {
+	const headers = await authHeaders(ctx, wrangler);
+	if (headers === null) return { error: "wrangler has no Cloudflare login to read it with", notFound: false };
+	const accountId = await accountIdOf(ctx, wrangler, headers);
+	if (accountId === "") return { error: "the Cloudflare account id could not be read", notFound: false };
+	const answer = await cfCall(headers, `/accounts/${accountId}/workers/scripts/${ctx.name}/settings`);
+	if (!answer.ok) {
+		return {
+			error: answer.message === "" ? `the API answered HTTP ${answer.status}` : answer.message,
+			notFound: answer.status === 404
+		};
+	}
+	const result = answer.result as { bindings?: unknown } | undefined;
+	const vars: Vars = {};
+	const secrets: string[] = [];
+	for (const binding of bindingsOf(result)) {
+		if (typeof binding?.name !== "string") continue;
+		if (binding.type === "plain_text" && typeof binding.text === "string") vars[binding.name] = binding.text;
+		else if (binding.type === "secret_text") secrets.push(binding.name);
+	}
+	return { bindings: { vars, secrets } };
+}
+
+/** Take the secret off the Worker so a var of the same name can take its place. */
+async function deleteSecret(ctx: TargetContext, name: string): Promise<void> {
+	const wrangler = wranglerOf(ctx);
+	const headers = await authHeaders(ctx, wrangler);
+	const accountId = headers === null ? "" : await accountIdOf(ctx, wrangler, headers);
+	const answer =
+		headers === null || accountId === ""
+			? { ok: false, message: "wrangler has no Cloudflare login to delete it with" }
+			: await cfCall(headers, `/accounts/${accountId}/workers/scripts/${ctx.name}/secrets/${name}?url_encoded=true`, {
+					method: "DELETE"
+				});
+	if (!answer.ok) {
+		ctx.fail(
+			`Could not delete the old ${name} secret: ${answer.message}\n` +
+				"  Nothing was deployed, and the secret is still on the Worker."
+		);
+	}
+}
+
+/** Write one secret over standard input — the way back if a deploy after a secret delete failed. */
+async function putSecret(
+	ctx: TargetContext,
+	wrangler: ReturnType<typeof wranglerOf>,
+	value: string
+): Promise<boolean> {
+	const dir = ctx.stage(ctx.packageRoot, [], { "wrangler.jsonc": wranglerConfig(ctx.name) });
+	const args = [...wrangler.prefix, "secret", "put", "AUTH_TOKEN", "--name", ctx.name];
+	const put = await ctx.run(wrangler.command, args, `${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}`, value, dir);
+	return put.code === 0;
+}
+
+/**
+ * The account's `workers.dev` subdomain, or `""`: `wrangler 4.166.0` has no
+ * `subdomain` command, and neither `deployments list` nor `deployments status
+ * --json` carries the Worker's URL, so this read-only API call is the stable way
+ * to the address.
+ */
+async function workersDevSubdomain(ctx: TargetContext, wrangler: ReturnType<typeof wranglerOf>): Promise<string> {
+	return (await accountOf(ctx, wrangler))?.host ?? "";
+}
+
+/**
+ * Find the agent that already runs as this Worker. The address is the account's
+ * `workers.dev` subdomain with the Worker's name in front; the `AUTH_TOKEN` is
+ * read back from the Worker's vars, so the source keeps its own token. A Worker
+ * that still keeps it as a secret cannot give it back — then only `--token` can.
+ */
+async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
+	const wrangler = wranglerOf(ctx);
+	const subdomain = await workersDevSubdomain(ctx, wrangler);
+	if (subdomain === "") {
+		ctx.fail(
+			"Could not find the Worker's address (the account's workers.dev subdomain).\n" +
+				`  It is read through \`${wrangler.shown} auth token\` — check that wrangler is logged in\n` +
+				"  (npx wrangler login) and that the account has a workers.dev subdomain,\n" +
+				"  or name the account with CLOUDFLARE_ACCOUNT_ID."
+		);
+	}
+	const host = subdomain.endsWith(".workers.dev") ? subdomain : `${subdomain}.workers.dev`;
+	const url = `https://${ctx.name}.${host}`;
+	if (!want.token) return { url, token: "" };
+
+	const read = await workerBindings(ctx, wrangler);
+	if ("error" in read) {
+		ctx.fail(
+			`Could not read the Worker's AUTH_TOKEN: ${read.error}\n` +
+				"  Nothing was exported. Pass the source's token yourself:\n" +
+				`    ownagent move ${ctx.name} --from cf --to <target> --token <AUTH_TOKEN>\n` +
+				"  Check `npx wrangler login` (or set CLOUDFLARE_API_TOKEN) and try again."
+		);
+	}
+	const token = read.bindings.vars.AUTH_TOKEN ?? "";
+	if (token === "") {
+		if (read.bindings.secrets.includes("AUTH_TOKEN")) {
+			ctx.fail(
+				"This Worker keeps AUTH_TOKEN as a secret, and a secret can never be read back.\n" +
+					"  Nothing was exported. Pass the source's token yourself:\n" +
+					`    ownagent move ${ctx.name} --from cf --to <target> --token <AUTH_TOKEN>\n` +
+					"  Or move it into vars on the next upgrade, then it is read for you:\n" +
+					`    ownagent upgrade ${ctx.name} --target cf --generate-token`
+			);
+		}
+		console.log("  This Worker has no AUTH_TOKEN set, so /_export is called without one.");
+	}
+	return { url, token };
+}
+
 /**
  * Whether those bindings are this tool's agent: the `AGENT` Durable Object,
  * bound to class `Agent`. A Worker of the account's own (`assetry`, say) has no
@@ -434,7 +679,7 @@ function isAgent(bindings: readonly Binding[]): boolean {
 	);
 }
 
-/** A binding's plain-text value (what `--var` sets), or `""`. */
+/** A binding's plain-text value (what a var sets), or `""`. */
 function varOf(bindings: readonly Binding[], name: string): string {
 	const found = bindings.find((binding) => binding.name === name && typeof binding.text === "string");
 	return typeof found?.text === "string" ? found.text : "";
@@ -451,13 +696,14 @@ async function list(ctx: TargetListContext): Promise<TargetList> {
 	const account = await accountOf(ctx, wrangler);
 	if (account === null) return { agents: [], skipped: "wrangler is not logged in (run `npx wrangler login`)" };
 	if (account.host === "") return { agents: [], skipped: "the account has no workers.dev subdomain" };
-	const scripts = await cfApi(account.headers, `/accounts/${account.id}/workers/scripts`);
+	const scripts = (await cfCall(account.headers, `/accounts/${account.id}/workers/scripts`)).result;
 	if (!Array.isArray(scripts)) return { agents: [], skipped: "the Cloudflare API did not return the Worker list" };
 	const agents: ListedAgent[] = [];
 	for (const script of scripts as { id?: unknown }[]) {
 		const name = typeof script.id === "string" ? script.id : "";
 		if (name === "") continue;
-		const settings = await cfApi(account.headers, `/accounts/${account.id}/workers/scripts/${encodeURIComponent(name)}/settings`);
+		const settings = (await cfCall(account.headers, `/accounts/${account.id}/workers/scripts/${encodeURIComponent(name)}/settings`))
+			.result;
 		const bindings = bindingsOf(settings);
 		if (!isAgent(bindings)) continue;
 		const model = varOf(bindings, "DEFAULT_MODEL");
