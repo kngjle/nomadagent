@@ -39,7 +39,8 @@ at `/` — no build step, no CDN.
 
 **4. Upgrade code without touching memory (`upgrade`).**
 `ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
-stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same agent.
+stored memory, the `AUTH_TOKEN` and the settings it was deployed with (port, model, prompt, Gemini
+key) exactly where they are. New behavior, same agent.
 
 ## Requirements
 
@@ -54,10 +55,10 @@ stored memory and the `AUTH_TOKEN` exactly where they are. New behavior, same ag
 | Command | What it does |
 |---|---|
 | `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
-| `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory and `AUTH_TOKEN` stay. |
+| `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory, settings and `AUTH_TOKEN` stay. |
 | `ownagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
-| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
-| `ownagent delete <name>` | Delete the agent and its data completely (`--delete-data` also removes the GCP Firestore database). |
+| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → wait for its `/health` → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
+| `ownagent delete <name>` | Delete the agent and its data completely: on `gcp` the service and its own Firestore database `agent-<name>` go together, in one confirmation. |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
@@ -71,8 +72,18 @@ platform and issues its own `AUTH_TOKEN`: that is the token printed at the end.
 
 `create` never lands on a name that is already taken on the chosen target: it stops before writing
 anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
-code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
-the old one is deleted first.
+code and keeps the conversations, the memory, the settings and the `AUTH_TOKEN`. A new agent takes a
+new name, or the old one is deleted first.
+
+The `server` target also keeps off a port another process already holds: the port is checked before
+`agent.env` and `data/` are written (over SSH too, with `--host`), so a deploy does not leave a
+directory that can never serve. A `create` with no `--port` tries `8787` and the 19 ports after it
+and takes the first free one, so an agent already on the default port does not keep a new one from
+starting (all 20 taken stops it, and says which range it looked at); a `--port` you name is kept as
+given, and a taken one stops the deploy instead of quietly moving to another port. And once it
+starts, the process it launched has to be the one that answers `GET /health`; a process that died on
+its way up (a port it could not take, a key it could not use) is reported with the last lines of
+`ownagent.log` rather than passing on another server's answer.
 
 `list` asks each target where its own agents are, so it needs no local state: `cf` reads the
 account's Workers through the Cloudflare API and keeps the ones whose settings bind the `AGENT`
@@ -88,7 +99,7 @@ targets still answer — unless `--target` named that target, in which case the 
 # Cloudflare — starts on the free tier, no card required (Workers AI models)
 ownagent create mybot --target cf
 
-# GCP — Cloud Run plus this agent's own Firestore database, mybot-db
+# GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
 ownagent create mybot --target gcp --project my-project --region us-central1
 #   without a Gemini key it issues one in the same project and injects it
 
@@ -110,8 +121,8 @@ ownagent list
 ownagent list --target gcp --project my-project
 ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
-# Gone, with its data
-ownagent delete mybot --target gcp --delete-data
+# Gone, with its data (gcp: the agent-<name> database goes with the service)
+ownagent delete mybot --target gcp
 ```
 
 ### Options
@@ -125,7 +136,6 @@ ownagent delete mybot --target gcp --delete-data
 --gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
 --dry-run                Print the plan only
 --yes                    Skip the type-the-name confirmation on delete
---delete-data            Also delete the Firestore database (gcp)
 --project --region       gcp (region defaults to us-central1)
 --host --port --dir      server
 ```
@@ -200,20 +210,35 @@ into **one JSON document**; the receiving side replays that document through the
 a SQLite file, or Firestore — and the snapshot still applies.
 
 ```
-source GET /_export → destination create (new AUTH_TOKEN) → destination POST /_import
+source GET /_export → destination create (new AUTH_TOKEN) → destination /health (up to 30s)
+                    → destination POST /_import (retried briefly while the edge catches up)
                     → /health · /threads check → source delete (--yes, or after confirming)
 ```
 
-If the check fails, the destination is left up but the source is **not** deleted, so you can
-retry or remove either side by hand.
+A destination made a moment ago is not always reachable yet: a new Cloudflare Worker's
+`https://<name>.workers.dev` address can take a few seconds to reach every edge, and `/_import`
+sent in that moment answers 404. `move` waits for `/health` before importing and retries an
+`/_import` that answers 404/502/503/504, so a fresh destination does not fail the move.
+
+If the check fails, or the destination never answers `/health`, the destination is left up but the
+source is **not** deleted, so you can retry or remove either side by hand; `move` prints the
+destination's URL and `AUTH_TOKEN` and the `delete` command for it when that happens.
 
 ## What each target creates
 
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
-| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite | Goes with the Worker |
-| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `<name>-db` (documents and indexes) | Service, and the database with `--delete-data` |
-| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | A SQLite file under that folder | Stops the process and removes the folder |
+| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite (`pi_*` tables) | Goes with the Worker |
+| `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service and its `agent-<name>` database, in one go |
+| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
+
+One database per agent, in every target, and each layer's part of it is named for its owner:
+`pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
+SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
+agent's own tables — the AG-UI threads, the MCP servers and the package extension switches — keep
+their names (`agui_threads`, `agui_state`, `mcp_servers`, `package_extensions`; `mcp`, `threads`,
+`threadStates`, `extensions`). A backup, a move or a delete is therefore one file or one database,
+and nothing of one layer can be left behind on its own.
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
 process writes a store. Requests get a 3600 s timeout and 512 MiB.
@@ -224,7 +249,7 @@ process writes a store. Requests get a 3600 s timeout and 512 MiB.
 npm install
 npm run check     # tsc for the Node side and for the Worker side
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
-npm test          # ownership/move, AG-UI and routes, server (SQLite and memory), extensions, CLI
+npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), extensions, CLI
 GEMINI_API_KEY=... npm run dev
 ```
 
@@ -268,6 +293,12 @@ src/
 - A `/_export` snapshot contains every conversation, the **header values of your MCP servers**
   (which may be credentials), and the extension switches. It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
+- Storage names changed once, in both layouts: a `server` agent kept pi's data in a second file
+  (`data/pi.sqlite`), and a `gcp` agent's database was `<name>-db`; now there is one file
+  (`data/agent.sqlite`) and one database (`agent-<name>`). An agent made by an older version is not
+  migrated automatically — before upgrading it, take its state (`GET /_export`) and put it back into
+  the new one (`POST /_import`); the snapshots are the same format (`ownagent move` carries them
+  between two agents). The old file or database is left where it is: it is simply no longer read.
 
 ## License
 

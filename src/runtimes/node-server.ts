@@ -12,6 +12,13 @@
  * above storage — the agent, the routes, the HTTP server — knows nothing about
  * the platform.
  *
+ * One database per agent wherever it runs. On SQLite that is one file
+ * (`data/agent.sqlite`) and one connection, with pi's tables under the `pi_`
+ * prefix beside this server's own (`agui_threads`, `agui_state`, `mcp_servers`);
+ * on Firestore it is pi's root collections under the same `pi_` prefix in the
+ * agent's own database (`agent-<name>`); in the Worker it is the Durable Object's
+ * SQLite, where pi's store already prefixes its tables with `pi_`.
+ *
  * `STORAGE` picks one: `memory` | `sqlite` (default) | `firestore`.
  */
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
@@ -39,7 +46,8 @@ import {
 	type Extension,
 	type Storage
 } from "@earendil-works/pi-durable";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
 	Agent,
 	type AgentSession,
@@ -69,8 +77,8 @@ import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
 export interface Runtime extends OwnedState {
 	/** Which bundled package extensions are switched on. */
 	readonly extensions: ExtensionStore;
-	/** What the process closes on shutdown. */
-	close(): void;
+	/** What the process closes on shutdown — a file close is I/O, so it may be awaited. */
+	close(): void | Promise<void>;
 }
 
 /**
@@ -89,22 +97,45 @@ export function openMemoryRuntime(): Runtime {
 }
 
 /**
- * The disk runtime: two SQLite files under `dataDir`. `pi.sqlite` holds pi's
- * conversations, tasks and documents; `agent.sqlite` holds this server's own
- * tables. Separate connections keep the two out of each other's locks.
+ * The disk runtime: one SQLite file and one connection under `dataDir`
+ * (`agent.sqlite`). pi's conversations, tasks and documents are the tables pi's
+ * own schema creates under the `pi_` prefix, so they sit beside this server's
+ * tables (`agui_threads`, `agui_state`, `mcp_servers`) in the same file and the
+ * same connection: a backup, a move or a delete is one file, and nothing of one
+ * layer can be left behind on its own.
  */
 export async function openSqliteRuntime(dataDir: string): Promise<Runtime> {
 	mkdirSync(dataDir, { recursive: true });
-	const storage = await openNodeSqliteStorage(join(dataDir, "pi.sqlite"));
-	const db = new DatabaseSync(join(dataDir, "agent.sqlite"));
+	const file = join(dataDir, "agent.sqlite");
+	// The connection settings `openNodeSqliteDatabase` gives a file of its own:
+	// a competing writer waits, and a commit is durable without an fsync each.
+	const db = new DatabaseSync(file, { timeout: 5_000 });
+	try {
+		db.exec("PRAGMA journal_mode = WAL");
+		db.exec("PRAGMA synchronous = NORMAL");
+		db.exec("PRAGMA wal_autocheckpoint = 1000");
+	} catch (error) {
+		db.close();
+		throw error;
+	}
+	// pi opens over this connection's facade, so its tables are created in the
+	// same file; the facade owns the close of the connection.
+	const storage = await SqliteStorage.open(new NodeSqliteDatabase(db), { prefix: PI_TABLE_PREFIX });
 	return {
 		storage,
 		mcp: new SqlMcpStore(new NodeSql(db)),
 		threads: new NodeThreads(db),
 		extensions: new SqlExtensionStore(new NodeSql(db)),
-		close: () => db.close()
+		close: () => storage.close(BACKGROUND_CONTEXT)
 	};
 }
+
+/**
+ * The prefix of pi's tables wherever they share a database with the agent's own
+ * tables — this file's `pi_*`, the Worker's Durable Object store, and the
+ * Firestore collections `./firestore.ts` writes.
+ */
+const PI_TABLE_PREFIX = "pi_";
 
 /** Everything `startAgentServer` reads, resolved by the entry that starts it. */
 export interface AgentServerOptions {
@@ -226,7 +257,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 		close: async () => {
 			server.close();
 			await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
-			options.runtime.close();
+			await options.runtime.close();
 		}
 	};
 }
@@ -490,7 +521,7 @@ function conversationId(session: string): ConversationId {
 	return Number(session) as ConversationId;
 }
 
-/** This server's own tables (`agent.sqlite`): MCP servers, AG-UI threads and state. */
+/** This server's own tables in `agent.sqlite`: MCP servers, AG-UI threads and state (pi's are `pi_*`). */
 class NodeThreads implements AgentThreads {
 	private readonly db: DatabaseSync;
 

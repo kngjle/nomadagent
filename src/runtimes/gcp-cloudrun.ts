@@ -1,7 +1,7 @@
 /**
  * GCP Cloud Run: the same agent, with the storage a container gets. A Cloud
  * Run instance has no disk that survives a restart, so pi's conversations live
- * in Firestore — this agent's own database (`<name>-db`), at its root, with the
+ * in Firestore — this agent's own database (`agent-<name>`), at its root, with the
  * documents `./firestore.ts` writes.
  *
  * The server itself is `./node-server.ts`; this module is what makes it a
@@ -15,7 +15,7 @@ import type { Runtime } from "./node-server.ts";
 
 /**
  * Open the agent's Firestore runtime: pi's storage and the agent's own tables,
- * all in the database `FIRESTORE_DATABASE` names (`<이름>-db`), in the project
+ * all in the database `FIRESTORE_DATABASE` names (`agent-<이름>`), in the project
  * `FIRESTORE_PROJECT_ID` or `GOOGLE_CLOUD_PROJECT` names.
  */
 export async function openFirestoreRuntime(): Promise<Runtime> {

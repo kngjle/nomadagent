@@ -8,24 +8,29 @@
  * `GOOGLE_ACCESS_TOKEN`, 서비스계정 키 파일(`GOOGLE_APPLICATION_CREDENTIALS`),
  * 에뮬레이터·목 서버(`FIRESTORE_EMULATOR_HOST`·`FIRESTORE_BASE_URL`)를 받는다.
  *
- * 에이전트 하나가 데이터베이스 하나를 갖는다(`<이름>-db`, `FIRESTORE_DATABASE`).
- * 에이전트끼리 섞이지 않는 것은 문서 접두사가 아니라 데이터베이스 자체로 보장하므로,
- * 문서는 그 데이터베이스의 루트에 바로 둔다.
+ * 에이전트 하나가 데이터베이스 하나를 갖는다(`agent-<이름>`, `FIRESTORE_DATABASE`).
+ * 에이전트끼리 섞이지 않는 것은 컬렉션 접두사가 아니라 데이터베이스 자체로 보장한다.
+ *
+ * 그 데이터베이스의 루트에서 주인이 둘이다. pi 의 것은 모두 `pi_` 접두사를 달고,
+ * 이 에이전트 자신의 것(`mcp`, `threads`, `threadStates`, `extensions`)은 접두사 없이 둔다 —
+ * SQLite 쪽(`agent.sqlite` 의 `pi_*` 테이블과 `agui_threads`·`mcp_servers`)과 같은
+ * 자리다. 그래서 한 데이터베이스 어디를 봐도 그 문서의 주인이 이름으로 드러난다.
  *
  * ## 문서 배치 (데이터베이스 루트 기준)
  *
- *   meta/global                        nextId, nextSeq
- *   ids/{id}                           이 id 가 어떤 레코드인지
- *   conversations/{id}                 대화 레코드
- *   entries/{cid}~{id}                 대화별 엔트리 (id 순 정렬)
- *   entryIds/{id}                      엔트리 → 대화
- *   convHeads/{cid}~{id}               head 표시가 있는 엔트리만
- *   tasks/{id}, submissions/{id}       태스크·제출 레코드
- *   submissionRequests/{cid}~{key}     요청 id → 제출 id
- *   documents/{scope}~{kind}~..~{id}   문서 레코드
- *   documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
- *   documentIds/{id}                   문서 id → 배치 문서 id
- *   mcp/{id}, threads/{id}             MCP 서버, AG-UI 스레드, 패키지 확장 스위치(extensions/{name})
+	 *   pi_meta/global                        nextId, nextSeq
+	 *   pi_ids/{id}                           이 id 가 어떤 레코드인지
+	 *   pi_conversations/{id}                 대화 레코드
+	 *   pi_entries/{cid}~{id}                 대화별 엔트리 (id 순 정렬)
+	 *   pi_entryIds/{id}                      엔트리 → 대화
+	 *   pi_convHeads/{cid}~{id}               head 표시가 있는 엔트리만
+	 *   pi_tasks/{id}, pi_submissions/{id}    태스크·제출 레코드
+	 *   pi_submissionRequests/{cid}~{key}     요청 id → 제출 id
+	 *   pi_documents/{scope}~{kind}~..~{id}   문서 레코드
+	 *   pi_documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
+	 *   pi_documentIds/{id}                   문서 id → 배치 문서 id
+	 *   mcp/{id}, threads/{id}                MCP 서버, AG-UI 스레드, 패키지 확장 스위치(extensions/{name})
+	 *   threadStates/{id}                     스레드 상태
  *
  * id 는 16자리 0 패딩 문자열로 적는다. Firestore 는 문서 id 로 정렬하므로
  * 패딩이 있으면 사전순이 곧 숫자순이고, 한 대화의 엔트리를 id 범위로 잘라
@@ -33,8 +38,8 @@
  * 등)은 필드가 아니라 읽은 뒤 코드에서 거른다.
  *
  * 다만 id 내림차순(`__name__ DESCENDING`) 질의는 컬렉션마다 복합 인덱스를 요구한다.
- * 배포 CLI 가 그 인덱스를 만든다 — `bin/firestore-indexes.mjs`. 어댑터 자신은
- * 인덱스를 만들지 않는다.
+ * 배포 CLI 가 그 인덱스를 만든다 — `src/cli/lib/firestore-admin.ts` 의
+ * `FIRESTORE_INDEXES`. 어댑터 자신은 인덱스를 만들지 않는다.
  */
 import { Buffer } from "node:buffer";
 import { createSign } from "node:crypto";
@@ -88,6 +93,26 @@ const MAX_WRITES = 450;
 const NEW_NEXT_ID = 2;
 const NEW_NEXT_SEQ = 1;
 
+/**
+ * pi 의 루트 컬렉션. 모두 `pi_` 접두사를 달아, 한 데이터베이스 안에서 이
+ * 에이전트 자신의 컬렉션(`mcp`·`threads`·`threadStates`)과 이름으로 갈린다.
+ * SQLite 쪽 `pi_*` 테이블 접두사와 같은 자리이고, 인덱스(`FIRESTORE_INDEXES`)도
+ * 이 이름들로 만든다.
+ */
+const pi = {
+	meta: "pi_meta",
+	ids: "pi_ids",
+	conversations: "pi_conversations",
+	entries: "pi_entries",
+	entryIds: "pi_entryIds",
+	convHeads: "pi_convHeads",
+	tasks: "pi_tasks",
+	submissions: "pi_submissions",
+	submissionRequests: "pi_submissionRequests",
+	documents: "pi_documents",
+	documentIds: "pi_documentIds"
+} as const;
+
 /** `value` 를 16자리 0 패딩 문자열로. */
 function padId(value: number): string {
 	return String(Math.max(0, Math.trunc(value))).padStart(ID_DIGITS, "0");
@@ -140,13 +165,13 @@ function documentDocId(record: DocumentRecord): string {
 
 /** address 의 모든 화신을 훑는 범위. */
 function addressRange(record: { kind: string; scope: DocumentRecord["scope"]; key?: string }): Range {
-	const prefix = `documents/${addressPrefix(record)}`;
+	const prefix = `${pi.documents}/${addressPrefix(record)}`;
 	return { lower: `${prefix}${padId(0)}`, upper: `${prefix}${MAX_PADDED}` };
 }
 
 /** scope 하나의 모든 문서를 훑는 범위. */
 function scopeRange(scope: DocumentRecord["scope"]): Range {
-	const prefix = `documents/${scopeKey(scope)}~`;
+	const prefix = `${pi.documents}/${scopeKey(scope)}~`;
 	return { lower: prefix, upper: `${prefix}\u007f` };
 }
 
@@ -191,7 +216,7 @@ function idRange(collection: string, lower: number, upper: number): Range {
 
 /** 대화 하나의 엔트리를 훑는 범위. */
 function entryRange(conversationId: number, lower: number, upper: number): Range {
-	const prefix = `entries/${padId(conversationId)}~`;
+	const prefix = `${pi.entries}/${padId(conversationId)}~`;
 	return {
 		lower: `${prefix}${padId(lower)}`,
 		upper: `${prefix}${padId(Math.min(upper, Number(MAX_PADDED)))}`
@@ -306,7 +331,7 @@ type FsWrite =
 
 export interface FirestoreOptions {
 	projectId: string;
-	/** 에이전트 전용 데이터베이스 — `FIRESTORE_DATABASE`(`<이름>-db`). 없으면 `(default)`. */
+	/** 에이전트 전용 데이터베이스 — `FIRESTORE_DATABASE`(`agent-<이름>`). 없으면 `(default)`. */
 	databaseId?: string;
 	/** 에뮬레이터·목 서버(`http://127.0.0.1:9000/v1`). 있으면 인증을 보내지 않는다. */
 	baseUrl?: string;
@@ -332,7 +357,7 @@ function transient(status: number): boolean {
 
 /** `documents:runQuery` 한 번의 조건. */
 interface QuerySpec {
-	/** 에이전트 접두사 뒤의 컬렉션 경로(예: `entries`, `documents/abc/revisions`). */
+	/** 컬렉션 경로 (예: `pi_entries`, `pi_documents/abc/revisions`). */
 	collection: string;
 	descending: boolean;
 	/** 양끝을 포함하는 상대 문서 경로 범위. */
@@ -739,24 +764,24 @@ class CommitState {
 
 		const recordIds = new Map<number, string>();
 		if (ids.size > 0) {
-			const found = await storage.client.getMany([...ids].map((id) => `ids/${padId(id)}`));
+			const found = await storage.client.getMany([...ids].map((id) => `${pi.ids}/${padId(id)}`));
 			for (const [relative, document] of found) {
 				const type = document.fields.type;
-				if (typeof type === "string") recordIds.set(idNumber(relative.slice("ids/".length)), type);
+				if (typeof type === "string") recordIds.set(idNumber(relative.slice(`${pi.ids}/`.length)), type);
 			}
 		}
 
 		const documents = new Map<number, StoredDocumentState>();
 		if (documentIds.size > 0) {
-			const pointers = await storage.client.getMany([...documentIds].map((id) => `documentIds/${padId(id)}`));
+			const pointers = await storage.client.getMany([...documentIds].map((id) => `${pi.documentIds}/${padId(id)}`));
 			const wanted = new Map<string, number>();
 			for (const [relative, document] of pointers) {
 				const docId = document.fields.doc;
-				if (typeof docId === "string") wanted.set(docId, idNumber(relative.slice("documentIds/".length)));
+				if (typeof docId === "string") wanted.set(docId, idNumber(relative.slice(`${pi.documentIds}/`.length)));
 			}
-			const stored = await storage.client.getMany([...wanted.keys()].map((docId) => `documents/${docId}`));
+			const stored = await storage.client.getMany([...wanted.keys()].map((docId) => `${pi.documents}/${docId}`));
 			for (const [relative, document] of stored) {
-				const id = wanted.get(relative.slice("documents/".length));
+				const id = wanted.get(relative.slice(`${pi.documents}/`.length));
 				if (id === undefined) continue;
 				const state = storage.documentStateOf(document.fields);
 				if (state !== undefined) documents.set(id, state);
@@ -767,7 +792,7 @@ class CommitState {
 		for (const [key] of addresses) current.set(key, undefined);
 		for (const address of addresses.values()) {
 			const range = addressRange(address);
-			const rows = await storage.client.query({ collection: "documents", descending: true, lower: range.lower, upper: range.upper, limit: 10 });
+			const rows = await storage.client.query({ collection: pi.documents, descending: true, lower: range.lower, upper: range.upper, limit: 10 });
 			for (const row of rows) {
 				const record = storage.recordOf(row.fields);
 				if (record !== undefined && record.retiredAt === undefined) {
@@ -957,11 +982,11 @@ class Pending {
 	/** 지금까지 모은 쓰기를 Firestore 쓰기 목록으로. */
 	async writes(client: FirestoreClient, state: CommitState): Promise<FsWrite[]> {
 		const writes: FsWrite[] = [];
-		for (const [id, type] of this.recordIds) writes.push(client.fieldsOf(`ids/${padId(id)}`, { type }));
+		for (const [id, type] of this.recordIds) writes.push(client.fieldsOf(`${pi.ids}/${padId(id)}`, { type }));
 		for (const record of this.conversations.values()) {
 			const owner = record.owner;
 			writes.push(
-				client.fieldsOf(`conversations/${padId(Number(record.id))}`, {
+				client.fieldsOf(`${pi.conversations}/${padId(Number(record.id))}`, {
 					record: JSON.stringify(record),
 					...(owner === undefined ? {} : { ownerConversationId: Number(owner.conversationId) })
 				})
@@ -971,16 +996,16 @@ class Pending {
 			const id = Number(entry.id);
 			const conversationId = Number(entry.conversationId);
 			writes.push(
-				client.fieldsOf(`entries/${padId(conversationId)}~${padId(id)}`, { record: JSON.stringify(entry) }),
-				client.fieldsOf(`entryIds/${padId(id)}`, { conversationId })
+				client.fieldsOf(`${pi.entries}/${padId(conversationId)}~${padId(id)}`, { record: JSON.stringify(entry) }),
+				client.fieldsOf(`${pi.entryIds}/${padId(id)}`, { conversationId })
 			);
 			if (entry.head !== undefined) {
-				writes.push(client.fieldsOf(`convHeads/${padId(conversationId)}~${padId(id)}`, { entryId: id }));
+				writes.push(client.fieldsOf(`${pi.convHeads}/${padId(conversationId)}~${padId(id)}`, { entryId: id }));
 			}
 		}
 		for (const task of this.tasks.values()) {
 			writes.push(
-				client.fieldsOf(`tasks/${padId(Number(task.id))}`, {
+				client.fieldsOf(`${pi.tasks}/${padId(Number(task.id))}`, {
 					record: JSON.stringify(task),
 					conversationId: Number(task.conversationId)
 				})
@@ -989,10 +1014,10 @@ class Pending {
 		for (const submission of this.submissions.values()) {
 			const id = Number(submission.id);
 			const conversationId = Number(submission.conversationId);
-			writes.push(client.fieldsOf(`submissions/${padId(id)}`, { record: JSON.stringify(submission), conversationId }));
+			writes.push(client.fieldsOf(`${pi.submissions}/${padId(id)}`, { record: JSON.stringify(submission), conversationId }));
 			if (submission.requestId !== undefined) {
 				writes.push(
-					client.fieldsOf(`submissionRequests/${padId(conversationId)}~${keyOf(submission.requestId)}`, { submissionId: id })
+					client.fieldsOf(`${pi.submissionRequests}/${padId(conversationId)}~${keyOf(submission.requestId)}`, { submissionId: id })
 				);
 			}
 		}
@@ -1006,16 +1031,16 @@ class Pending {
 			const baseSeq = base?.seq ?? prior;
 			if (baseSeq !== undefined) fields.baseSeq = baseSeq;
 			if (last !== undefined) fields.latestVersion = last.version;
-			writes.push(client.fieldsOf(`documents/${docId}`, fields), client.fieldsOf(`documentIds/${padId(id)}`, { doc: docId }));
+			writes.push(client.fieldsOf(`${pi.documents}/${docId}`, fields), client.fieldsOf(`${pi.documentIds}/${padId(id)}`, { doc: docId }));
 			if (this.cleared.has(id)) {
 				// 현재 상태만 남기는 문서는 새 base 를 쓰기 전의 리비전을 지운다.
 				for (const seq of await this.storedRevisionSeqs(client, docId)) {
-					writes.push(client.remove(`documents/${docId}/revisions/${padId(seq)}`));
+					writes.push(client.remove(`${pi.documents}/${docId}/revisions/${padId(seq)}`));
 				}
 			}
 			for (const row of rows) {
 				writes.push(
-					client.fieldsOf(`documents/${docId}/revisions/${padId(row.seq)}`, {
+					client.fieldsOf(`${pi.documents}/${docId}/revisions/${padId(row.seq)}`, {
 						kind: row.kind,
 						version: row.version,
 						content: JSON.stringify(row.content)
@@ -1032,7 +1057,7 @@ class Pending {
 		let lower: string | undefined;
 		for (;;) {
 			const rows = await client.query({
-				collection: `documents/${docId}/revisions`,
+				collection: `${pi.documents}/${docId}/revisions`,
 				descending: false,
 				...(lower === undefined ? {} : { lower }),
 				limit: 300
@@ -1043,7 +1068,7 @@ class Pending {
 			}
 			const last = rows.at(-1);
 			if (rows.length < 300 || last === undefined) return seqs;
-			lower = `documents/${docId}/revisions/${padId(idNumber(last.id) + 1)}`;
+			lower = `${pi.documents}/${docId}/revisions/${padId(idNumber(last.id) + 1)}`;
 		}
 	}
 
@@ -1069,10 +1094,11 @@ export class FirestoreStorage implements Storage {
 
 	/** 저장소를 연다: 메타 문서를 확인하고 다음 id 를 읽는다. */
 	static async open(client: FirestoreClient): Promise<FirestoreStorage> {
-		const existing = await client.get("meta/global");
+		const meta = `${pi.meta}/global`;
+		const existing = await client.get(meta);
 		if (existing === undefined) {
 			try {
-				await client.commit([client.create("meta/global", { nextId: NEW_NEXT_ID, nextSeq: NEW_NEXT_SEQ })]);
+				await client.commit([client.create(meta, { nextId: NEW_NEXT_ID, nextSeq: NEW_NEXT_SEQ })]);
 			} catch (error) {
 				// 다른 인스턴스가 먼저 만들었다면 그대로 쓴다.
 				if (!(error instanceof FirestoreError) || error.status !== 409) throw error;
@@ -1117,7 +1143,7 @@ export class FirestoreStorage implements Storage {
 	): Promise<Page<ConversationRecord, Cursor>> {
 		this.assertOpen();
 		const start = scanStart(query.order, cursor, "ascending");
-		const values = await this.scanRecords<ConversationRecord>("conversations", start, limit, (record) => {
+		const values = await this.scanRecords<ConversationRecord>(pi.conversations, start, limit, (record) => {
 			const owner = record.owner;
 			if (query.ownerConversationId !== undefined && owner?.conversationId !== query.ownerConversationId) return false;
 			if (query.ownerTaskId !== undefined && owner?.taskId !== query.ownerTaskId) return false;
@@ -1156,10 +1182,10 @@ export class FirestoreStorage implements Storage {
 		for (;;) {
 			const record = await this.requireConversation(current);
 			const rows = await this.client.query({
-				collection: "convHeads",
+				collection: pi.convHeads,
 				descending: true,
-				lower: `convHeads/${padId(current)}~${padId(0)}`,
-				upper: `convHeads/${padId(current)}~${padId(Math.min(upper, Number(MAX_PADDED)))}`,
+				lower: `${pi.convHeads}/${padId(current)}~${padId(0)}`,
+				upper: `${pi.convHeads}/${padId(current)}~${padId(Math.min(upper, Number(MAX_PADDED)))}`,
 				limit: 1
 			});
 			const head = rows[0];
@@ -1202,7 +1228,7 @@ export class FirestoreStorage implements Storage {
 
 	async task(id: TaskId, _context: Context): Promise<TaskRecord<JsonValue, JsonValue, JsonValue> | undefined> {
 		this.assertOpen();
-		const document = await this.client.get(`tasks/${padId(Number(id))}`);
+		const document = await this.client.get(`${pi.tasks}/${padId(Number(id))}`);
 		return document === undefined
 			? undefined
 			: (this.recordOf(document.fields) as TaskRecord<JsonValue, JsonValue, JsonValue> | undefined);
@@ -1216,7 +1242,7 @@ export class FirestoreStorage implements Storage {
 	): Promise<Page<TaskRecord<JsonValue, JsonValue, JsonValue>, Cursor>> {
 		this.assertOpen();
 		const start = scanStart(query.order, cursor, "ascending");
-		const values = await this.scanRecords<TaskRecord<JsonValue, JsonValue, JsonValue>>("tasks", start, limit, (record) => {
+		const values = await this.scanRecords<TaskRecord<JsonValue, JsonValue, JsonValue>>(pi.tasks, start, limit, (record) => {
 			if (query.conversationId !== undefined && record.conversationId !== query.conversationId) return false;
 			if (query.kind !== undefined && record.kind !== query.kind) return false;
 			if (query.status !== undefined && record.state.status !== query.status) return false;
@@ -1229,7 +1255,7 @@ export class FirestoreStorage implements Storage {
 
 	async submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {
 		this.assertOpen();
-		const document = await this.client.get(`submissions/${padId(Number(id))}`);
+		const document = await this.client.get(`${pi.submissions}/${padId(Number(id))}`);
 		return document === undefined ? undefined : (this.recordOf(document.fields) as SubmissionRecord | undefined);
 	}
 
@@ -1241,7 +1267,7 @@ export class FirestoreStorage implements Storage {
 	): Promise<Page<SubmissionRecord, Cursor>> {
 		this.assertOpen();
 		const start = scanStart(query.order, cursor, "ascending");
-		const values = await this.scanRecords<SubmissionRecord>("submissions", start, limit, (record) => {
+		const values = await this.scanRecords<SubmissionRecord>(pi.submissions, start, limit, (record) => {
 			if (query.conversationId !== undefined && record.conversationId !== query.conversationId) return false;
 			if (query.status !== undefined && record.status !== query.status) return false;
 			return true;
@@ -1255,10 +1281,10 @@ export class FirestoreStorage implements Storage {
 		_context: Context
 	): Promise<SubmissionRecord | undefined> {
 		this.assertOpen();
-		const pointer = await this.client.get(`submissionRequests/${padId(Number(conversationId))}~${keyOf(requestId)}`);
+		const pointer = await this.client.get(`${pi.submissionRequests}/${padId(Number(conversationId))}~${keyOf(requestId)}`);
 		const id = pointer?.fields.submissionId;
 		if (typeof id !== "number") return undefined;
-		const document = await this.client.get(`submissions/${padId(id)}`);
+		const document = await this.client.get(`${pi.submissions}/${padId(id)}`);
 		return document === undefined ? undefined : (this.recordOf(document.fields) as SubmissionRecord | undefined);
 	}
 
@@ -1268,7 +1294,7 @@ export class FirestoreStorage implements Storage {
 		let upper: string | undefined = range.upper;
 		for (;;) {
 			const rows = await this.client.query({
-				collection: "documents",
+				collection: pi.documents,
 				descending: true,
 				lower: range.lower,
 				...(upper === undefined ? {} : { upper }),
@@ -1283,13 +1309,13 @@ export class FirestoreStorage implements Storage {
 			// 방금 읽은 문서는 빼고 그 아래로 이어서 본다.
 			const tail = last.id.slice(-ID_DIGITS);
 			if (!/^[0-9]+$/.test(tail) || idNumber(tail) === 0) return undefined;
-			upper = `documents/${last.id.slice(0, -ID_DIGITS)}${padId(idNumber(tail) - 1)}`;
+			upper = `${pi.documents}/${last.id.slice(0, -ID_DIGITS)}${padId(idNumber(tail) - 1)}`;
 		}
 	}
 
 	async document(id: DocumentId, at: DocumentPoint, _context: Context): Promise<StoredDocument | undefined> {
 		this.assertOpen();
-		const pointer = await this.client.get(`documentIds/${padId(Number(id))}`);
+		const pointer = await this.client.get(`${pi.documentIds}/${padId(Number(id))}`);
 		const docId = pointer?.fields.doc;
 		if (typeof docId !== "string") return undefined;
 		return this.materialize(docId, Number(id), at);
@@ -1313,7 +1339,7 @@ export class FirestoreStorage implements Storage {
 		let upper: string | undefined = range.upper;
 		for (;;) {
 			const rows = await this.client.query({
-				collection: "documents",
+				collection: pi.documents,
 				descending: false,
 				...(lower === undefined ? {} : { lower }),
 				...(upper === undefined ? {} : { upper }),
@@ -1329,7 +1355,7 @@ export class FirestoreStorage implements Storage {
 			}
 			const last = rows.at(-1);
 			if (rows.length < 100 || last === undefined) break;
-			lower = `documents/${last.id}\u007f`;
+			lower = `${pi.documents}/${last.id}\u007f`;
 		}
 		return page(values, limit, "ascending");
 	}
@@ -1389,8 +1415,8 @@ export class FirestoreStorage implements Storage {
 	private async tryCommit(
 		batches: readonly (readonly StorageWrite[])[]
 	): Promise<{ seqs: number[]; refused?: unknown }> {
-		const meta = await this.client.get("meta/global");
-		if (meta === undefined) throw new Error("Firestore storage has no meta/global document.");
+		const meta = await this.client.get(`${pi.meta}/global`);
+		if (meta === undefined) throw new Error(`Firestore storage has no ${pi.meta}/global document.`);
 		const storedNextId = meta.fields.nextId;
 		const storedNextSeq = meta.fields.nextSeq;
 		const metaNextId = typeof storedNextId === "number" ? storedNextId : NEW_NEXT_ID;
@@ -1428,7 +1454,7 @@ export class FirestoreStorage implements Storage {
 		const writes = await pending.writes(this.client, state);
 		writes.push(
 			this.client.update(
-				"meta/global",
+				`${pi.meta}/global`,
 				{ nextId: Math.max(metaNextId, candidateNextId), nextSeq: next },
 				meta.updateTime === undefined ? { exists: true } : { updateTime: meta.updateTime }
 			)
@@ -1455,7 +1481,7 @@ export class FirestoreStorage implements Storage {
 			}
 			try {
 				const sourceId = write.source.id;
-				const pointer = await this.client.get(`documentIds/${padId(Number(sourceId))}`);
+				const pointer = await this.client.get(`${pi.documentIds}/${padId(Number(sourceId))}`);
 				const docId = pointer?.fields.doc;
 				if (typeof docId !== "string") throw new Error(`Fork source document ${sourceId} cannot be read`);
 				const source = await this.materialize(docId, Number(sourceId), write.source.at, pending.revisionsOf(Number(sourceId)));
@@ -1491,7 +1517,7 @@ export class FirestoreStorage implements Storage {
 
 	/** 대화 레코드 하나. */
 	private async readConversation(id: number): Promise<ConversationRecord | undefined> {
-		const document = await this.client.get(`conversations/${padId(id)}`);
+		const document = await this.client.get(`${pi.conversations}/${padId(id)}`);
 		return document === undefined ? undefined : (this.recordOf(document.fields) as ConversationRecord | undefined);
 	}
 
@@ -1504,10 +1530,10 @@ export class FirestoreStorage implements Storage {
 
 	/** 엔트리 하나(전역). */
 	private async readEntry(id: number): Promise<{ entry: EntryRecord; commitSeq: Seq } | undefined> {
-		const pointer = await this.client.get(`entryIds/${padId(id)}`);
+		const pointer = await this.client.get(`${pi.entryIds}/${padId(id)}`);
 		const conversationId = pointer?.fields.conversationId;
 		if (typeof conversationId !== "number") return undefined;
-		const document = await this.client.get(`entries/${padId(conversationId)}~${padId(id)}`);
+		const document = await this.client.get(`${pi.entries}/${padId(conversationId)}~${padId(id)}`);
 		if (document === undefined) return undefined;
 		const entry = this.recordOf(document.fields) as EntryRecord | undefined;
 		if (entry === undefined) return undefined;
@@ -1556,7 +1582,7 @@ export class FirestoreStorage implements Storage {
 	): Promise<EntryRecord[]> {
 		const range = entryRange(conversationId, min, max);
 		const rows = await this.client.query({
-			collection: "entries",
+			collection: pi.entries,
 			descending: order === "descending",
 			lower: range.lower,
 			upper: range.upper,
@@ -1618,7 +1644,7 @@ export class FirestoreStorage implements Storage {
 		const values: DocumentRecord[] = [];
 		let lower = `${range.lower}${padId(after + 1)}`;
 		for (;;) {
-			const rows = await this.client.query({ collection: "documents", descending: false, lower, upper: range.upper, limit: 100 });
+			const rows = await this.client.query({ collection: pi.documents, descending: false, lower, upper: range.upper, limit: 100 });
 			for (const row of rows) {
 				const record = this.recordOf(row.fields);
 				if (record === undefined) continue;
@@ -1629,7 +1655,7 @@ export class FirestoreStorage implements Storage {
 			}
 			const last = rows.at(-1);
 			if (rows.length < 100 || last === undefined) break;
-			lower = `documents/${last.id}\u007f`;
+			lower = `${pi.documents}/${last.id}\u007f`;
 		}
 		return page(values, limit, "ascending");
 	}
@@ -1641,7 +1667,7 @@ export class FirestoreStorage implements Storage {
 		at: DocumentPoint,
 		extra?: readonly RevisionRow[]
 	): Promise<StoredDocument | undefined> {
-		const document = await this.client.get(`documents/${docId}`);
+		const document = await this.client.get(`${pi.documents}/${docId}`);
 		if (document === undefined) return undefined;
 		const record = this.recordOf(document.fields);
 		if (record === undefined) return undefined;
@@ -1678,7 +1704,7 @@ export class FirestoreStorage implements Storage {
 		let from = 0;
 		const baseSeq = fields.baseSeq;
 		if (typeof baseSeq === "number" && baseSeq <= upper) {
-			const base = await this.client.get(`documents/${docId}/revisions/${padId(baseSeq)}`);
+			const base = await this.client.get(`${pi.documents}/${docId}/revisions/${padId(baseSeq)}`);
 			if (base !== undefined) {
 				const row = this.revisionOf(base, baseSeq);
 				if (row !== undefined) {
@@ -1687,11 +1713,11 @@ export class FirestoreStorage implements Storage {
 				}
 			}
 		}
-		let lower = `documents/${docId}/revisions/${padId(from)}`;
-		const top = `documents/${docId}/revisions/${padId(Math.min(upper, Number(MAX_PADDED)))}`;
+		let lower = `${pi.documents}/${docId}/revisions/${padId(from)}`;
+		const top = `${pi.documents}/${docId}/revisions/${padId(Math.min(upper, Number(MAX_PADDED)))}`;
 		for (;;) {
 			const rows = await this.client.query({
-				collection: `documents/${docId}/revisions`,
+				collection: `${pi.documents}/${docId}/revisions`,
 				descending: false,
 				lower,
 				upper: top,
@@ -1703,7 +1729,7 @@ export class FirestoreStorage implements Storage {
 			}
 			const last = rows.at(-1);
 			if (rows.length < 300 || last === undefined) break;
-			lower = `documents/${docId}/revisions/${padId(idNumber(last.id) + 1)}`;
+			lower = `${pi.documents}/${docId}/revisions/${padId(idNumber(last.id) + 1)}`;
 			if (idNumber(last.id) >= upper) break;
 		}
 		const merged = [...stored];
