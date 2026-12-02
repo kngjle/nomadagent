@@ -10,8 +10,8 @@
  * the environment file are copied, the process starts there, and the health
  * check runs there.
  */
-import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { KEYED_PROVIDERS } from "../../agent/models.ts";
@@ -118,6 +118,35 @@ function tokenOf(text: string): string {
 	return envValue(text, "AUTH_TOKEN");
 }
 
+/** The `PORT` an `agent.env` carried, or `fallback` when it has none that a port can be. */
+function portOfEnv(text: string, fallback: number): number {
+	const raw = envValue(text, "PORT");
+	if (!/^\d+$/.test(raw)) return fallback;
+	const port = Number(raw);
+	return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallback;
+}
+
+/**
+ * How the plan marks a value an upgrade carries over from the existing
+ * `agent.env`: `" (kept)"` when it is the same, `" (updated)"` when this run
+ * replaces it, and nothing when there was no such value before.
+ */
+function mark(previous: string, now: string): string {
+	if (previous === "") return "";
+	return previous === now ? " (kept)" : " (updated)";
+}
+
+/** The plan's `Auth token` value: where the token comes from, and whether it changed. */
+function authLine(
+	given: { token: string; generated: boolean },
+	state: { keepToken: boolean; tokenGiven: boolean; previousToken: string }
+): string {
+	if (given.token === "") return "none (anyone with the URL can use it)";
+	if (!state.keepToken) return given.generated ? "generated" : `given (…${given.token.slice(-4)})`;
+	if (!state.tokenGiven) return `kept (…${given.token.slice(-4)})`;
+	return `${given.generated ? "generated" : `given (…${given.token.slice(-4)})`}${mark(state.previousToken, given.token)}`;
+}
+
 /**
  * An agent's `agent.env` as text: on this machine, or over SSH on `--host`.
  * `""` when it cannot be read.
@@ -136,13 +165,82 @@ async function envOf(ctx: TargetContext, dir: string): Promise<string> {
 	return got.code === 0 ? got.output : "";
 }
 
-/** Wait for `GET /health` on a URL; `check` does the asking, so a remote one can run over SSH. */
-async function waitForHealth(check: () => Promise<boolean>): Promise<boolean> {
-	for (let attempt = 0; attempt < 20; attempt++) {
-		if (await check()) return true;
-		await new Promise((settle) => setTimeout(settle, 500));
+/** Whether a TCP connect to `127.0.0.1:port` is answered: another process already listens there. */
+function inUseHere(port: number): Promise<boolean> {
+	return new Promise((settle) => {
+		const socket = createConnection({ host: "127.0.0.1", port });
+		let answered = false;
+		const answer = (open: boolean): void => {
+			if (answered) return;
+			answered = true;
+			socket.destroy();
+			settle(open);
+		};
+		socket.on("connect", () => answer(true));
+		socket.on("error", () => answer(false));
+		socket.setTimeout(1000, () => answer(false));
+	});
+}
+
+/** How many ports a `create` with no `--port` tries: 8787 through 8806. */
+const PORT_SPAN = 20;
+
+/** Every port an `ss`/`netstat` listening-socket listing names (`0.0.0.0:8787`, `[::]:8787`, `*.8787`). */
+function listeningPorts(listing: string): Set<number> {
+	const ports = new Set<number>();
+	for (const match of listing.matchAll(/[:.](\d+)(?=\s|$)/gm)) {
+		const port = Number(match[1]);
+		if (port >= 1 && port <= 65535) ports.add(port);
 	}
-	return false;
+	return ports;
+}
+
+/**
+ * Which of the `span` ports from `first` another process already holds: on this
+ * machine a loopback TCP connect answers for each, and on the `--host` machine
+ * one listing of its listening sockets answers for all of them.
+ */
+async function takenPorts(ctx: TargetContext, first: number, span: number): Promise<Set<number>> {
+	const candidates = Array.from({ length: span }, (_given, step) => first + step).filter((port) => port <= 65535);
+	const host = hostOf(ctx);
+	if (host === "") {
+		const answers = await Promise.all(candidates.map(inUseHere));
+		return new Set(candidates.filter((_port, index) => answers[index] === true));
+	}
+	const got = await ctx.capture("ssh", [host, "{ ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null; }"], `ssh ${host} ss -ltn`);
+	const listening = listeningPorts(got.output);
+	return new Set(candidates.filter((port) => listening.has(port)));
+}
+
+/**
+ * The port to deploy on. `--port` names one and it is kept as given: a taken
+ * port stops the deploy instead of quietly moving to another. Without it the
+ * default 8787 and the 19 ports after it are tried in order, so an agent — or
+ * anything else — already on 8787 does not keep a new one from starting.
+ *
+ * This runs before `agent.env` and `data/` are written: a port another process
+ * holds would leave a directory that can never serve, and that process'
+ * `/health` would answer for it.
+ */
+async function portFor(ctx: TargetContext, wanted: number, named: boolean): Promise<{ port: number; shifted: boolean }> {
+	const span = named ? 1 : PORT_SPAN;
+	const taken = await takenPorts(ctx, wanted, span);
+	const last = Math.min(wanted + span - 1, 65535);
+	let port = wanted;
+	while (port <= last && taken.has(port)) port++;
+	if (port > last) {
+		const host = hostOf(ctx);
+		const range = named ? String(wanted) : `${wanted}-${last}`;
+		ctx.fail(
+			(named
+				? `Port ${wanted} is already in use. Stop the other process or pass --port <port>.\n`
+				: `Ports ${wanted} to ${last} are all in use, so there is no port for ${ctx.name}.\n` +
+					"  Pass --port <port> to use a port you know is free.\n") +
+				"  Nothing was written and no process was started.\n" +
+				`  To see what holds ${named ? "it" : "them"}: ${host === "" ? `lsof -nP -iTCP:${range} -sTCP:LISTEN` : `ssh ${host} ss -ltnp`}`
+		);
+	}
+	return { port, shifted: port !== wanted };
 }
 
 /** Start the process in a directory and write its pid: the same command locally and over SSH. */
@@ -207,6 +305,92 @@ async function shellOn(ctx: TargetContext, shown: string): Promise<{ code: numbe
 	return ctx.run("ssh", [host, line], `ssh ${host} ${shown}`);
 }
 
+/**
+ * Whether `pid` is a running process. A process that exited but was never reaped
+ * (`Z`) is not running: a machine whose init does not reap would otherwise see
+ * its own crashed agent as alive.
+ */
+function stillRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+	} catch {
+		return false;
+	}
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return !stat.slice(stat.lastIndexOf(")") + 1).trim().startsWith("Z");
+	} catch {
+		// No `/proc` (macOS): the signal was answered, so it is running.
+		return true;
+	}
+}
+
+/** The pid in `dir/pid`, while that process is still there; `null` when it is gone or was never written. */
+async function runningPid(ctx: TargetContext, dir: string): Promise<number | null> {
+	const host = hostOf(ctx);
+	if (host === "") {
+		const path = join(dir, "pid");
+		if (!existsSync(path)) return null;
+		const pid = Number(readFileSync(path, "utf8").trim());
+		if (!Number.isInteger(pid) || pid <= 0) return null;
+		return stillRunning(pid) ? pid : null;
+	}
+	const got = await ctx.capture(
+		"ssh",
+		[host, `pid=$(cat ${quote(join(dir, "pid"))} 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"`],
+		`ssh ${host} cat ${dir}/pid`
+	);
+	if (got.code !== 0) return null;
+	const pid = Number(got.output.trim());
+	return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/** The last lines of the agent's `ownagent.log` (as much as a failure message shows). */
+async function logTail(ctx: TargetContext, dir: string): Promise<string> {
+	const host = hostOf(ctx);
+	let text = "";
+	if (host === "") {
+		const path = join(dir, "ownagent.log");
+		if (existsSync(path)) text = readFileSync(path, "utf8");
+	} else {
+		const got = await ctx.capture(
+			"ssh",
+			[host, `tail -n 10 ${quote(join(dir, "ownagent.log"))} 2>/dev/null`],
+			`ssh ${host} tail -n 10 ${dir}/ownagent.log`
+		);
+		if (got.code === 0) text = got.output;
+	}
+	return text
+		.trimEnd()
+		.split("\n")
+		.filter((line) => line.trim() !== "")
+		.slice(-10)
+		.join("\n");
+}
+
+/** What came of starting the process: serving, gone, or still coming up without an answer. */
+type StartState = "up" | "down" | "slow";
+
+/**
+ * Wait until the process this run started answers `GET /health`, watching its pid
+ * at the same time. Another server on the same port answers `/health` just as
+ * happily, so a pid that died on its way up — a port it could not take, a key it
+ * could not use — ends the wait instead of passing it.
+ */
+async function waitForStart(ctx: TargetContext, dir: string, port: number): Promise<StartState> {
+	for (let attempt = 0; attempt < 20; attempt++) {
+		if ((await runningPid(ctx, dir)) === null) return "down";
+		if (await healthy(ctx, port)) {
+			// Something answered, but only the pid says whether it is this agent: a
+			// process that cannot take the port is still alive for a moment while it dies.
+			await new Promise((settle) => setTimeout(settle, 300));
+			return (await runningPid(ctx, dir)) === null ? "down" : "up";
+		}
+		await new Promise((settle) => setTimeout(settle, 500));
+	}
+	return (await runningPid(ctx, dir)) === null ? "down" : "slow";
+}
+
 /** Ask the process for `/health`: on this machine with fetch, on a remote one over SSH. */
 async function healthy(ctx: TargetContext, port: number): Promise<boolean> {
 	const host = hostOf(ctx);
@@ -234,69 +418,102 @@ async function existingEnv(ctx: TargetContext, dir: string): Promise<string> {
 	return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
-/** Both `create` and `upgrade` land here; `keep` is what tells them apart. */
-async function install(ctx: TargetContext, keep: boolean): Promise<TargetResult> {
+/** Both `create` and `upgrade` land here; `keepToken` is what tells them apart. */
+async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetResult> {
 	if (process.platform === "win32") {
 		fail("The server target supports Linux and macOS, or a remote host through --host. Use the cf target instead.");
 	}
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
-	const existing = await existingEnv(ctx, dir);
-	const stored = envPairs(existing);
-	// An upgrade keeps the port the agent listens on unless --port names another;
-	// a create starts from 8787.
-	const port =
-		keep && ctx.values.port === undefined && stored.get("PORT") !== undefined
-			? Number(stored.get("PORT"))
-			: ctx.portOf(ctx.values);
+	// `upgrade` replaces only the code of an agent that is already there, so its
+	// `agent.env` is read before anything is planned: PORT, the model, the prompt,
+	// the provider keys and AUTH_TOKEN are carried over, and only an option given
+	// on this command line (--port, --model, --prompt/--prompt-file, a key flag,
+	// --token) replaces one. Rewriting the file from this run's defaults would
+	// reset a running agent's port, model, prompt, keys and token.
+	const previous = keepToken ? await existingEnv(ctx, dir) : "";
+	if (keepToken && previous === "" && !ctx.dryRun) {
+		const at = host === "" ? dir : `${host}:${dir}`;
+		ctx.fail(
+			`No agent named ${ctx.name} at ${at}.\n` +
+				`  To create it: ownagent create ${ctx.name} --target server\n` +
+				"  (If it was created with --dir or --host, give the same --dir or --host here.)"
+		);
+	}
+	const portGiven = ctx.values.port !== undefined;
+	const givenPort = ctx.portOf(ctx.values);
+	// A --port given here replaces the old one; without it an upgrade keeps the
+	// port the agent already listens on, rather than resetting it to the default.
+	const wanted = !portGiven && previous !== "" ? portOfEnv(previous, givenPort) : givenPort;
+	// `upgrade` keeps the port it runs on, and a dry run writes nothing, so only a
+	// new agent of a real run looks for the free port it will listen on: an
+	// explicit --port is only checked, a default one may step up to 20 ports.
+	const chosen = keepToken || ctx.dryRun ? { port: wanted, shifted: false } : await portFor(ctx, wanted, portGiven);
+	const port = chosen.port;
+	// `""` asks the runtime for the first model of the first registered provider:
+	// this build has no fixed list, any catalog or custom id is allowed.
 	const model = ctx.modelText(ctx.values) ?? "";
-	const prompt = ctx.promptText(ctx.values);
-	let given = ctx.tokenText(ctx.values, keep ? "none" : "generate");
-	if (keep && given.token === "") given = { token: stored.get("AUTH_TOKEN") ?? "", generated: false };
+	const promptGiven = ctx.values.prompt !== undefined || ctx.values["prompt-file"] !== undefined;
+	const prompt = promptGiven || previous === "" ? ctx.promptText(ctx.values) : envValue(previous, "SYSTEM_PROMPT");
+	// Only a key this run was given replaces a stored one; on an upgrade the
+	// Gemini key the agent already has stays unless a flag names another.
+	const previousKey = envValue(previous, "GEMINI_API_KEY");
+	const givenKeys: ProviderKeys = { ...ctx.keys };
+	const givenKey = (givenKeys.google ?? "").trim();
+	const geminiKey = givenKey !== "" || previous === "" ? givenKey : previousKey;
+	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
+	const tokenGiven = ctx.values.token !== undefined || ctx.values["generate-token"] === true;
+	if (keepToken && given.token === "") given = { token: tokenOf(previous), generated: false };
+	const keys: ProviderKeys = { ...givenKeys };
+	if (geminiKey !== "") keys.google = geminiKey;
 	const env = deploymentEnv({
-		existing,
+		existing: previous,
 		port,
 		name: ctx.name,
 		model,
 		prompt,
 		token: given.token,
-		keys: ctx.keys
+		keys
 	});
-	const storedModel = env.get("DEFAULT_MODEL") ?? "";
 	const providers = KEYED_PROVIDERS.filter((provider) => (env.get(provider.env) ?? "") !== "").map(
 		(provider) => `${provider.label} (${provider.env})`
 	);
 
-	console.log(keep ? "\nUpgrade plan" : "\nDeploy plan");
+	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
 	console.log("  - Target: server (Node + SQLite)");
 	console.log(`  - Location: ${host === "" ? "this machine" : host} ${dir}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
+	if (chosen.shifted) console.log(`  - Port: ${wanted} is already in use, so the first free one is taken: ${port}`);
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
-	console.log(
-		`  - Default model: ${model !== "" ? model : storedModel !== "" ? storedModel : "the first model of the first provider"}`
-	);
+	console.log(`  - Port: ${port}${mark(envValue(previous, "PORT"), String(port))}`);
+	const storedModel = envValue(previous, "DEFAULT_MODEL");
+	const modelLabel = model !== "" ? model : storedModel !== "" ? storedModel : "the first model of the first provider";
+	console.log(`  - Default model: ${modelLabel}${mark(storedModel, modelLabel)}`);
 	console.log(
 		`  - Providers: ${providers.length === 0 ? "none yet (the agent exits until a key is set)" : providers.join(" · ")}`
 	);
 	console.log(
-		`  - System prompt: ${
-			prompt !== ""
-				? `${prompt.split("\n").length} lines · ${prompt.length} chars`
-				: env.get("SYSTEM_PROMPT") !== undefined
-					? "unchanged"
-					: "none (pi's default prompt)"
-		}`
+		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}` +
+			mark(envValue(previous, "SYSTEM_PROMPT"), prompt)
 	);
-	console.log(
-		`  - Auth token: ${
-			given.token === "" ? "none (anyone with the URL can use it)" : given.generated ? "generated" : `given (…${given.token.slice(-4)})`
-		}`
-	);
+	if (keepToken) {
+		console.log(
+			`  - Gemini key: ${
+				geminiKey === "" ? "none" : geminiKey === previousKey ? "kept" : "updated"
+			}`
+		);
+	} else {
+		console.log(`  - Gemini key: ${geminiKey === "" ? "none" : "given (--gemini-key or GEMINI_API_KEY)"}`);
+	}
+	console.log(`  - Auth token: ${authLine(given, { keepToken, tokenGiven, previousToken: tokenOf(previous) })}`);
+	if (keepToken && previous === "" && ctx.dryRun) {
+		console.log(`  - Note: no agent.env at ${dir} — a real upgrade stops there (ownagent create ${ctx.name} --target server)`);
+	}
 
 	// `create` stops on an agent that is already there: writing its `agent.env`
 	// would replace the token and the prompt that agent runs with. Replacing only
 	// the code is what `upgrade` is for. A dry run reads a local directory only.
-	if (!keep) {
+	if (!keepToken) {
 		const present = host === "" || !ctx.dryRun ? await agentPresent(ctx, dir) : false;
 		if (present && !ctx.dryRun) {
 			ctx.fail(
@@ -321,7 +538,7 @@ async function install(ctx: TargetContext, keep: boolean): Promise<TargetResult>
 		return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
 	}
 
-	if (given.token === "" && !keep) {
+	if (given.token === "" && !keepToken) {
 		// A server on the owner's own machine is reachable to whoever it is opened
 		// to; without a token the API is open, so say so rather than lock it silently.
 		console.log("\nNote: deploying without AUTH_TOKEN — anyone who can reach the port can use it. Lock it with `--token` or `--generate-token`.");
@@ -334,10 +551,27 @@ async function install(ctx: TargetContext, keep: boolean): Promise<TargetResult>
 
 	const started = await shellOn(ctx, `cd ${dir} && nohup node node-server.mjs >> ownagent.log 2>&1 & echo $! > pid`);
 	if (started.code !== 0) ctx.fail("Could not start the agent. Check the output above.");
-	const up = await waitForHealth(() => healthy(ctx, port));
-	console.log(`\n${keep ? "Upgraded" : "Deployed"}: ${ctx.name}`);
+	const state = await waitForStart(ctx, dir, port);
+	if (state === "down") {
+		// The process this run started is gone, so a `/health` that answered on the
+		// port belongs to someone else and says nothing about this agent.
+		const tail = await logTail(ctx, dir);
+		const conflict = tail.includes("EADDRINUSE");
+		ctx.fail(
+			`The agent ${ctx.name} exited right after it started, so it is not running.\n` +
+				(conflict ? `  Port ${port} was already in use (EADDRINUSE). Stop the other process or pass --port <port>.\n` : "") +
+				(tail === ""
+					? `  Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -n 10 ${dir}/ownagent.log`} (empty)\n`
+					: `  Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -n 10 ${dir}/ownagent.log`} (last lines):\n${tail
+							.split("\n")
+							.map((line) => `    ${line}`)
+							.join("\n")}\n`) +
+				`  What holds the port: ${host === "" ? `lsof -nP -iTCP:${port} -sTCP:LISTEN` : `ssh ${host} ss -ltnp`}`
+		);
+	}
+	console.log(`\n${keepToken ? "Upgraded" : "Deployed"}: ${ctx.name}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
-	console.log(`  - Check: ${up ? "GET /health responded" : "no response yet — check ownagent.log"}`);
+	console.log(`  - Check: ${state === "up" ? "GET /health responded" : "no response yet — check ownagent.log"}`);
 	console.log(`  - Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -f ${dir}/ownagent.log`}`);
 	if (given.token !== "") console.log(`  - API: curl -H "Authorization: Bearer <token>" http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/threads`);
 	return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };

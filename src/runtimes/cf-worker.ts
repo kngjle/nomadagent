@@ -25,13 +25,13 @@ import {
 	Agent as CoreAgent,
 	type AgentSession,
 	type AgentSessions,
-	type AgentThreads,
 	type SessionSettled,
 	type SessionSettings,
 	type SessionSummary
 } from "../agent/core.ts";
 import type { AgentRun } from "../agent/agui.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
+import { DurableThreads } from "./durable-threads.ts";
 import type { ModelInfo } from "../agent/models.ts";
 import { configuredProviders } from "../agent/models.ts";
 import { keyedProvider } from "../agent/providers.ts";
@@ -404,72 +404,6 @@ class HarnessSession implements AgentSession {
 	async wait(operationId: string, signal?: AbortSignal): Promise<SessionSettled> {
 		const settled = await this.session().wait(operationId, signal);
 		return { status: settled.status, reason: settled.reason, text: settled.text };
-	}
-}
-
-/** The object's AG-UI thread table: `agui_threads` and `agui_state` in its SQLite. */
-class DurableThreads implements AgentThreads {
-	private readonly sql: SqlStorage;
-
-	constructor(sql: SqlStorage) {
-		this.sql = sql;
-	}
-
-	async session(threadId: string): Promise<string | undefined> {
-		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)"
-		);
-		const rows = this.sql
-			.exec<{ session_id: string }>(
-				"SELECT session_id FROM agui_threads WHERE thread_id = ?",
-				threadId
-			)
-			.toArray();
-		return rows[0]?.session_id;
-	}
-
-	async link(threadId: string, sessionId: string): Promise<void> {
-		this.sql.exec(
-			"INSERT OR IGNORE INTO agui_threads (thread_id, session_id) VALUES (?, ?)",
-			threadId,
-			sessionId
-		);
-	}
-
-	async list(): Promise<string[]> {
-		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)"
-		);
-		return this.sql
-			.exec<{ thread_id: string }>("SELECT thread_id FROM agui_threads ORDER BY thread_id")
-			.toArray()
-			.map((row) => row.thread_id);
-	}
-
-	async state(threadId: string): Promise<Record<string, unknown>> {
-		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL)"
-		);
-		const rows = this.sql
-			.exec<{ state: string }>("SELECT state FROM agui_state WHERE thread_id = ?", threadId)
-			.toArray();
-		if (rows[0] === undefined) return {};
-		try {
-			const parsed: unknown = JSON.parse(rows[0].state);
-			return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-				? (parsed as Record<string, unknown>)
-				: {};
-		} catch {
-			return {};
-		}
-	}
-
-	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
-		this.sql.exec(
-			"INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)",
-			threadId,
-			JSON.stringify(state)
-		);
 	}
 }
 
