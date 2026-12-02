@@ -89,6 +89,25 @@ export interface MoveTransport {
 	threads(url: string, token: string): Promise<number>;
 }
 
+/** A window of tries: how many, and how long between them. */
+export interface Tries {
+	attempts: number;
+	delayMs: number;
+}
+
+/**
+ * The waits `move` makes around a destination it just created, each a count of
+ * tries and the pause between them (a test sets the pause to 0).
+ */
+export interface MoveTiming {
+	/** `/_export`, when the source's `AUTH_TOKEN` was just replaced. */
+	exportRetry: Tries;
+	/** `/health`, until a just-created destination answers. */
+	ready: Tries;
+	/** `/_import`, which a destination can still refuse while it settles. */
+	importRetry: Tries;
+}
+
 /** What `run` needs; everything not given is the real one. */
 export interface RunOptions {
 	targets?: readonly Target[];
@@ -97,7 +116,17 @@ export interface RunOptions {
 	 * How often to retry `/​_export` after `move` had to replace the source's
 	 * `AUTH_TOKEN`, and how long to wait between tries (a test sets 0).
 	 */
-	moveRetry?: { attempts: number; delayMs: number };
+	moveRetry?: Tries;
+	/**
+	 * How long `move` waits for a just-created destination's `/health` before
+	 * `/_import`, and between checks (a test sets the delay to 0).
+	 */
+	moveReady?: Tries;
+	/**
+	 * How often `move` retries `/_import` when a just-created destination answers
+	 * 404/502/503/504 or the connection fails, and how long between tries.
+	 */
+	moveImportRetry?: Tries;
 }
 
 /**
@@ -208,6 +237,8 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"    server reads PORT from agent.env, gcp reads the service's status.url, cf reads the account's workers.dev subdomain",
 		"  The source keeps its own AUTH_TOKEN. A cf Worker's secret cannot be read, so a new one is put on it",
 		"    unless --token gives the source's token; the destination's new token is what is printed at the end.",
+		"  A destination that was just created is given up to 30s to answer /health, and /_import is retried briefly,",
+		"    so a new Worker's edge propagation does not fail the move.",
 		"  Health and threads are then checked, and the source is deleted with --yes or after you confirm.",
 		"",
 		"Delete",
@@ -474,7 +505,8 @@ const transport: MoveTransport = {
 	},
 	async health(url) {
 		try {
-			const response = await fetch(`${url}/health`);
+			// Bounded, so one unreachable address cannot hold up the readiness wait.
+			const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(10_000) });
 			return response.ok;
 		} catch {
 			return false;
@@ -546,7 +578,87 @@ async function toTarget(targets: readonly Target[], values: Values, origin: Targ
 }
 
 /** The tries `move` makes when the source's token was just replaced: a secret takes a moment to reach the edge. */
-const MOVE_RETRY = { attempts: 6, delayMs: 2000 };
+const MOVE_EXPORT_RETRY: Tries = { attempts: 6, delayMs: 2000 };
+
+/**
+ * How long a destination that was just created gets to answer `/health`: a new
+ * Worker's `https://<name>.workers.dev` address can take a few seconds to reach
+ * every edge.
+ */
+const MOVE_READY: Tries = { attempts: 30, delayMs: 1000 };
+
+/**
+ * How often `/_import` is retried right after `create`: `/health` may be answered
+ * by one edge node while the next request still lands on another.
+ */
+const MOVE_IMPORT_RETRY: Tries = { attempts: 6, delayMs: 500 };
+
+/** One pause between tries; no call at all when a test asks for none. */
+function sleep(ms: number): Promise<void> {
+	return ms > 0 ? new Promise((settle) => setTimeout(settle, ms)) : Promise.resolve();
+}
+
+/**
+ * Waits for a destination that was just created to answer `/health`, which is
+ * the one signal both this CLI and the agent agree on. The wait ends at the
+ * first answer, so a destination that is already up costs one request.
+ */
+async function waitForHealth(
+	calls: MoveTransport,
+	url: string,
+	tries: Tries
+): Promise<{ answered: boolean; checks: number }> {
+	const attempts = Math.max(1, tries.attempts);
+	for (let check = 1; ; check++) {
+		let answered = false;
+		try {
+			answered = await calls.health(url);
+		} catch {
+			answered = false;
+		}
+		if (answered) return { answered: true, checks: check };
+		if (check >= attempts) return { answered: false, checks: check };
+		console.log(
+			`  no answer yet (${check}/${attempts}) — a new destination can take a few seconds to reach its edge; checking again in ${tries.delayMs / 1000}s`
+		);
+		await sleep(tries.delayMs);
+	}
+}
+
+/** The answers that mean "not here yet" from a destination that was just created. */
+const TRANSIENT_IMPORT_STATUSES = new Set([404, 502, 503, 504]);
+
+/** Whether `/_import` is worth another try: an edge that has not caught up, or a connection that failed. */
+function isTransientImport(error: unknown): boolean {
+	return error instanceof HttpStatusError ? TRANSIENT_IMPORT_STATUSES.has(error.status) : true;
+}
+
+/**
+ * `/_import`, retrying a destination that is still settling: a 404 or a refused
+ * connection in the seconds after `create` says where it is not yet, not that
+ * the move cannot happen.
+ */
+async function importSnapshot(
+	calls: MoveTransport,
+	url: string,
+	token: string,
+	snapshot: Snapshot,
+	tries: Tries
+): Promise<ImportResult> {
+	const attempts = Math.max(1, tries.attempts);
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await calls.import(url, token, snapshot);
+		} catch (error) {
+			if (attempt >= attempts || !isTransientImport(error)) throw error;
+			const said = error instanceof HttpStatusError ? `HTTP ${error.status}` : "a network error";
+			console.log(
+				`  /_import answered ${said} — the destination may still be settling; retrying in ${tries.delayMs / 1000}s (${attempt}/${attempts - 1})`
+			);
+			await sleep(tries.delayMs);
+		}
+	}
+}
 
 /**
  * `/_export`, waiting out the moment a just-replaced `AUTH_TOKEN` takes to reach
@@ -556,7 +668,7 @@ async function exportSnapshot(
 	calls: MoveTransport,
 	url: string,
 	token: string,
-	retry?: { attempts: number; delayMs: number }
+	retry?: Tries
 ): Promise<Snapshot> {
 	const attempts = retry === undefined ? 1 : Math.max(1, retry.attempts);
 	for (let attempt = 1; ; attempt++) {
@@ -569,9 +681,27 @@ async function exportSnapshot(
 			console.log(
 				`  /_export answered 401 — the new AUTH_TOKEN may not have reached the edge yet; retrying in ${delay / 1000}s (${attempt}/${attempts - 1})`
 			);
-			await new Promise((settle) => setTimeout(settle, delay));
+			await sleep(delay);
 		}
 	}
+}
+
+/**
+ * What `move` says when the destination exists but holds none of the memory:
+ * the source still has all of it, so nothing was lost, and the empty
+ * destination is the one thing that has to be cleaned up.
+ */
+function destinationLeftBehind(
+	run: { name: string; destinationKey: string; token: string; originKey: string; replacedToken: boolean; sourceToken: string },
+	reason: string
+): void {
+	console.error(`\n${reason}`);
+	console.error(
+		`  It was created on ${run.destinationKey}${run.token === "" ? " without an AUTH_TOKEN" : ` with this AUTH_TOKEN: ${run.token}`}`
+	);
+	console.error(`  The source (${run.originKey}) was left in place and still holds all of its memory.`);
+	console.error(`  To remove the destination: ownagent delete ${run.name} --target ${run.destinationKey}`);
+	if (run.replacedToken) console.error(`  The source Worker's AUTH_TOKEN is now the new one: ${run.sourceToken}`);
 }
 
 async function move(
@@ -579,7 +709,7 @@ async function move(
 	values: Values,
 	targets: readonly Target[],
 	calls: MoveTransport,
-	retry: { attempts: number; delayMs: number }
+	timing: MoveTiming
 ): Promise<CommandResult> {
 	const name = await nameOf("move", positionals);
 	const origin = await fromTarget(targets, values);
@@ -592,7 +722,7 @@ async function move(
 	console.log(`  - Agent: ${name}`);
 	console.log(`  - From: ${origin.key} → to: ${destination.key}`);
 	console.log(
-		"  - Order: source /_export → create destination (its own new AUTH_TOKEN) → destination /_import → health and threads check → delete source"
+		"  - Order: source /_export → create destination (its own new AUTH_TOKEN) → wait for its /health → destination /_import → threads check → delete source"
 	);
 	console.log(
 		`  - Source token: ${
@@ -626,7 +756,7 @@ async function move(
 	}
 
 	console.log(`\nExporting memory from the source: ${sourceUrl}/_export`);
-	const snapshot = await exportSnapshot(calls, sourceUrl, sourceToken, replacedToken ? retry : undefined);
+	const snapshot = await exportSnapshot(calls, sourceUrl, sourceToken, replacedToken ? timing.exportRetry : undefined);
 	console.log(
 		`  conversations ${snapshot.conversations.length} · entries ${snapshot.entries.length} · documents ${snapshot.documents.length} · MCP ${snapshot.mcp.length}`
 	);
@@ -644,8 +774,38 @@ async function move(
 		console.log("\nThe destination was created without an AUTH_TOKEN — anyone with its URL can use it.");
 	}
 
+	// A destination created a moment ago is not necessarily reachable yet — a new
+	// Worker's address can take a few seconds to reach every edge — so the memory
+	// waits for it instead of arriving as a 404.
+	console.log(`\nWaiting for the destination to answer: ${created.url}/health`);
+	const readiness = await waitForHealth(calls, created.url, timing.ready);
+	const about = {
+		name,
+		destinationKey: destination.key,
+		token: destinationToken,
+		originKey: origin.key,
+		replacedToken,
+		sourceToken
+	};
+	if (!readiness.answered) {
+		const waited = ((timing.ready.attempts - 1) * timing.ready.delayMs) / 1000;
+		destinationLeftBehind(about, `The destination did not answer /health within ${waited}s: ${created.url}/health`);
+		return { code: 1 };
+	}
+	if (readiness.checks > 1) {
+		const took = ((readiness.checks - 1) * timing.ready.delayMs) / 1000;
+		console.log(`  ready after ${took}s (${readiness.checks} checks)`);
+	}
+
 	console.log(`\nImporting memory into the destination: ${created.url}/_import`);
-	const imported = await calls.import(created.url, destinationToken, snapshot);
+	let imported: ImportResult;
+	try {
+		imported = await importSnapshot(calls, created.url, destinationToken, snapshot, timing.importRetry);
+	} catch (error) {
+		const said = error instanceof Error ? error.message : String(error);
+		destinationLeftBehind(about, `The destination refused to import the memory: ${said}`);
+		return { code: 1 };
+	}
 	console.log(
 		`  conversations ${imported.conversations} · entries ${imported.entries} · documents ${imported.documents} · MCP ${imported.mcp} (${imported.skipped} already present, untouched)`
 	);
@@ -716,7 +876,12 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
 	if (command === "list") return listAgents(targets, values);
 	if (command === "upgrade") return upgrade(rest, values, targets);
 	if (command === "delete" || command === "remove") return remove(rest, values, targets);
-	if (command === "move") return move(rest, values, targets, calls, options.moveRetry ?? MOVE_RETRY);
+	if (command === "move")
+		return move(rest, values, targets, calls, {
+			exportRetry: options.moveRetry ?? MOVE_EXPORT_RETRY,
+			ready: options.moveReady ?? MOVE_READY,
+			importRetry: options.moveImportRetry ?? MOVE_IMPORT_RETRY
+		});
 	console.error(`\nUnknown command: ${command}`);
 	console.log(usage(targets));
 	return { code: 1 };
