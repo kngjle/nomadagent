@@ -127,22 +127,65 @@ function inUseHere(port: number): Promise<boolean> {
 	});
 }
 
-/** Whether `port` on the `--host` machine is taken: a listening socket there, as `ss`/`netstat` lists it. */
-async function inUseRemote(ctx: TargetContext, host: string, port: number): Promise<boolean> {
-	const probe = `{ ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null; } | grep -qE "[:.]${port}[[:space:]]"`;
-	const got = await ctx.capture("ssh", [host, probe], `ssh ${host} ss -ltn`);
-	return got.code === 0;
+/** How many ports a `create` with no `--port` tries: 8787 through 8806. */
+const PORT_SPAN = 20;
+
+/** Every port an `ss`/`netstat` listening-socket listing names (`0.0.0.0:8787`, `[::]:8787`, `*.8787`). */
+function listeningPorts(listing: string): Set<number> {
+	const ports = new Set<number>();
+	for (const match of listing.matchAll(/[:.](\d+)(?=\s|$)/gm)) {
+		const port = Number(match[1]);
+		if (port >= 1 && port <= 65535) ports.add(port);
+	}
+	return ports;
 }
 
 /**
- * Whether `port` is already taken: on this machine, or on the `--host` machine.
- * `create` asks this before it writes anything, so a deploy does not land in a
- * directory that can never serve.
+ * Which of the `span` ports from `first` another process already holds: on this
+ * machine a loopback TCP connect answers for each, and on the `--host` machine
+ * one listing of its listening sockets answers for all of them.
  */
-async function portInUse(ctx: TargetContext, port: number): Promise<boolean> {
+async function takenPorts(ctx: TargetContext, first: number, span: number): Promise<Set<number>> {
+	const candidates = Array.from({ length: span }, (_given, step) => first + step).filter((port) => port <= 65535);
 	const host = hostOf(ctx);
-	if (host === "") return inUseHere(port);
-	return inUseRemote(ctx, host, port);
+	if (host === "") {
+		const answers = await Promise.all(candidates.map(inUseHere));
+		return new Set(candidates.filter((_port, index) => answers[index] === true));
+	}
+	const got = await ctx.capture("ssh", [host, "{ ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null; }"], `ssh ${host} ss -ltn`);
+	const listening = listeningPorts(got.output);
+	return new Set(candidates.filter((port) => listening.has(port)));
+}
+
+/**
+ * The port to deploy on. `--port` names one and it is kept as given: a taken
+ * port stops the deploy instead of quietly moving to another. Without it the
+ * default 8787 and the 19 ports after it are tried in order, so an agent — or
+ * anything else — already on 8787 does not keep a new one from starting.
+ *
+ * This runs before `agent.env` and `data/` are written: a port another process
+ * holds would leave a directory that can never serve, and that process'
+ * `/health` would answer for it.
+ */
+async function portFor(ctx: TargetContext, wanted: number, named: boolean): Promise<{ port: number; shifted: boolean }> {
+	const span = named ? 1 : PORT_SPAN;
+	const taken = await takenPorts(ctx, wanted, span);
+	const last = Math.min(wanted + span - 1, 65535);
+	let port = wanted;
+	while (port <= last && taken.has(port)) port++;
+	if (port > last) {
+		const host = hostOf(ctx);
+		const range = named ? String(wanted) : `${wanted}-${last}`;
+		ctx.fail(
+			(named
+				? `Port ${wanted} is already in use. Stop the other process or pass --port <port>.\n`
+				: `Ports ${wanted} to ${last} are all in use, so there is no port for ${ctx.name}.\n` +
+					"  Pass --port <port> to use a port you know is free.\n") +
+				"  Nothing was written and no process was started.\n" +
+				`  To see what holds ${named ? "it" : "them"}: ${host === "" ? `lsof -nP -iTCP:${range} -sTCP:LISTEN` : `ssh ${host} ss -ltnp`}`
+		);
+	}
+	return { port, shifted: port !== wanted };
 }
 
 /** Start the process in a directory and write its pid: the same command locally and over SSH. */
@@ -324,7 +367,12 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	}
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
-	const port = ctx.portOf(ctx.values);
+	const wanted = ctx.portOf(ctx.values);
+	const named = ctx.values.port !== undefined;
+	// `upgrade` keeps the port it runs on, and a dry run writes nothing, so only a
+	// new agent of a real run looks for the free port it will listen on.
+	const chosen = keepToken || ctx.dryRun ? { port: wanted, shifted: false } : await portFor(ctx, wanted, named);
+	const port = chosen.port;
 	const model = ctx.modelText(ctx.values, MODELS) ?? MODELS[0];
 	const prompt = ctx.promptText(ctx.values);
 	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
@@ -333,6 +381,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	console.log("  - Target: server (Node + SQLite)");
 	console.log(`  - Location: ${host === "" ? "this machine" : host} ${dir}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
+	if (chosen.shifted) console.log(`  - Port: ${wanted} is already in use, so the first free one is taken: ${port}`);
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
 	console.log(`  - Default model: ${model}`);
 	console.log(
@@ -372,17 +421,6 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	if (ctx.dryRun) {
 		console.log("\nDry run. No file was written and no process was started.");
 		return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
-	}
-
-	// A port another process already holds would leave a written directory that
-	// can never serve, and that process' `/health` would answer for it. So a new
-	// deployment asks before it writes `agent.env` and `data/`.
-	if (!keepToken && (await portInUse(ctx, port))) {
-		ctx.fail(
-			`Port ${port} is already in use. Stop the other process or pass --port <port>.\n` +
-				"  Nothing was written and no process was started.\n" +
-				`  To see what holds it: ${host === "" ? `lsof -nP -iTCP:${port} -sTCP:LISTEN` : `ssh ${host} ss -ltnp`}`
-		);
 	}
 
 	if (given.token === "" && !keepToken) {
