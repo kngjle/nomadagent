@@ -73,6 +73,16 @@ anything and prints the `ownagent upgrade <name> --target <target>` command, whi
 code and keeps the conversations, the memory and the `AUTH_TOKEN`. A new agent takes a new name, or
 the old one is deleted first.
 
+The `server` target also keeps off a port another process already holds: the port is checked before
+`agent.env` and `data/` are written (over SSH too, with `--host`), so a deploy does not leave a
+directory that can never serve. A `create` with no `--port` tries `8787` and the 19 ports after it
+and takes the first free one, so an agent already on the default port does not keep a new one from
+starting (all 20 taken stops it, and says which range it looked at); a `--port` you name is kept as
+given, and a taken one stops the deploy instead of quietly moving to another port. And once it
+starts, the process it launched has to be the one that answers `GET /health`; a process that died on
+its way up (a port it could not take, a key it could not use) is reported with the last lines of
+`ownagent.log` rather than passing on another server's answer.
+
 `list` asks each target where its own agents are, so it needs no local state: `cf` reads the
 account's Workers through the Cloudflare API and keeps the ones whose settings bind the `AGENT`
 Durable Object, `gcp` lists Cloud Run services and keeps the ones whose container uses an agent's
