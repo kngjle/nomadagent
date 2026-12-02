@@ -11,7 +11,7 @@
  * check runs there.
  */
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
@@ -21,16 +21,23 @@ import {
 	type SourceLookup,
 	type Target,
 	type TargetContext,
+	type TargetList,
+	type TargetListContext,
 	type TargetResult
 } from "../kit.ts";
 
 /** The Gemini models a plain server runs; the first is the default. */
 const MODELS = GEMINI_MODELS.map((model) => model.id);
 
+/** Where the agents sit: `--dir` (default `~/.ownagent`) + `/agents`. */
+function agentsRoot(ctx: TargetContext | TargetListContext): string {
+	const root = ctx.textOf(ctx.values, "dir", "--dir") || join(homedir(), ".ownagent");
+	return join(root, "agents");
+}
+
 /** Where one agent's files live on its host. */
 function agentDir(ctx: TargetContext): string {
-	const root = ctx.textOf(ctx.values, "dir", "--dir") || join(homedir(), ".ownagent");
-	return `${root}/agents/${ctx.name}`;
+	return join(agentsRoot(ctx), ctx.name);
 }
 
 /** The SSH destination, when the agent runs on another machine. */
@@ -391,6 +398,116 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 	};
 }
 
+/** One agent found under `agents/`: its directory, its `agent.env` text, and whether its process answers. */
+interface Scanned {
+	dir: string;
+	env: string;
+	running: boolean;
+}
+
+/** Whether the process a `pid` file names is still there: `kill -0` only asks. */
+function pidAlive(pidPath: string): boolean {
+	if (!existsSync(pidPath)) return false;
+	const pid = Number(readFileSync(pidPath, "utf8").trim());
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// A process of another user answers EPERM: it is there, just not ours to signal.
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * The scan a remote host runs: every `agents/<name>` holding an `agent.env`, its
+ * text, and whether its pid answers — one SSH round trip for the whole list.
+ */
+function scanScript(root: string): string {
+	return (
+		`for dir in ${quote(root)}/*; do ` +
+		`[ -f "$dir/agent.env" ] || continue; ` +
+		`printf '@@agent %s\\n' "$dir"; ` +
+		`cat "$dir/agent.env"; ` +
+		`printf '@@pid '; ` +
+		`if [ -f "$dir/pid" ] && kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then echo running; else echo stopped; fi; ` +
+		`done`
+	);
+}
+
+/** What `scanScript` printed, back as agents. */
+function scanned(text: string): Scanned[] {
+	const found: Scanned[] = [];
+	let current: Scanned | undefined;
+	let env: string[] = [];
+	const keep = (): void => {
+		if (current === undefined) return;
+		found.push({ ...current, env: env.join("\n") });
+	};
+	for (const line of text.split("\n")) {
+		if (line.startsWith("@@agent ")) {
+			keep();
+			current = { dir: line.slice("@@agent ".length).trim(), env: "", running: false };
+			env = [];
+		} else if (line.startsWith("@@pid ") && current !== undefined) {
+			current.running = line.slice("@@pid ".length).trim() === "running";
+		} else if (current !== undefined) {
+			env.push(line);
+		}
+	}
+	keep();
+	return found;
+}
+
+/** Every agent on this machine, or on `--host`: the directories that hold an `agent.env`, and their state. */
+async function scan(ctx: TargetListContext): Promise<{ found: Scanned[]; problem?: string }> {
+	const root = agentsRoot(ctx);
+	const host = ctx.textOf(ctx.values, "host", "--host");
+	if (host === "") {
+		if (!existsSync(root)) return { found: [] };
+		let entries;
+		try {
+			entries = readdirSync(root, { withFileTypes: true });
+		} catch {
+			return { found: [], problem: `${root} could not be read` };
+		}
+		const found: Scanned[] = [];
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const dir = join(root, entry.name);
+			const envPath = join(dir, "agent.env");
+			if (!existsSync(envPath)) continue;
+			found.push({ dir, env: readFileSync(envPath, "utf8"), running: pidAlive(join(dir, "pid")) });
+		}
+		return { found: found.sort((one, two) => one.dir.localeCompare(two.dir)) };
+	}
+	const got = await ctx.capture("ssh", [host, scanScript(root)], `ssh ${host} scan ${root}`, undefined, false);
+	if (got.code !== 0) return { found: [], problem: `ssh ${host} could not read ${root}` };
+	return { found: scanned(got.output) };
+}
+
+/**
+ * `list`: the agents under `agents/` — `--dir`, default `~/.ownagent` — on this
+ * machine or on `--host`. Each `agent.env` gives the name, port and model; its
+ * `pid` says whether the process still answers.
+ */
+async function list(ctx: TargetListContext): Promise<TargetList> {
+	const host = ctx.textOf(ctx.values, "host", "--host");
+	const all = await scan(ctx);
+	if (all.problem !== undefined) return { agents: [], skipped: all.problem };
+	const where = `http://${host === "" ? "127.0.0.1" : hostName(host)}`;
+	const agents = all.found.map((entry) => {
+		const port = envValue(entry.env, "PORT") || String(ctx.portOf(ctx.values));
+		const model = envValue(entry.env, "DEFAULT_MODEL");
+		return {
+			name: envValue(entry.env, "AGENT_NAME") || basename(entry.dir),
+			url: `${where}:${port}`,
+			details: [entry.running ? "running" : "stopped", ...(model === "" ? [] : [`model ${model}`])]
+		};
+	});
+	return { agents };
+}
+
 export const server: Target = {
 	key: "server",
 	title: "Your server (Node + SQLite)",
@@ -400,5 +517,6 @@ export const server: Target = {
 	deploy: (ctx) => install(ctx, false),
 	upgrade: (ctx) => install(ctx, true),
 	destroy,
-	locate
+	locate,
+	list
 };
