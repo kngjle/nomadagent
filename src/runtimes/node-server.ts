@@ -304,6 +304,7 @@ function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultMo
 			await agent.toggleExtension(name, enabled);
 			return extensions();
 		},
+		threadHistory: (id, limit) => agent.threadHistory(id, limit),
 		mcpState: () => mcp.state(),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),

@@ -6,7 +6,7 @@
  * AG-UI names the resources, so the routes do too: a conversation is a
  * thread (`GET /threads`), and a turn on it is a run (`POST /run`).
  */
-import { isRecord, runAgentInput, type AgentRun } from "./agui.ts";
+import { isRecord, runAgentInput, type AgentRun, type AgUiMessage } from "./agui.ts";
 import type { ExtensionsState } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
 import type { McpState } from "./mcp.ts";
@@ -24,6 +24,17 @@ export interface ThreadInfo {
 	lastAnswer?: string;
 }
 
+/**
+ * One conversation as `GET /threads/:id` returns it: the newest part of its
+ * transcript, the thread's state, and the id the request named.
+ */
+export interface ThreadHistory {
+	/** A session id from `GET /threads`, or a thread id a run was mapped to. */
+	id: string;
+	messages: AgUiMessage[];
+	state: Record<string, unknown>;
+}
+
 /** What the routes need from the runtime: the agent, as an HTTP caller sees it. */
 export interface AgentApi {
 	/** The models `GET /models` lists, with this deployment's default. */
@@ -34,6 +45,8 @@ export interface AgentApi {
 	extensionsState(): Promise<ExtensionsState>;
 	/** `POST /extensions/:name/toggle`: switch one bundled package extension. */
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
+	/** `GET /threads/:id`: one thread's transcript and state, or nothing when it is not there. */
+	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -153,6 +166,7 @@ export async function handle(
 	const guarded =
 		(url.pathname === "/models" && request.method === "GET") ||
 		(url.pathname === "/threads" && request.method === "GET") ||
+		(url.pathname.startsWith("/threads/") && request.method === "GET") ||
 		(url.pathname === "/run" && request.method === "POST") ||
 		(url.pathname === "/_export" && request.method === "GET") ||
 		(url.pathname === "/_import" && request.method === "POST") ||
@@ -272,6 +286,31 @@ export async function handle(
 
 	if (url.pathname === "/threads" && request.method === "GET") {
 		return Response.json({ threads: await agent.listThreads() });
+	}
+
+	// One conversation's transcript, for a client that opens it: the newest
+	// entries (50 by default, `?limit=` asks for another count up to 500).
+	const threadRoute = /^\/threads\/([^/]+)$/.exec(url.pathname);
+	if (threadRoute !== null && request.method === "GET") {
+		let id: string;
+		try {
+			id = decodeURIComponent(threadRoute[1] ?? "");
+		} catch {
+			return new Response("Not found", { status: 404 });
+		}
+		const raw = url.searchParams.get("limit");
+		let limit: number | undefined;
+		if (raw !== null) {
+			limit = Number(raw);
+			if (!Number.isInteger(limit) || limit < 1) {
+				return Response.json({ error: "limit must be a positive integer" }, { status: 400 });
+			}
+		}
+		const history = await agent.threadHistory(id, limit);
+		if (history === undefined) {
+			return Response.json({ error: "thread not found" }, { status: 404 });
+		}
+		return Response.json(history);
 	}
 
 	if (url.pathname === "/run" && request.method === "POST") {
