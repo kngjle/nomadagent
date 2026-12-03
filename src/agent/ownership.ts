@@ -10,9 +10,10 @@
  *
  * The snapshot is pi's own records — conversations, entries, tasks,
  * submissions, documents — plus the agent's own tables beside them (AG-UI
- * threads and their titles, remote MCP servers). Restoring writes them back through
- * `Storage.commit()`, the one write path every backend implements, so the
- * target runtime needs no knowledge of where the state came from.
+ * threads and their titles, remote MCP servers, and which bundled extensions
+ * are switched on). Restoring writes them back through `Storage.commit()`, the
+ * one write path every backend implements, so the target runtime needs no
+ * knowledge of where the state came from.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -29,6 +30,7 @@ import type {
 	TaskRecord
 } from "@earendil-works/pi-durable";
 import type { AgentThreads } from "./core.ts";
+import type { ExtensionRow, ExtensionStore } from "./extensions.ts";
 import type { McpRow, McpStore } from "./mcp.ts";
 
 /** The name this document gives itself, so an import can refuse a stranger's JSON. */
@@ -79,6 +81,8 @@ export interface Snapshot {
 	 */
 	readonly titles: readonly SnapshotTitle[];
 	readonly mcp: readonly McpRow[];
+	/** The bundled extensions' switches; left out by a build that carries none. */
+	readonly extensions?: readonly ExtensionRow[];
 }
 
 /** What a runtime keeps, as this module uses it. */
@@ -89,6 +93,8 @@ export interface OwnedState {
 	readonly threads: AgentThreads;
 	/** The remote MCP servers this agent remembers. */
 	readonly mcp: McpStore;
+	/** Which bundled package extensions are on; a runtime without any leaves it out. */
+	readonly extensions?: ExtensionStore;
 }
 
 /** How many records one commit carries, so a big agent still imports in pieces. */
@@ -108,6 +114,8 @@ export interface ImportResult {
 	threads: number;
 	titles: number;
 	mcp: number;
+	/** Bundled extension switches carried over. */
+	extensions: number;
 	/** Records the target already held, left as they were. */
 	skipped: number;
 }
@@ -223,6 +231,10 @@ export async function exportSnapshot(
 	}
 	titles.sort((left, right) => Number(left.conversationId) - Number(right.conversationId));
 
+	// The package extensions' switches are the same kind of row: read through
+	// the store that keeps them, and left out by a runtime that has none.
+	const extensions = state.extensions === undefined ? undefined : await state.extensions.list();
+
 	return {
 		format: SNAPSHOT_FORMAT,
 		version: SNAPSHOT_VERSION,
@@ -235,7 +247,8 @@ export async function exportSnapshot(
 		documents,
 		threads,
 		titles,
-		mcp
+		mcp,
+		...(extensions === undefined ? {} : { extensions })
 	};
 }
 
@@ -301,6 +314,7 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 		threads: 0,
 		titles: 0,
 		mcp: 0,
+		extensions: 0,
 		skipped: 0
 	};
 
@@ -415,6 +429,16 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 		}
 		await state.mcp.put(server);
 		result.mcp += 1;
+	}
+
+	// A switch is a setting, not a record: the snapshot's is authoritative, so a
+	// moved agent keeps the switches it was left at. Writing one again is harmless,
+	// which also means a target that already ran once still takes the source's.
+	if (state.extensions !== undefined) {
+		for (const row of snapshot.extensions ?? []) {
+			await state.extensions.put(row);
+			result.extensions += 1;
+		}
 	}
 
 	return result;

@@ -7,6 +7,7 @@
  * thread (`GET /threads`), and a turn on it is a run (`POST /run`).
  */
 import { isRecord, runAgentInput, type AgentRun, type AgUiMessage } from "./agui.ts";
+import type { ExtensionsState } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
 import type { McpState } from "./mcp.ts";
 import { isSnapshot, type ImportResult, type Snapshot } from "./ownership.ts";
@@ -47,6 +48,10 @@ export interface AgentApi {
 	modelList(): { default: string; models: readonly ModelInfo[] };
 	/** `GET /threads`: the newest threads, each with the conversation behind it. */
 	listThreads(): Promise<ThreadInfo[]>;
+	/** `GET /extensions`: the bundled package extensions and the MCP servers, as one list. */
+	extensionsState(): Promise<ExtensionsState>;
+	/** `POST /extensions/:name/toggle`: switch one bundled package extension. */
+	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	/** `GET /threads/:id`: one thread's transcript and state, or nothing when it is not there. */
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
@@ -85,7 +90,8 @@ export const CORS = {
 
 /**
  * Whether `request` may reach the agent's own routes: `GET /models`,
- * `GET /threads`, `POST /run`, and the MCP switchboard.
+ * `GET /threads`, `POST /run`, and the extensions switchboard (the unified
+ * `/extensions` plus the MCP routes it still serves).
  * Without `AUTH_TOKEN` every caller may; with it, only a request
  * that carries it as `Authorization: Bearer <token>`.
  */
@@ -171,6 +177,8 @@ export async function handle(
 		(url.pathname === "/run" && request.method === "POST") ||
 		(url.pathname === "/_export" && request.method === "GET") ||
 		(url.pathname === "/_import" && request.method === "POST") ||
+		url.pathname === "/extensions" ||
+		url.pathname.startsWith("/extensions/") ||
 		url.pathname === "/mcp" ||
 		url.pathname.startsWith("/mcp/");
 	if (guarded && !(await authorized(request, env))) {
@@ -204,6 +212,27 @@ export async function handle(
 			return Response.json(await ownership.import(body));
 		} catch (error) {
 			return Response.json({ error: message(error) }, { status: 409 });
+		}
+	}
+
+	if (url.pathname === "/extensions" && request.method === "GET") {
+		return Response.json(await agent.extensionsState());
+	}
+
+	// The package extensions' switch. The MCP half of the same list keeps its own
+	// routes below, because adding, reconnecting and deleting are its own work.
+	const extensionRoute = /^\/extensions\/([^/]+)\/toggle$/.exec(url.pathname);
+	if (extensionRoute !== null && request.method === "POST") {
+		const name = decodeURIComponent(extensionRoute[1] ?? "");
+		const body = await jsonBody(request);
+		if ("error" in body) return Response.json({ error: body.error }, { status: 400 });
+		if (typeof body.value.enabled !== "boolean") {
+			return Response.json({ error: "enabled must be a boolean" }, { status: 400 });
+		}
+		try {
+			return Response.json(await agent.toggleExtension(name, body.value.enabled));
+		} catch (error) {
+			return Response.json({ error: message(error) }, { status: 400 });
 		}
 	}
 

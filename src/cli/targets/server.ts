@@ -15,10 +15,13 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
+import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
+	type AgentReach,
 	type SourceFound,
 	type SourceLookup,
+	type StoredExtensions,
 	type Target,
 	type TargetContext,
 	type TargetList,
@@ -59,6 +62,8 @@ function envText(input: {
 	model: string;
 	prompt: string;
 	name: string;
+	/** The `--ext` list as JSON text (`extensionsValue`), or `""` when there are none. */
+	extensions: string;
 }): string {
 	const lines = [
 		`STORAGE=sqlite`,
@@ -70,6 +75,7 @@ function envText(input: {
 		`GEMINI_API_KEY=${quote(input.geminiKey)}`,
 		`AUTH_TOKEN=${quote(input.token)}`
 	];
+	if (input.extensions !== "") lines.push(`${EXTENSIONS_VAR}=${quote(input.extensions)}`);
 	if (input.prompt !== "") lines.push(`SYSTEM_PROMPT=${quote(input.prompt)}`);
 	return `${lines.join("\n")}\n`;
 }
@@ -426,6 +432,10 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
 	const tokenGiven = ctx.values.token !== undefined || ctx.values["generate-token"] === true;
 	if (keepToken && given.token === "") given = { token: tokenOf(previous), generated: false };
+	// An upgrade without --ext keeps the list the agent's agent.env records, so
+	// the code it bundles and the record it writes stay in step.
+	const extensions = carriedSpecs(ctx.values, specsOfValue(envValue(previous, EXTENSIONS_VAR)));
+	const recordedExtensions = extensionsValue(extensions);
 
 	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
 	console.log("  - Target: server (Node + SQLite)");
@@ -435,6 +445,15 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
 	console.log(`  - Port: ${port}${mark(envValue(previous, "PORT"), String(port))}`);
 	console.log(`  - Default model: ${model}${mark(envValue(previous, "DEFAULT_MODEL"), model)}`);
+	console.log(
+		`  - Extensions: ${
+			extensions.length === 0
+				? `none${ctx.values["no-ext"] === true ? " (--no-ext: the list is cleared)" : ""}`
+				: `${extensions.join(", ")} (bundled into node-server.mjs)${
+						ctx.values.ext === undefined ? ` — kept from ${EXTENSIONS_VAR} in agent.env` : ""
+					}`
+		}`
+	);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}` +
 			mark(envValue(previous, "SYSTEM_PROMPT"), prompt)
@@ -487,8 +506,16 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		console.log("\nNote: deploying without AUTH_TOKEN — anyone who can reach the port can use it. Lock it with `--token` or `--generate-token`.");
 	}
 
-	const bundle = await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
-	const env = envText({ port, geminiKey, token: given.token, model, prompt, name: ctx.name });
+	const bundle =
+		extensions.length === 0
+			? await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs")
+			: await bundleExtensions({
+					packageRoot: ctx.packageRoot,
+					specs: extensions,
+					target: "node-server",
+					cwd: ctx.cwd
+				});
+	const env = envText({ port, geminiKey, token: given.token, model, prompt, name: ctx.name, extensions: recordedExtensions });
 	if (host === "") writeLocal(ctx, dir, env, bundle);
 	else await writeRemote(ctx, host, dir, env, bundle);
 
@@ -688,6 +715,31 @@ async function list(ctx: TargetListContext): Promise<TargetList> {
 	return { agents };
 }
 
+/**
+ * The `--ext` list this agent records: `PACKAGE_EXTENSIONS` in the `agent.env`
+ * a deploy wrote in its directory, on this machine or over SSH.
+ */
+async function installedExtensions(ctx: TargetContext): Promise<StoredExtensions> {
+	const dir = agentDir(ctx);
+	const host = hostOf(ctx);
+	const text = await envOf(ctx, dir);
+	const at = host === "" ? dir : `${host}:${dir}`;
+	const from = `agent.env in ${at} (${EXTENSIONS_VAR})`;
+	if (text === "") return { specs: [], from, error: `no agent.env at ${at}` };
+	return { specs: specsOfValue(envValue(text, EXTENSIONS_VAR)), from };
+}
+
+/** Where this agent answers and the token that opens it, without stopping when it cannot be read. */
+async function reach(ctx: TargetContext): Promise<AgentReach> {
+	const dir = agentDir(ctx);
+	const host = hostOf(ctx);
+	const text = await envOf(ctx, dir);
+	const at = host === "" ? dir : `${host}:${dir}`;
+	if (text === "") return { url: "", token: "", error: `no agent.env at ${at}` };
+	const where = host === "" ? "127.0.0.1" : hostName(host);
+	return { url: `http://${where}:${envValue(text, "PORT") || String(ctx.portOf(ctx.values))}`, token: tokenOf(text) };
+}
+
 export const server: Target = {
 	key: "server",
 	title: "Your server (Node + SQLite)",
@@ -698,5 +750,7 @@ export const server: Target = {
 	upgrade: (ctx) => install(ctx, true),
 	destroy,
 	locate,
-	list
+	list,
+	installedExtensions,
+	reach
 };

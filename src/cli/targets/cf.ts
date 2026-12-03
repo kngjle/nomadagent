@@ -17,11 +17,14 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { WORKERS_AI_MODELS } from "../../agent/models.ts";
+import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
+	type AgentReach,
 	type ListedAgent,
 	type SourceFound,
 	type SourceLookup,
+	type StoredExtensions,
 	type Target,
 	type TargetContext,
 	type TargetList,
@@ -104,11 +107,50 @@ function hint(output: string): void {
 }
 
 /** Everything both `create` and `upgrade` need staged for wrangler. */
-async function prepare(ctx: TargetContext, vars: Vars): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf> }> {
-	await ctx.ensureBundle(ctx.packageRoot, "cf-worker.mjs");
-	const dir = ctx.stage(ctx.packageRoot, ["dist/cf-worker.mjs"], { "wrangler.jsonc": wranglerConfig(ctx.name, vars) });
+async function prepare(
+	ctx: TargetContext,
+	vars: Vars,
+	specs: readonly string[]
+): Promise<{ dir: string; wrangler: ReturnType<typeof wranglerOf>; extensions: readonly string[] }> {
+	const extensions = specs;
+	const wrangler = wranglerOf(ctx);
+	// `--ext`: one bundle carrying the extensions replaces the prebuilt Worker.
+	// A dry run plans only, so it stages the config without building anything.
+	if (extensions.length > 0 && !ctx.dryRun) {
+		console.log(
+			`\nBundling ${extensions.length} extension${extensions.length === 1 ? "" : "s"} into dist/cf-worker.mjs: ${extensions.join(", ")}`
+		);
+		const bundle = await bundleExtensions({
+			packageRoot: ctx.packageRoot,
+			specs: extensions,
+			target: "cf-worker",
+			cwd: ctx.cwd
+		});
+		const dir = ctx.stage(ctx.packageRoot, [], {
+			"wrangler.jsonc": wranglerConfig(ctx.name, vars),
+			"dist/cf-worker.mjs": readFileSync(bundle, "utf8")
+		});
+		return { dir, wrangler, extensions };
+	}
+	if (extensions.length === 0) await ctx.ensureBundle(ctx.packageRoot, "cf-worker.mjs");
+	const dir = ctx.stage(ctx.packageRoot, extensions.length === 0 ? ["dist/cf-worker.mjs"] : [], {
+		"wrangler.jsonc": wranglerConfig(ctx.name, vars)
+	});
 	// wrangler reads `main` from this copy, so the staged bundle keeps its path (`dist/cf-worker.mjs`).
-	return { dir, wrangler: wranglerOf(ctx) };
+	return { dir, wrangler, extensions };
+}
+
+/** The `Extensions:` line of a deploy or upgrade plan. */
+function extensionLine(specs: readonly string[]): string {
+	return specs.length === 0 ? "none" : `${specs.join(", ")} (bundled into dist/cf-worker.mjs)`;
+}
+
+/** Where a plan's extension list came from: given on this command line, kept, or cleared. */
+function extensionSource(ctx: TargetContext, specs: readonly string[]): string {
+	if (ctx.values["no-ext"] === true) return " (--no-ext: the extension list is cleared)";
+	if (ctx.values.ext !== undefined) return " (given with --ext: it replaces the old list)";
+	if (specs.length === 0) return " (none recorded on this Worker)";
+	return ` (kept from the Worker's ${EXTENSIONS_VAR} var: an upgrade without --ext keeps them)`;
 }
 
 /** The `.workers.dev` URL wrangler printed, or the shape one would have. */
@@ -158,7 +200,12 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	const vars: Vars = { AGENT_NAME: ctx.name, AUTH_TOKEN: token };
 	if (model !== undefined) vars.DEFAULT_MODEL = model;
 	if (prompt !== "") vars.SYSTEM_PROMPT = prompt;
-	const { dir, wrangler } = await prepare(ctx, vars);
+	// The build's own record of `--ext`, so a later upgrade keeps the extensions
+	// and `GET /extensions` can name the specifier behind each one.
+	const specs = carriedSpecs(ctx.values, []);
+	const recorded = extensionsValue(specs);
+	if (recorded !== "") vars[EXTENSIONS_VAR] = recorded;
+	const { dir, wrangler, extensions } = await prepare(ctx, vars, specs);
 
 	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name];
 	const shown = `${wrangler.shown} deploy dist/cf-worker.mjs --name ${ctx.name}`;
@@ -168,6 +215,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Worker: ${ctx.name}`);
 	console.log("  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)");
 	console.log(`  - Default model: ${model ?? `${MODELS[0]} (runtime default)`}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
@@ -244,6 +292,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 
 	const kept: Vars = "bindings" in read ? { ...read.bindings.vars } : {};
 	const secretToken = "bindings" in read && read.bindings.secrets.includes("AUTH_TOKEN");
+	const specs = carriedSpecs(ctx.values, specsOfValue(kept[EXTENSIONS_VAR] ?? ""));
 	const vars: Vars = { ...kept, AGENT_NAME: ctx.name };
 	if (model !== undefined) vars.DEFAULT_MODEL = model;
 	if (prompt !== "") vars.SYSTEM_PROMPT = prompt;
@@ -251,8 +300,12 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	// A secret keeps its name: a var cannot be written beside it, and its value
 	// cannot be read, so it is left exactly as it is.
 	else if (secretToken) delete vars.AUTH_TOKEN;
+	// The list this deploy bundles is the one the next upgrade will read back.
+	const recorded = extensionsValue(specs);
+	if (recorded === "") delete vars[EXTENSIONS_VAR];
+	else vars[EXTENSIONS_VAR] = recorded;
 	const switching = secretToken && token !== "";
-	const { dir } = await prepare(ctx, vars);
+	const { dir, extensions } = await prepare(ctx, vars, specs);
 
 	const args = [...wrangler.prefix, "deploy", "dist/cf-worker.mjs", "--name", ctx.name];
 	const shown = `${wrangler.shown} deploy dist/cf-worker.mjs --name ${ctx.name}`;
@@ -282,6 +335,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		}`
 	);
 	console.log("  - Replaced: the Worker code (dist/cf-worker.mjs)");
+	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log("\nCommands to run");
 	console.log(`  ${shown}`);
 	if (switching) console.log("  DELETE /accounts/<id>/workers/scripts/" + ctx.name + "/secrets/AUTH_TOKEN   (only its name, not its value, comes off)");
@@ -716,6 +770,43 @@ async function list(ctx: TargetListContext): Promise<TargetList> {
 	return { agents };
 }
 
+/**
+ * The `--ext` list this Worker was deployed with: the `PACKAGE_EXTENSIONS` var
+ * `deploy` and `upgrade` write beside the token. It is read the same way an
+ * upgrade reads the token, so a Worker the API cannot describe says why.
+ */
+async function installedExtensions(ctx: TargetContext): Promise<StoredExtensions> {
+	const wrangler = wranglerOf(ctx);
+	const read = await workerBindings(ctx, wrangler);
+	const from = `the Worker's vars (${EXTENSIONS_VAR})`;
+	if ("error" in read) {
+		return {
+			specs: [],
+			from,
+			error: read.notFound ? `no Worker named ${ctx.name} was found` : `the Worker's settings could not be read: ${read.error}`
+		};
+	}
+	return { specs: specsOfValue(read.bindings.vars[EXTENSIONS_VAR] ?? ""), from };
+}
+
+/** Where this Worker answers and the token that opens it, without stopping when it cannot be read. */
+async function reach(ctx: TargetContext): Promise<AgentReach> {
+	const wrangler = wranglerOf(ctx);
+	const subdomain = await workersDevSubdomain(ctx, wrangler);
+	if (subdomain === "") return { url: "", token: "", error: "the account's workers.dev subdomain could not be read" };
+	const host = subdomain.endsWith(".workers.dev") ? subdomain : `${subdomain}.workers.dev`;
+	const url = `https://${ctx.name}.${host}`;
+	const read = await workerBindings(ctx, wrangler);
+	if ("error" in read) {
+		return { url, token: "", error: read.notFound ? `no Worker named ${ctx.name} was found` : `the Worker's settings could not be read: ${read.error}` };
+	}
+	const token = read.bindings.vars.AUTH_TOKEN ?? "";
+	if (read.bindings.secrets.includes("AUTH_TOKEN")) {
+		return { url, token: "", error: `AUTH_TOKEN is a secret on this Worker, so it cannot be read back — pass --token to ask the agent for its switches` };
+	}
+	return { url, token };
+}
+
 export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
@@ -726,5 +817,7 @@ export const cf: Target = {
 	upgrade,
 	destroy,
 	locate,
-	list
+	list,
+	installedExtensions,
+	reach
 };

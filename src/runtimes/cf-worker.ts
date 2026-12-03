@@ -31,6 +31,13 @@ import {
 	type ConversationSummary
 } from "../agent/core.ts";
 import type { AgentRun } from "../agent/agui.ts";
+import {
+	SqlExtensionStore,
+	bundledExtensions,
+	extensionsState,
+	type ExtensionsState
+} from "../agent/extensions.ts";
+import { workerBuiltins } from "../agent/builtins.worker.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { DurableThreads } from "./durable-threads.ts";
 import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
@@ -73,6 +80,8 @@ const INSTANCE = "agent";
  */
 interface AgentRpc {
 	listThreads(): Promise<ThreadInfo[]>;
+	extensionsState(): Promise<ExtensionsState>;
+	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
@@ -118,6 +127,8 @@ function workerApi(env: Env): AgentApi {
 			return { default: model.id, models: MODELS };
 		},
 		listThreads: () => agentFor(env).listThreads(),
+		extensionsState: () => agentFor(env).extensionsState(),
+		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
 		threadHistory: (id, limit) => agentFor(env).threadHistory(id, limit),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
@@ -182,6 +193,9 @@ export class Agent extends DurableObject<Env> {
 	/** The remote MCP servers this object has, restored on every wake. */
 	mcp = new Mcp(new SqlMcpStore(this.ctx.storage.sql), this.registry);
 
+	/** The bundled package extensions' switches, in this object's SQLite. */
+	extensions = new SqlExtensionStore(this.ctx.storage.sql);
+
 	/** The runtime-independent agent: conversations, model choice, AG-UI runs. */
 	agent = new CoreAgent({
 		conversations: new HarnessConversations(this.harness),
@@ -189,7 +203,15 @@ export class Agent extends DurableObject<Env> {
 		models: MODELS,
 		switchable: this.switchable,
 		defaultModel: this.defaultModel,
-		systemPrompt: this.env.SYSTEM_PROMPT ?? ""
+		systemPrompt: this.env.SYSTEM_PROMPT ?? "",
+		// What `ownagent create --ext` bundled into this Worker (none otherwise),
+		// and the one built-in a Worker can host (`tool-search`).
+		extensions: {
+			bundled: bundledExtensions(),
+			builtins: workerBuiltins(),
+			store: this.extensions,
+			registry: this.registry
+		}
 	});
 
 	constructor(ctx: DurableObjectState, env: Env) {
@@ -197,8 +219,10 @@ export class Agent extends DurableObject<Env> {
 		// The tools stored for each enabled server are installed before the first
 		// request; the network refresh follows without holding a request up.
 		// Nothing is registered by default: a fresh object has no tools at all.
-		void this.mcp
-			.restore()
+		// The bundled package extensions come first, with the switch each was left on.
+		void this.agent
+			.restoreExtensions()
+			.then(() => this.mcp.restore())
 			.then(() => this.mcp.refreshAll())
 			.catch(() => undefined);
 	}
@@ -213,7 +237,12 @@ export class Agent extends DurableObject<Env> {
 	/** `GET /_export`: the whole of this object's state as one snapshot. */
 	async exportState(): Promise<Snapshot> {
 		return exportSnapshot(
-			{ storage: await this.piStorage(), threads: this.threads, mcp: new SqlMcpStore(this.ctx.storage.sql) },
+			{
+				storage: await this.piStorage(),
+				threads: this.threads,
+				mcp: new SqlMcpStore(this.ctx.storage.sql),
+				extensions: this.extensions
+			},
 			{
 				...(this.env.AGENT_NAME === undefined ? {} : { name: this.env.AGENT_NAME }),
 				model: this.defaultModel.id,
@@ -225,13 +254,31 @@ export class Agent extends DurableObject<Env> {
 	/** `POST /_import`: write a snapshot back into this object's storage. */
 	async importState(snapshot: Snapshot): Promise<ImportResult> {
 		const result = await importSnapshot(
-			{ storage: await this.piStorage(), threads: this.threads, mcp: new SqlMcpStore(this.ctx.storage.sql) },
+			{
+				storage: await this.piStorage(),
+				threads: this.threads,
+				mcp: new SqlMcpStore(this.ctx.storage.sql),
+				extensions: this.extensions
+			},
 			snapshot
 		);
 		// The snapshot may have brought MCP servers: install what they list.
 		await this.mcp.restore();
 		void this.mcp.refreshAll().catch(() => undefined);
+		// ...and bundled extension switches: install or uninstall to match.
+		await this.agent.restoreExtensions();
 		return result;
+	}
+
+	/** `GET /extensions`: the package extensions and the MCP servers, as one list. */
+	async extensionsState(): Promise<ExtensionsState> {
+		return extensionsState(await this.agent.extensionState(), await this.mcp.state());
+	}
+
+	/** `POST /extensions/:name/toggle`: switch one bundled package extension. */
+	async toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState> {
+		await this.agent.toggleExtension(name, enabled);
+		return this.extensionsState();
 	}
 
 	/** `GET /mcp`: MCP servers and the live tool list. */

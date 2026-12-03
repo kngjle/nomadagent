@@ -22,18 +22,21 @@
 		"dev": "STORAGE=memory node --watch src/runtimes/node-server.ts",
 		"prepack": "npm run build",
 		"check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
-		"test": "node test/ownership-test.mjs && node test/core-test.mjs && node test/thread-title-test.mjs && node test/routes-test.mjs && node test/ui-test.mjs && node test/ui-mcp-test.mjs && node test/firestore-test.mjs && node test/cf-worker-test.mjs && node test/server-test.mjs && node test/cli-test.mjs"
+		"test": "node test/ownership-test.mjs && node test/core-test.mjs && node test/thread-title-test.mjs && node test/routes-test.mjs && node test/ui-test.mjs && node test/firestore-test.mjs && node test/cf-worker-test.mjs && node test/server-test.mjs && node test/extensions-test.mjs && node test/cli-test.mjs && node test/ui-mcp-test.mjs"
+	},
+	"dependencies": {
+		"esbuild": "^0.28.2"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^5.20261123.1",
 		"@earendil-works/chord": "1.6.0",
 		"@earendil-works/pi-ai": "1.6.0",
+		"@earendil-works/pi-codemode": "1.6.0",
 		"@earendil-works/pi-durable": "1.6.0",
 		"@earendil-works/pi-schema": "1.6.0",
 		"@modelcontextprotocol/client": "^2.4.0",
 		"@types/node": "^26.6.11",
 		"agents": "0.34.0",
-		"esbuild": "^0.28.2",
 		"typescript": "^5.9.3",
 		"wrangler": "4.166.0"
 	}

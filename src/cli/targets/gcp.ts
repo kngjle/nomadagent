@@ -10,15 +10,18 @@
  * `--max-instances=1` is not a cost choice: pi keeps one process writing a
  * storage at a time, so the agent runs as one instance.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GEMINI_MODELS } from "../../agent/models.ts";
+import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
+	type AgentReach,
 	type ListedAgent,
 	type SourceFound,
 	type SourceLookup,
+	type StoredExtensions,
 	type Target,
 	type TargetContext,
 	type TargetList,
@@ -82,6 +85,8 @@ function envFileText(input: {
 	token: string;
 	geminiKey: string;
 	name: string;
+	/** The `--ext` list as JSON text (`extensionsValue`), or `""` when there are none. */
+	extensions: string;
 	mask?: boolean;
 }): string {
 	const lines = [
@@ -93,6 +98,7 @@ function envFileText(input: {
 		`DEFAULT_MODEL: ${JSON.stringify(input.model)}`,
 		`AGENT_NAME: ${JSON.stringify(input.name)}`
 	];
+	if (input.extensions !== "") lines.push(`${EXTENSIONS_VAR}: ${JSON.stringify(input.extensions)}`);
 	if (input.prompt !== "") lines.push(`SYSTEM_PROMPT: ${JSON.stringify(input.prompt)}`);
 	return `${lines.join("\n")}\n`;
 }
@@ -110,6 +116,31 @@ function plannedSteps(input: { name: string; project: string; region: string; da
 		`GET ${indexes}  (only the ones still building · wait until READY)`,
 		`gcloud run services describe ${input.name} --region=${input.region}${flag} --format=value(status.url)`
 	];
+}
+
+/** The `Extensions:` line of a deploy or upgrade plan. */
+function extensionLine(specs: readonly string[]): string {
+	return specs.length === 0 ? "none" : `${specs.join(", ")} (bundled into dist/node-server.mjs)`;
+}
+
+/** Where a plan's extension list came from: given on this command line, kept, or cleared. */
+function extensionSource(ctx: TargetContext, specs: readonly string[]): string {
+	if (ctx.values["no-ext"] === true) return " (--no-ext: the extension list is cleared)";
+	if (ctx.values.ext !== undefined) return " (given with --ext: it replaces the old list)";
+	if (specs.length === 0) return " (none recorded on this service)";
+	return ` (kept from the service's ${EXTENSIONS_VAR} environment: an upgrade without --ext keeps them)`;
+}
+
+/**
+ * A `--update-env-vars` that carries `value` whole: gcloud separates entries
+ * with commas unless a delimiter is named (`^<char>^`), so one the JSON cannot
+ * contain is chosen — a JSON list has commas in it whenever it has two entries.
+ */
+function envUpdateArg(name: string, value: string): string {
+	for (const delimiter of [";", "|", "!", "#", "%", "&", "+"]) {
+		if (!value.includes(delimiter)) return `--update-env-vars=^${delimiter}^${name}=${value}`;
+	}
+	return `--update-env-vars=${name}=${value.replace(/,/g, "\\,")}`;
 }
 
 /**
@@ -292,14 +323,30 @@ async function runDeploy(
 		prompt: string;
 		token: string;
 		geminiKey: string;
+		/** The extensions this image bundles, which the service records in `PACKAGE_EXTENSIONS`. */
+		extensions: readonly string[];
 		/** `false` keeps the service's current environment (an upgrade). */
 		withEnv: boolean;
 	}
 ): Promise<string> {
 	await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
-	const dir = ctx.stage(ctx.packageRoot, ["dist/node-server.mjs", "Dockerfile", ".dockerignore"], {
-		".gcloudignore": GCLOUDIGNORE
-	});
+	const extensions = input.extensions;
+	// `--ext`: a bundle carrying the extensions replaces the prebuilt server in
+	// the build context, so the image needs nothing else.
+	const server =
+		extensions.length === 0
+			? null
+			: await bundleExtensions({
+					packageRoot: ctx.packageRoot,
+					specs: extensions,
+					target: "node-server",
+					cwd: ctx.cwd
+				});
+	const files = server === null ? ["dist/node-server.mjs", "Dockerfile", ".dockerignore"] : ["Dockerfile", ".dockerignore"];
+	const dir = ctx.stage(ctx.packageRoot, files, {
+		".gcloudignore": GCLOUDIGNORE,
+			...(server === null ? {} : { "dist/node-server.mjs": readFileSync(server, "utf8") })
+		});
 	const args = [
 		"run",
 		"deploy",
@@ -313,6 +360,13 @@ async function runDeploy(
 		"--timeout=3600",
 		"--memory=512Mi"
 	];
+	// An upgrade writes no env file, so the one value this run changes — the
+	// extension list — is updated on its own; every other variable stays as the
+	// service has it.
+	if (!input.withEnv) {
+		const recorded = extensionsValue(input.extensions);
+		args.push(recorded === "" ? `--remove-env-vars=${EXTENSIONS_VAR}` : envUpdateArg(EXTENSIONS_VAR, recorded));
+	}
 	let envDir: string | undefined;
 	try {
 		if (input.withEnv) {
@@ -327,7 +381,8 @@ async function runDeploy(
 					prompt: input.prompt,
 					token: input.token,
 					geminiKey: input.geminiKey,
-					name: ctx.name
+					name: ctx.name,
+					extensions: extensionsValue(input.extensions)
 				}),
 				{ mode: 0o600 }
 			);
@@ -369,6 +424,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	const { token, generated } = ctx.tokenText(ctx.values);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
 	const database = databaseOf(ctx);
+	const extensions = carriedSpecs(ctx.values, []);
 	await ensureGcloud(ctx);
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
@@ -386,6 +442,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · asked for before the deploy, READY checked after it)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
 	console.log(`  - Default model: ${model}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
@@ -395,7 +452,17 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log("\ngcloud commands to run");
 	for (const line of plannedSteps({ name: ctx.name, project: shownProject, region, database })) console.log(`  ${line}`);
 	console.log("\nEnvironment file (--env-vars-file)");
-	for (const line of envFileText({ project: shownProject, database, model, prompt, token, geminiKey, name: ctx.name, mask: true }).split("\n")) {
+	for (const line of envFileText({
+		project: shownProject,
+		database,
+		model,
+		prompt,
+		token,
+		geminiKey,
+		name: ctx.name,
+		extensions: extensionsValue(extensions),
+		mask: true
+	}).split("\n")) {
 		if (line !== "") console.log(`  ${line}`);
 	}
 
@@ -434,7 +501,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	}
 
 	const prepared = await prepareProject(ctx, { project, region, database });
-	const url = await runDeploy(ctx, { project, region, model, prompt, token, geminiKey, withEnv: true });
+	const url = await runDeploy(ctx, { project, region, model, prompt, token, geminiKey, extensions, withEnv: true });
 	await finishIndexes(ctx, { project, database, ...prepared });
 
 	console.log(`\nDeployed: ${ctx.name}`);
@@ -454,6 +521,24 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
 	const shownProject = project === "" ? "<gcloud default project>" : project;
+	// The list this service records is what an upgrade without --ext keeps.
+	const read = await readService(ctx, { project, region });
+	const stored = "service" in read ? specsOfValue(envIn(read.service, EXTENSIONS_VAR)) : [];
+	const extensions = carriedSpecs(ctx.values, stored);
+	if ("error" in read && ctx.values.ext === undefined && ctx.values["no-ext"] !== true) {
+		const detail = read.error;
+		if (!ctx.dryRun) {
+			ctx.fail(
+				`${detail}\n` +
+					"  Nothing was deployed: an upgrade without --ext keeps the extensions the service records,\n" +
+					"  and without reading that list it would drop them.\n" +
+					`  Name the list yourself: ownagent upgrade ${ctx.name} --target gcp --ext <pkg|path> ...\n` +
+					"  Or upgrade without extensions: --no-ext\n" +
+					`  Or create it: ownagent create ${ctx.name} --target gcp`
+			);
+		}
+		console.log(`\nNote: ${detail} A real run stops here instead of dropping the extension list.`);
+	}
 
 	console.log("\nUpgrade plan");
 	console.log("  - Target: gcp (Cloud Run + Firestore)");
@@ -461,10 +546,13 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	console.log(`  - Kept: conversations and memory in Firestore database ${database}, the service's environment (AUTH_TOKEN, Gemini key, prompt)`);
 	console.log("  - Replaced: the container image (dist/node-server.mjs)");
 	console.log(`  - Default model: ${model ?? "unchanged"}`);
+	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log("\nCommands to run");
 	console.log(
 		`  gcloud run deploy ${ctx.name} --source . --region=${region} --project=${shownProject} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi`
 	);
+	if (extensionsValue(extensions) === "") console.log(`  --remove-env-vars=${EXTENSIONS_VAR}`);
+	else console.log(`  ${envUpdateArg(EXTENSIONS_VAR, extensionsValue(extensions))}  (the only environment value this run changes)`);
 
 	if (ctx.dryRun) {
 		console.log("\nDry run. Nothing was deployed.");
@@ -472,7 +560,8 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	}
 
 	// No env file: Cloud Run keeps the environment the service already has, so
-	// the token and the Gemini key survive the new image.
+	// the token and the Gemini key survive the new image. Only the extension
+	// list is set, because this run may have changed it.
 	const url = await runDeploy(ctx, {
 		project,
 		region,
@@ -480,6 +569,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		prompt: "",
 		token: "",
 		geminiKey: "",
+		extensions,
 		withEnv: false
 	});
 	console.log(`\nUpgraded: ${ctx.name}`);
@@ -572,29 +662,29 @@ async function destroy(ctx: TargetContext): Promise<void> {
 }
 
 /**
- * Find the agent that already runs as a Cloud Run service: `status.url` is where
- * it answers, and the `AUTH_TOKEN` is one of the container's environment values
- * (`--env-vars-file` is what `deploy` writes, so a `describe` reads it back).
+ * One Cloud Run service as `describe --format=json` answers it, or why it could
+ * not be read. No message and no stop: `locate` turns a failure into its own
+ * advice, and `ext` reads the same service for its extension list.
  */
-async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
-	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
-	await ensureGcloud(ctx);
-	await ensureGcloudAuth(ctx);
-	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
-	const projectArgs = project === "" ? [] : [`--project=${project}`];
-	const shown = `gcloud run services describe ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --format=json`;
+async function readService(
+	ctx: TargetContext,
+	input: { project: string; region: string }
+): Promise<{ service: unknown; url: string } | { error: string; missing: boolean }> {
+	const projectArgs = input.project === "" ? [] : [`--project=${input.project}`];
+	const shown = `gcloud run services describe ${ctx.name} --region=${input.region}${input.project === "" ? "" : ` --project=${input.project}`} --format=json`;
 	const described = await ctx.capture(
 		"gcloud",
-		["run", "services", "describe", ctx.name, `--region=${region}`, ...projectArgs, "--format=json"],
+		["run", "services", "describe", ctx.name, `--region=${input.region}`, ...projectArgs, "--format=json"],
 		shown
 	);
 	const missing = /could not be found|not found|not_found|does not exist/i.test(described.output);
 	if (described.code !== 0 || missing) {
 		if (!missing) gcpHint(described.output);
-		ctx.fail(
-			`Could not read the Cloud Run service ${ctx.name} in ${region}${project === "" ? "" : ` (project ${project})`}, so its URL is unknown.\n` +
-				"  If it runs in another region or project, give --region or --project."
-		);
+		const last = described.output.trim().split("\n").filter((line) => line.trim() !== "").pop() ?? "";
+		return {
+			error: missing ? `no Cloud Run service named ${ctx.name} was found` : `gcloud could not read the service${last === "" ? "" : `: ${last}`}`,
+			missing
+		};
 	}
 	const start = described.output.indexOf("{");
 	let service: unknown;
@@ -604,9 +694,31 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 		service = undefined;
 	}
 	const url = (at(service, ["status", "url"]) || at(service, ["status", "address", "url"])).replace(/\/+$/, "");
-	const token = envIn(service, "AUTH_TOKEN");
+	return { service, url };
+}
+
+/**
+ * Find the agent that already runs as a Cloud Run service: `status.url` is where
+ * it answers, and the `AUTH_TOKEN` is one of the container's environment values
+ * (`--env-vars-file` is what `deploy` writes, so a `describe` reads it back).
+ */
+async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound> {
+	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
+	await ensureGcloud(ctx);
+	await ensureGcloudAuth(ctx);
+	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
+	const read = await readService(ctx, { project, region });
+	if ("error" in read) {
+		ctx.fail(
+			`Could not read the Cloud Run service ${ctx.name} in ${region}${project === "" ? "" : ` (project ${project})`}, so its URL is unknown.\n` +
+				`  ${read.error}\n` +
+				"  If it runs in another region or project, give --region or --project."
+		);
+	}
+	const url = read.url;
+	const token = envIn(read.service, "AUTH_TOKEN");
 	if (url === "") {
-		ctx.fail(`The Cloud Run service ${ctx.name} was read but has no URL in it.\n  Check it: ${shown}`);
+		ctx.fail(`The Cloud Run service ${ctx.name} was read but has no URL in it.\n  Check it: gcloud run services describe ${ctx.name} --region=${region}`);
 	}
 	return { url, token: want.token ? token : "" };
 }
@@ -717,6 +829,32 @@ async function list(ctx: TargetListContext): Promise<TargetList> {
 	return { agents };
 }
 
+/**
+ * The `--ext` list this service records: the `PACKAGE_EXTENSIONS` environment
+ * value `deploy` writes and `upgrade` updates, read back from `describe`.
+ */
+async function installedExtensions(ctx: TargetContext): Promise<StoredExtensions> {
+	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
+	await ensureGcloud(ctx);
+	await ensureGcloudAuth(ctx);
+	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
+	const read = await readService(ctx, { project, region });
+	const from = `the service's environment (${EXTENSIONS_VAR})`;
+	if ("error" in read) return { specs: [], from, error: read.error };
+	return { specs: specsOfValue(envIn(read.service, EXTENSIONS_VAR)), from };
+}
+
+/** Where this service answers and the token that opens it, without stopping when it cannot be read. */
+async function reach(ctx: TargetContext): Promise<AgentReach> {
+	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
+	await ensureGcloud(ctx);
+	await ensureGcloudAuth(ctx);
+	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
+	const read = await readService(ctx, { project, region });
+	if ("error" in read) return { url: "", token: "", error: read.error };
+	return { url: read.url, token: envIn(read.service, "AUTH_TOKEN") };
+}
+
 export const gcp: Target = {
 	key: "gcp",
 	title: "GCP Cloud Run + Firestore",
@@ -728,5 +866,7 @@ export const gcp: Target = {
 	upgrade,
 	destroy,
 	locate,
-	list
+	list,
+	installedExtensions,
+	reach
 };
