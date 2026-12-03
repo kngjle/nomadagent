@@ -188,13 +188,15 @@ Do not do that on a public address.
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and with its last answer |
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
-| `POST /_import` | Restore a snapshot (records already present are skipped; extension switches are re-applied) |
-| `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names |
+| `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
+| `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names and a package's settings (a secret only as "saved", never its value) |
 | `POST /extensions/:name/toggle` | Switch one extension on or off (`{ enabled }`), built-in or bundled |
+| `POST /extensions/:name/config` | Save settings a package extension asked for (`{ config: { key: value } }`; a key left out keeps its value) |
+| `/ext/<name>/*` | A package extension's own routes — see [Extensions](#extensions) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
 | `POST /mcp/:id/toggle` · `POST /mcp/:id/refresh` · `DELETE /mcp/:id` | Enable or disable, reconnect, remove an MCP server |
 
-Everything except `/` and `/health` needs `Authorization: Bearer <AUTH_TOKEN>`.
+Everything except `/`, `/health` and `/ext/<name>/*` needs `Authorization: Bearer <AUTH_TOKEN>`.
 
 ## Extensions
 
@@ -240,6 +242,36 @@ from `node_modules` there.
 
 Each switch lives in the agent's database — the Durable Object's SQLite, the server's SQLite file,
 or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it when the agent moves.
+
+### Settings and routes
+
+An `ownagent` extension is a `pi-durable` `Extension` with two optional additions; one that has
+neither is a plain `pi-durable` extension and works as before:
+
+```ts
+export default {
+  ...piExtension,                       // name, tools, sections, hooks, tasks, …
+  config: [                             // the owner fills these in the Extensions drawer
+    { key: "apiKey", label: "API key", secret: true },
+    { key: "channel", label: "Channel" }
+  ],
+  fetch: async (request, ctx) => {      // /ext/<name>/… , with the request as it was sent
+    const detail = await ctx.run({ threadId: "inbox", message: request.headers.get("X-Text") ?? "" });
+    ctx.waitUntil(sendReceipt(detail.text));   // background work the runtime keeps alive
+    return Response.json({ ok: true });
+  }
+};
+```
+
+- `ctx.config` is every saved setting, secrets included. `GET /extensions` shows non-secret values
+  and only whether a secret is saved, so a key never travels back to a browser.
+- `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
+  the same thread mapping and model choice `POST /run` uses.
+- `ctx.waitUntil()` keeps work going after the response: a Durable Object's `ctx.waitUntil` on
+  Cloudflare, logged-and-continued in the Node server.
+- `/ext/<name>/*` is **not** behind `AUTH_TOKEN`: it is for webhooks, whose sender verifies itself
+  (a signature over the exact bytes, so the request reaches `fetch` untouched). An unknown name or
+  an extension without `fetch` is 404; a switched-off one is 503, so its webhook stops with it.
 
 ```bash
 curl https://mybot.xxx.workers.dev/health
@@ -319,7 +351,7 @@ src/
 │   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /extensions · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
-│   ├── extensions.ts     bundled package extensions and their switches
+│   ├── extensions.ts     built-in and bundled package extensions, their switches, settings and /ext/<name>
 │   ├── builtins.node.ts  built-in extensions of a Node runtime (coding-tools · tool-search · codemode)
 │   ├── builtins.worker.ts built-in extensions of a Worker (tool-search)
 │   └── ui.ts             the single-page web chat
