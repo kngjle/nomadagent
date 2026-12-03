@@ -171,11 +171,6 @@ try {
 		threads.threads[0].title === "안녕, 내 에이전트",
 		JSON.stringify(threads.threads[0])
 	);
-	check(
-		"제목이 있으면 마지막 답을 읽지 않는다",
-		threads.threads[0].lastAnswer === undefined,
-		JSON.stringify(threads.threads[0])
-	);
 
 	// One conversation read back whole: the request the chat page opens a
 	// saved conversation with, over the real store.

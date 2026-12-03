@@ -979,12 +979,12 @@ function renderThreads(){
     var item=document.createElement("button");item.type="button";item.className="thread-item";
     if(info.id===threadId)item.classList.add("active");
     var label=document.createElement("span");label.className="t-label";
-    var title=(info.title||info.lastAnswer||"").replace(/\\s+/g," ").trim();
+    var title=(info.title||"").replace(/\\s+/g," ").trim();
     label.textContent=title||"New conversation";
     item.appendChild(label);
-    /* The sidebar names a conversation by its first prompt, or by its last
-       answer for one from before titles were saved, never by its id. The only
-       second line it ever shows is that the run is still going. */
+    /* The sidebar names a conversation by its first prompt, and one from before
+       titles were saved has none to show, never by its id. The only second line
+       it ever shows is that the run is still going. */
     if(info.busy){
       var meta=document.createElement("span");meta.className="t-meta";
       meta.textContent="running";
@@ -1013,7 +1013,7 @@ function loadThreads(){
    the next run merges into. A reply for a thread the page has left (another
    was picked, or New chat) is dropped, so a slow fetch cannot draw into the
    wrong conversation. The sidebar names a conversation by its first prompt,
-   and one from before titles were saved by its last answer. */
+   and one from before titles were saved has none to show. */
 function loadHistory(id){
   return fetch("/threads/"+encodeURIComponent(id),{headers:headers()}).then(function(r){
     if(r.status===401){

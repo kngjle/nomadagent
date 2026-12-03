@@ -3,9 +3,9 @@
 //   node test/thread-title-test.mjs
 //  - 첫 질문이 threads 의 title 로 저장된다 (공백은 하나로, 120자까지).
 //  - 두 번째 질문은 이미 있는 title 을 덮어쓰지 않는다 (저장소가 첫 제목을 지킨다).
-//  - GET /threads 는 title 이 있으면 entries 를 읽지 않고, 없는 옛 대화만 lastAnswer 로 찾는다.
+//  - GET /threads 는 제목을 threads 에서 한 번에 읽고, 기록은 읽지 않는다(제목이 없는 옛 대화는 빈 제목).
 //  - Firestore 스레드 표가 제목을 저장하고 한 번에 읽는다.
-//  - 채팅 페이지는 title 을 먼저, 없으면 lastAnswer 를 보여 준다.
+//  - 채팅 페이지는 title 만 보여 주고, 없는 대화는 New conversation 이다.
 import { Agent } from "../src/agent/core.ts";
 import { GEMINI_MODELS } from "../src/agent/models.ts";
 import { runAgentInput } from "../src/agent/agui.ts";
@@ -230,12 +230,10 @@ const list = await agent.listThreads();
 const byId = new Map(list.map((info) => [info.id, info]));
 check("대화는 실행이 받은 threadId 로 온다", byId.has("thr-1") && byId.has("thr-2"), list.map((info) => info.id).join(","));
 check("제목이 있는 대화는 title 로 온다", byId.get("thr-1")?.title === "첫 질문입니다 반가워요", JSON.stringify(byId.get("thr-1")));
-check("제목이 있으면 기록을 읽지 않는다", !w.entriesCalls.has("1"), `${w.entriesCalls.get("1")}회`);
-check("제목이 있으면 lastAnswer 도 쓰지 않는다", byId.get("thr-1")?.lastAnswer === undefined, JSON.stringify(byId.get("thr-1")));
 check("제목은 목록에서 우선이다", byId.get("thr-2")?.title?.length === 120, JSON.stringify(byId.get("thr-2")));
-check("제목이 없는 옛 대화는 마지막 답으로 온다", byId.get("4")?.lastAnswer === "옛 대화의 마지막 답", JSON.stringify(byId.get("4")));
-check("제목이 없을 때만 기록을 한 번 읽는다", w.entriesCalls.get("4") === 1, `${w.entriesCalls.get("4")}회`);
-check("제목이 없는 대화에는 title 이 없다", byId.get("4")?.title === undefined, JSON.stringify(byId.get("4")));
+check("제목이 없는 옛 대화는 빈 제목으로 온다", byId.get("4")?.title === "", JSON.stringify(byId.get("4")));
+check("어떤 대화도 lastAnswer 를 갖지 않는다", list.every((info) => !("lastAnswer" in info)), JSON.stringify(list));
+check("GET /threads 는 기록을 한 번도 읽지 않는다", w.entriesCalls.size === 0, `${[...w.entriesCalls]}회`);
 
 // ── 숫자 threadId (pi 세션 id) 로 온 실행 ──────────────────────────────
 // 링크가 없는 대화라도 제목은 그 이름(session id)으로 목록에 보인다.
@@ -390,7 +388,11 @@ check(
 
 // ── 채팅 페이지 ────────────────────────────────────────────────────────
 const html = page("mybot");
-check("사이드바는 title 을 먼저, 없으면 lastAnswer 를 쓴다", html.includes("info.title||info.lastAnswer"), "renderThreads");
+check(
+	"사이드바는 저장된 title 로 부르고 기록에서 답을 찾지 않는다",
+	html.includes('var title=(info.title||"")') && !html.includes("lastAnswer"),
+	"renderThreads"
+);
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

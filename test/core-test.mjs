@@ -30,12 +30,7 @@ function fakeSessions(rows) {
 			throw new Error("listThreads 는 대화를 만들지 않는다");
 		},
 		get(id) {
-			const row = rows.find((item) => item.id === id);
-			return {
-				id,
-				exists: async () => row !== undefined,
-				entries: async () => ({ items: row?.entries ?? [] })
-			};
+			throw new Error(`listThreads 는 기록을 읽지 않는다 (session ${id})`);
 		},
 		list: async () => rows.map((row) => ({ id: row.id, parent: row.parent, busy: row.busy ?? false }))
 	};
@@ -75,7 +70,7 @@ function agentWith({ sessions, threads }) {
 	});
 }
 
-/** One assistant entry, the way `lastAnswer` reads an answer. */
+/** One assistant entry of a transcript. */
 function answer(text) {
 	return {
 		id: 1,
@@ -91,16 +86,8 @@ const C = "c4a5b6d7-e8f9-4a0b-9c1d-2e3f4a5b6c7d";
 
 // ── threadId 로 이름 붙이기 ─────────────────────────────────────────────
 const agent = agentWith({
-	sessions: fakeSessions([
-		{ id: "1" },
-		{ id: "2", entries: [answer("두 번째 대화의 답")] },
-		{ id: "3", parent: "2" }
-	]),
-	threads: fakeThreads([
-		[A, "1"],
-		[B, "2"],
-		[C, "3"]
-	])
+	sessions: fakeSessions([{ id: "1" }, { id: "2" }, { id: "3", parent: "2" }]),
+	threads: fakeThreads([[A, "1"], [B, "2"], [C, "3"]], [[B, "두 번째 대화의 제목"]])
 });
 const threads = await agent.listThreads();
 check(
@@ -114,20 +101,17 @@ check(
 	threads.map((info) => info.id).join(",")
 );
 check("parent 도 threadId 로 바뀐다", threads[2]?.parent === B, JSON.stringify(threads[2]));
-check("마지막 답은 그대로 온다", threads[1]?.lastAnswer === "두 번째 대화의 답", JSON.stringify(threads[1]));
+check("저장된 제목이 그대로 온다", threads[1]?.title === "두 번째 대화의 제목", JSON.stringify(threads[1]));
+check("제목이 없는 대화는 빈 제목으로 온다", threads[0]?.title === "" && threads[2]?.title === "", JSON.stringify(threads));
 
 // ── 저장된 제목이 있으면 그 대화는 기록을 읽지 않는다 ────────────────────
 const titledAgent = agentWith({
-	sessions: fakeSessions([{ id: "1" }, { id: "2", entries: [answer("두 번째 대화의 답")] }]),
+	sessions: fakeSessions([{ id: "1" }, { id: "2" }]),
 	threads: fakeThreads([[A, "1"], [B, "2"]], [[B, "첫 질문으로 붙인 제목"]])
 });
 const titled = await titledAgent.listThreads();
 check("제목이 있으면 그 제목으로 부른다", titled[1]?.title === "첫 질문으로 붙인 제목", JSON.stringify(titled[1]));
-check(
-	"제목이 있는 대화는 마지막 답을 읽지 않는다",
-	titled[1]?.lastAnswer === undefined && titled[0]?.lastAnswer === undefined,
-	JSON.stringify(titled)
-);
+check("제목이 없는 대화도 빈 제목일 뿐 기록을 읽지 않는다", titled[0]?.title === "", JSON.stringify(titled[0]));
 
 // ── 이름이 없을 때 ──────────────────────────────────────────────────────
 // 숫자 threadId 는 pi 의 session id 다: 링크가 없어도 그 id 의 제목을 찾는다.
@@ -138,7 +122,7 @@ const selfNamed = agentWith({
 const named = await selfNamed.listThreads();
 check("스레드가 없는 세션은 session id 로 제목을 찾는다", named[0]?.title === "숫자 id 로 붙인 제목", JSON.stringify(named));
 
-const orphan = agentWith({ sessions: fakeSessions([{ id: "7", entries: [answer("혼자 남은 대화")] }]), threads: fakeThreads([]) });
+const orphan = agentWith({ sessions: fakeSessions([{ id: "7" }]), threads: fakeThreads([]) });
 const orphaned = await orphan.listThreads();
 check("threadId 가 없으면 session id 로 남는다", orphaned[0]?.id === "7", JSON.stringify(orphaned));
 
@@ -224,24 +208,21 @@ function drawSidebar(list, current) {
 
 const drawn = drawSidebar(
 	[
-		{ id: A, busy: false, lastAnswer: "" },
-		{ id: B, busy: true, lastAnswer: "두 번째 대화의 답" }
+		{ id: A, busy: false, title: "" },
+		{ id: B, busy: true, title: "두 번째 대화의 제목" }
 	],
 	B
 );
-check("웹 UI 는 최신 대화를 위에 그린다", drawn[0]?.label === "두 번째 대화의 답", JSON.stringify(drawn));
-check("답이 없는 대화는 New conversation 으로 나온다", drawn[1]?.label === "New conversation", JSON.stringify(drawn));
+check("웹 UI 는 최신 대화를 위에 그린다", drawn[0]?.label === "두 번째 대화의 제목", JSON.stringify(drawn));
+check("제목이 없는 대화는 New conversation 으로 나온다", drawn[1]?.label === "New conversation", JSON.stringify(drawn));
 check(
 	"항목은 id 대신 돌고 있을 때만 running 을 붙인다",
 	drawn[0]?.meta === "running" && drawn[1]?.meta === undefined,
 	JSON.stringify(drawn)
 );
 
-const titledDrawing = drawSidebar(
-	[{ id: B, busy: false, title: "첫 질문", lastAnswer: "두 번째 대화의 답" }],
-	B
-);
-check("웹 UI 는 저장된 제목을 마지막 답보다 먼저 쓴다", titledDrawing[0]?.label === "첫 질문", JSON.stringify(titledDrawing));
+const titledDrawing = drawSidebar([{ id: B, busy: false, title: "첫 질문" }], B);
+check("웹 UI 는 저장된 제목을 그대로 쓴다", titledDrawing[0]?.label === "첫 질문", JSON.stringify(titledDrawing));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

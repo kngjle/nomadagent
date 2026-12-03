@@ -8,7 +8,6 @@
  * with SQLite files, and `response()` is the SSE answer either of them sends.
  */
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { contentText } from "@earendil-works/pi-ai/utils/text";
 import type {
 	AgentChange,
 	ConversationWatch,
@@ -122,8 +121,6 @@ export interface AgentOptions {
 const REASONING_LEVEL: ModelThinkingLevel = "low";
 
 const SESSION_LIMIT = 10;
-const ANSWER_SCAN = 20;
-const ANSWER_PREVIEW = 120;
 /** How much of a conversation's first prompt its saved title keeps. */
 const TITLE_LIMIT = 120;
 /** Entries `GET /threads/:id` returns when the request names no limit. */
@@ -154,9 +151,9 @@ export class Agent {
 	 * its threads, say) falls back to its session id, which `POST /run` takes as
 	 * a thread id too. A fork is named the same way.
 	 *
-	 * The titles are one read for the whole list. A conversation from before
-	 * titles were saved has none, and is named by its last answer instead:
-	 * that is the only case that reads a transcript here.
+	 * The titles are one read for the whole list, and nothing here reads a
+	 * transcript: it is the session list and the thread store, and for a
+	 * conversation from before titles were saved the title is `""`.
 	 */
 	async listThreads(): Promise<ThreadInfo[]> {
 		const [sessions, threadIds] = await Promise.all([
@@ -172,29 +169,18 @@ export class Agent {
 		// it by; a session no thread names is titled under its session id.
 		const nameOf = (sessionId: string): string => threadBySession.get(sessionId) ?? sessionId;
 		const titles = await this.options.threads.titles(recent.map((session) => nameOf(session.id)));
-		return Promise.all(
-			recent.map(async (session) => {
-				const info: ThreadInfo = {
-					id: nameOf(session.id),
-					busy: session.busy
-				};
-				// A fork is named the same way, so a client can follow either side.
-				if (session.parent !== undefined) {
-					info.parent = threadBySession.get(session.parent) ?? session.parent;
-				}
-				const title = titles.get(nameOf(session.id));
-				if (title !== undefined) {
-					info.title = title;
-					return info;
-				}
-				const page = await this.options.sessions
-					.get(session.id)
-					.entries({ order: "descending" }, ANSWER_SCAN);
-				const answer = lastAnswer(page.items);
-				if (answer !== undefined) info.lastAnswer = answer;
-				return info;
-			})
-		);
+		return recent.map((session) => {
+			const info: ThreadInfo = {
+				id: nameOf(session.id),
+				busy: session.busy,
+				title: titles.get(nameOf(session.id)) ?? ""
+			};
+			// A fork is named the same way, so a client can follow either side.
+			if (session.parent !== undefined) {
+				info.parent = threadBySession.get(session.parent) ?? session.parent;
+			}
+			return info;
+		});
 	}
 
 	/**
@@ -475,18 +461,6 @@ function titleOf(text: string | undefined): string | undefined {
 	const flat = (text ?? "").replace(/\s+/g, " ").trim();
 	if (flat === "") return undefined;
 	return flat.length > TITLE_LIMIT ? flat.slice(0, TITLE_LIMIT) : flat;
-}
-
-/** The newest assistant text of a transcript page, shortened for a session list. */
-function lastAnswer(entries: readonly EntryRecord[]): string | undefined {
-	for (const entry of entries) {
-		for (const message of entry.model ?? []) {
-			if (message.role !== "assistant") continue;
-			const text = contentText(message.content, " ").trim().replace(/\s+/g, " ");
-			if (text !== "") return text.slice(0, ANSWER_PREVIEW);
-		}
-	}
-	return undefined;
 }
 
 /** The last error pi recorded in the transcript, for an unanswered run. */
