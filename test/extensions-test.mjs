@@ -124,6 +124,72 @@ function installed(registry) {
 	setBundledExtensions([], []);
 }
 
+// ── 내장 확장: 처음에는 꺼져 있다 ──────────────────────────────────────
+{
+	const store = new MemoryExtensionStore();
+	const registry = createRegistry();
+	setBundledExtensions([], []);
+	const extensions = new PackageExtensions({
+		bundled: [helloExtension("hello")],
+		builtins: [{ extension: helloExtension("builtin-hello"), description: "says builtin-hello" }],
+		store,
+		registry
+	});
+
+	await extensions.restore();
+	check("내장 확장은 처음에 꺼진 채 시작한다", installed(registry).join(",") === "hello_tool", installed(registry).join(","));
+	const state = await extensions.state();
+	const builtin = state.find((one) => one.name === "builtin-hello");
+	check(
+		"내장 확장도 같은 목록에 builtin 표시로 온다",
+		state.length === 2 && builtin?.builtin === true && builtin.enabled === false,
+		JSON.stringify(state)
+	);
+	check("내장 확장의 설명을 함께 알려 준다", builtin?.description === "says builtin-hello", JSON.stringify(builtin));
+	check("꺼진 내장 확장은 스위치를 저장하지 않는다", (await store.get("builtin-hello")) === undefined, JSON.stringify(await store.get("builtin-hello")));
+
+	const on = await extensions.toggle("builtin-hello", true);
+	check("내장 확장을 켜면 도구가 설치된다", installed(registry).join(",") === "builtin-hello_tool,hello_tool", installed(registry).join(","));
+	check("켠 내장 확장은 켜짐으로 온다", on.find((one) => one.name === "builtin-hello")?.enabled === true, JSON.stringify(on));
+	check("켠 내장 확장의 스위치를 저장한다", (await store.get("builtin-hello"))?.enabled === 1, JSON.stringify(await store.get("builtin-hello")));
+
+	// A restart: the same store, a fresh registry and manager.
+	const again = createRegistry();
+	const restarted = new PackageExtensions({
+		bundled: [helloExtension("hello")],
+		builtins: [{ extension: helloExtension("builtin-hello") }],
+		store,
+		registry: again
+	});
+	await restarted.restore();
+	check(
+		"재시작해도 켠 내장 확장은 켜진 채다",
+		installed(again).join(",") === "builtin-hello_tool,hello_tool",
+		installed(again).join(",")
+	);
+
+	await restarted.toggle("builtin-hello", false);
+	check(
+		"내장 확장을 끄면 도구가 빠지고 꺼짐으로 남는다",
+		!installed(again).includes("builtin-hello_tool") && (await store.get("builtin-hello"))?.enabled === 0,
+		JSON.stringify({ tools: installed(again), row: await store.get("builtin-hello") })
+	);
+
+	// A `--ext` extension with the same name wins; the built-in is not listed twice.
+	const same = new PackageExtensions({
+		bundled: [helloExtension("builtin-hello")],
+		builtins: [{ extension: helloExtension("builtin-hello"), description: "shadowed" }],
+		store: new MemoryExtensionStore(),
+		registry: createRegistry()
+	});
+	const sameState = await same.state();
+	check(
+		"--ext 가 같은 이름을 가지면 내장 쪽은 빠진다",
+		sameState.length === 1 && sameState[0].builtin === undefined && sameState[0].description === undefined,
+		JSON.stringify(sameState)
+	);
+}
+
 // ── SQLite 표 ───────────────────────────────────────────────────────────
 {
 	const { DatabaseSync } = await import("node:sqlite");
@@ -383,6 +449,17 @@ function start(bundle, dir, storage) {
 	};
 }
 
+/**
+ * The QuickJS wasm `scripts/build.mjs` puts in front of the server bundle, base64:
+ * a deployed server is one file with no `node_modules`, so `codemode` compiles
+ * the wasm the bundle carries. This is the build's half of the promise.
+ */
+function embeddedQuickjs(text) {
+	const found = /globalThis\.__ownagentQuickJSWasm = "([A-Za-z0-9+/=]+)";/.exec(text);
+	if (found === null) return undefined;
+	return Buffer.from(found[1], "base64");
+}
+
 try {
 	const headers = { Authorization: `Bearer ${TOKEN}` };
 	const json = { ...headers, "Content-Type": "application/json" };
@@ -390,31 +467,71 @@ try {
 	const nodeBundle = await bundleExtensions({ packageRoot: ROOT, specs: ["./hello-ext.mjs"], target: "node-server", cwd: fixture });
 	check("node-server 번들이 만들어지고 확장이 들어간다", existsSync(nodeBundle) && readFileSync(nodeBundle, "utf8").includes("hello from --ext"), nodeBundle);
 
+	// codemode 의 QuickJS sandbox 는 배포본에서 쓸 wasm 을 번들이 안고 있어야 한다.
+	const wasm = embeddedQuickjs(readFileSync(nodeBundle, "utf8"));
+	let wasmCompiles = false;
+	try {
+		wasmCompiles = (await WebAssembly.compile(wasm ?? new Uint8Array())).constructor.name === "Module";
+	} catch {
+		wasmCompiles = false;
+	}
+	check("node-server 번들이 codemode 의 QuickJS wasm 을 안고 있다", wasmCompiles && (wasm?.length ?? 0) > 100_000, String(wasm?.length));
+
+	// The built-in list a Node runtime offers, as `GET /extensions` shows it.
+	const { nodeBuiltins } = await import("../src/agent/builtins.node.ts");
+	const builtinNames = nodeBuiltins().map((item) => item.extension.name);
+	check("node 런타임의 내장 확장은 coding-tools·tool-search·codemode 다", builtinNames.join(",") === "coding-tools,tool-search,codemode", builtinNames.join(","));
+	check("내장 확장마다 한 줄 설명이 있다", nodeBuiltins().every((item) => typeof item.description === "string" && item.description !== ""));
+
 	const dataA = join(base, "a");
 	let a = start(nodeBundle, dataA, "sqlite");
 	check("번들 서버가 뜬다", await a.ready(), a.output().slice(0, 400));
 
 	const listed = await (await fetch(`${a.url}/extensions`, { headers })).json();
-	check("번들의 /extensions 가 패키지 확장을 보여 준다", listed.extensions.length === 1 && listed.extensions[0].kind === "package" && listed.extensions[0].name === "hello", JSON.stringify(listed));
+	const hello = listed.extensions.find((extension) => extension.name === "hello");
+	check("번들의 /extensions 가 패키지 확장을 보여 준다", hello?.kind === "package", JSON.stringify(listed));
 	check("설치된 도구가 보인다", listed.tools.includes("hello_tool"), JSON.stringify(listed.tools));
 	check(
 		"/extensions 가 원래 --ext specifier 도 알려 준다",
-		listed.extensions[0].specifier === "./hello-ext.mjs",
-		JSON.stringify(listed.extensions[0])
+		hello?.specifier === "./hello-ext.mjs",
+		JSON.stringify(hello)
+	);
+	check(
+		"node 서버는 내장 확장 3종을 함께 보여 준다",
+		["coding-tools", "tool-search", "codemode"].every((name) =>
+			listed.extensions.some((extension) => extension.name === name && extension.builtin === true)
+		),
+		JSON.stringify(listed.extensions)
+	);
+	check(
+		"내장 확장은 처음에 꺼져 있고 그 도구도 없다",
+		listed.extensions.filter((extension) => extension.builtin === true).every((extension) => extension.enabled === false) &&
+			!listed.tools.includes("bash") &&
+			!listed.tools.includes("codemode"),
+		JSON.stringify({ extensions: listed.extensions, tools: listed.tools })
+	);
+	check(
+		"codemode 줄은 pi 내부 도구를 나열하지 않는다",
+		JSON.stringify(listed.extensions.find((extension) => extension.name === "codemode")?.tools) === JSON.stringify(["codemode"]),
+		JSON.stringify(listed.extensions.find((extension) => extension.name === "codemode")?.tools)
 	);
 
 	const off = await (await fetch(`${a.url}/extensions/hello/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: false }) })).json();
 	check("토글이 도구를 레지스트리에서 뺀다", !off.tools.includes("hello_tool"), JSON.stringify(off.tools));
-	check("토글한 확장은 꺼짐으로 남는다", off.extensions[0].enabled === false);
+	check("토글한 확장은 꺼짐으로 남는다", off.extensions.find((extension) => extension.name === "hello")?.enabled === false);
 
 	const exported = await (await fetch(`${a.url}/_export`, { headers })).json();
-	check("/_export 가 확장 스위치를 담는다", Array.isArray(exported.extensions) && exported.extensions[0]?.enabled === 0, JSON.stringify(exported.extensions));
+	check(
+		"/_export 가 확장 스위치를 담는다",
+		Array.isArray(exported.extensions) && exported.extensions.find((row) => row.name === "hello")?.enabled === 0,
+		JSON.stringify(exported.extensions)
+	);
 	await a.stop();
 
 	a = start(nodeBundle, dataA, "sqlite");
 	check("꺼진 확장은 재시작해도 꺼져 있다", await a.ready(), a.output().slice(0, 400));
 	const kept = await (await fetch(`${a.url}/extensions`, { headers })).json();
-	check("재시작 뒤 스위치가 꺼짐이다", kept.extensions[0].enabled === false, JSON.stringify(kept.extensions));
+	check("재시작 뒤 스위치가 꺼짐이다", kept.extensions.find((extension) => extension.name === "hello")?.enabled === false, JSON.stringify(kept.extensions));
 	check("재시작 뒤 도구도 빠져 있다", !kept.tools.includes("hello_tool"), JSON.stringify(kept.tools));
 	await a.stop();
 
@@ -422,15 +539,58 @@ try {
 	const b = start(nodeBundle, join(base, "b"), "sqlite");
 	check("옮겨 받을 서버가 뜬다", await b.ready(), b.output().slice(0, 400));
 	const before = await (await fetch(`${b.url}/extensions`, { headers })).json();
-	check("새 서버에서는 확장이 켜져 있다", before.extensions[0].enabled === true, JSON.stringify(before.extensions));
+	check("새 서버에서는 확장이 켜져 있다", before.extensions.find((extension) => extension.name === "hello")?.enabled === true, JSON.stringify(before.extensions));
 	const imported = await (await fetch(`${b.url}/_import`, { method: "POST", headers: json, body: JSON.stringify(exported) })).json();
 	check("/_import 가 확장 스위치를 옮긴다", imported.extensions === 1, JSON.stringify(imported));
 	const after = await (await fetch(`${b.url}/extensions`, { headers })).json();
-	check("옮긴 뒤 바로 꺼짐으로 맞춘다", after.extensions[0].enabled === false && !after.tools.includes("hello_tool"), JSON.stringify(after));
+	check(
+		"옮긴 뒤 바로 꺼짐으로 맞춘다",
+		after.extensions.find((extension) => extension.name === "hello")?.enabled === false && !after.tools.includes("hello_tool"),
+		JSON.stringify(after)
+	);
 	const skipped = await (await fetch(`${b.url}/_import`, { method: "POST", headers: json, body: JSON.stringify(exported) })).json();
 	const again = await (await fetch(`${b.url}/extensions`, { headers })).json();
-	check("같은 스냅샷을 다시 넣어도 스위치는 하나다", skipped.extensions === 1 && again.extensions.length === 1 && again.extensions[0].enabled === false, JSON.stringify({ skipped, again }));
+	check(
+		"같은 스냅샷을 다시 넣어도 스위치는 하나다",
+		skipped.extensions === 1 && again.extensions.filter((extension) => extension.name === "hello").length === 1 &&
+			again.extensions.find((extension) => extension.name === "hello")?.enabled === false,
+		JSON.stringify({ skipped, again })
+	);
 	await b.stop();
+
+	// Built-ins: off when the server starts, installed when their switch is turned on,
+	// and the choice survives a restart.
+	const dataC = join(base, "c");
+	let c = start(nodeBundle, dataC, "sqlite");
+	check("내장 확장을 볼 서버가 뜬다", await c.ready(), c.output().slice(0, 400));
+	const coding = await (
+		await fetch(`${c.url}/extensions/coding-tools/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: true }) })
+	).json();
+	check(
+		"내장 확장을 켜면 레지스트리에 그 도구가 붙는다",
+		["read", "write", "edit", "bash"].every((name) => coding.tools.includes(name)),
+		JSON.stringify(coding.tools)
+	);
+	check("켠 내장 확장은 켜짐으로 온다", coding.extensions.find((extension) => extension.name === "coding-tools")?.enabled === true, JSON.stringify(coding.extensions));
+	await fetch(`${c.url}/extensions/tool-search/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: true }) });
+	await c.stop();
+
+	c = start(nodeBundle, dataC, "sqlite");
+	check("내장 확장을 켠 서버가 다시 뜬다", await c.ready(), c.output().slice(0, 400));
+	const restartedBuiltins = await (await fetch(`${c.url}/extensions`, { headers })).json();
+	check(
+		"켠 내장 확장은 재시작해도 켜져 있다",
+		restartedBuiltins.extensions.find((extension) => extension.name === "coding-tools")?.enabled === true &&
+			restartedBuiltins.extensions.find((extension) => extension.name === "tool-search")?.enabled === true &&
+			restartedBuiltins.extensions.find((extension) => extension.name === "codemode")?.enabled === false,
+		JSON.stringify(restartedBuiltins.extensions)
+	);
+	check("재시작 뒤에도 켠 내장 확장의 도구가 있다", restartedBuiltins.tools.includes("bash") && restartedBuiltins.tools.includes("tool_search"), JSON.stringify(restartedBuiltins.tools));
+	const codingOff = await (
+		await fetch(`${c.url}/extensions/coding-tools/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: false }) })
+	).json();
+	check("내장 확장을 끄면 도구가 빠진다", !codingOff.tools.includes("bash"), JSON.stringify(codingOff.tools));
+	await c.stop();
 
 	// cf-worker: the extension travels, and wrangler still finds the class and the handler.
 	const cfBundle = await bundleExtensions({ packageRoot: ROOT, specs: ["./hello-ext.mjs"], target: "cf-worker", cwd: fixture });
@@ -443,6 +603,12 @@ try {
 	);
 	check("cf-worker 번들이 Agent 를 내보낸다", /export\s*\{[^}]*\bAgent\b/.test(cfText), cfText.slice(-200));
 	check("cf-worker 번들이 기본 내보내기를 남긴다", /export\s*\{[^}]*\bdefault\b/.test(cfText), cfText.slice(-200));
+	// Worker 런타임이 들고 갈 수 없는 내장 확장은 번들에도 없다.
+	check(
+		"cf-worker 번들에는 내장 tool-search 만 들어간다",
+		cfText.includes("tool_search") && !cfText.includes("coding-tools") && !cfText.includes("__ownagentQuickJSWasm"),
+		cfBundle
+	);
 
 	// The installed CLI bundle must not lose its dynamic `require` fix: the wrapper
 	// re-bundles the runtime, and the runtime's own banner has to survive it.
@@ -599,8 +765,8 @@ try {
 		check("패키지 줄은 이름·배지·스위치만 있다", top(packaged).children.length === 3 && top(packaged).children[0].textContent === "hello", String(top(packaged).children.length));
 		check("패키지 줄에는 주소·상태·재연결이 없다", packaged.children.length === 2 && footOf(packaged).children.length === 1, String(packaged.children.length));
 		check("MCP 줄에는 상태·주소와 재연결·삭제가 있다", top(server).children.length === 4 && footOf(server).children.length === 2 && footOf(server).children[1].children.length === 2, String(footOf(server).children.length));
-		check("MCP 줄이 주소를 보여 준다", server.children[1].textContent.includes("https://mcp.example/mcp"), "");
 		check("도구는 각 줄의 접히는 칩에만 있다", footOf(packaged).children[0].className === "mcp-tools" && footOf(server).children[0].className === "mcp-tools", String(footOf(server).children[0].className));
+		check("MCP 줄이 주소를 보여 준다", server.children[1].textContent.includes("https://mcp.example/mcp"), "");
 
 		// The switch under a package row posts to its own route.
 		const selected = [];

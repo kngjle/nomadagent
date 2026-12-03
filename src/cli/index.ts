@@ -485,6 +485,8 @@ interface LiveExtension {
 	enabled?: boolean;
 	tools?: string[];
 	specifier?: string;
+	builtin?: boolean;
+	description?: string;
 	url?: string;
 	status?: string;
 }
@@ -560,7 +562,9 @@ function printExtensions(
 		const width = Math.min(24, Math.max(...packages.map((extension) => extension.name.length)));
 		for (const extension of packages) {
 			const tools = (extension.tools ?? []).length === 0 ? "—" : (extension.tools ?? []).join(", ");
-			const specifier = (extension.specifier ?? "").padEnd(24);
+			// A built-in has no `--ext` specifier: it is part of ownagent, and the
+			// record of `--ext` lists it is not in, so `remove` cannot touch it.
+			const specifier = (extension.builtin === true ? "(built-in)" : extension.specifier ?? "").padEnd(24);
 			console.log(
 				`    ${extension.name.padEnd(width)}  ${extension.enabled === true ? "on " : "off"}  ${specifier}  tools: ${tools}`
 			);
@@ -703,6 +707,16 @@ async function extCommand(
 	const change = sub === "install" ? installInto(stored.specs, wanted) : removeFrom(stored.specs, wanted, live.extensions ?? []);
 	if (sub === "remove" && live.error !== undefined) {
 		console.log(`  The running agent's extension names could not be read (${live.error}), so only a package or path can be matched.`);
+	}
+	if (sub === "remove") {
+		// A built-in is not in the `--ext` record: it is bundled with ownagent, and
+		// its switch is the web UI's (or `POST /extensions/<name>/toggle`).
+		const builtins = new Set(
+			(live.extensions ?? []).filter((extension) => extension.builtin === true).map((extension) => extension.name)
+		);
+		for (const item of wanted.filter((item) => builtins.has(item))) {
+			console.log(`  built in (cannot be removed; switch it off in the web UI): ${item}`);
+		}
 	}
 	for (const item of change.unchanged) {
 		console.log(

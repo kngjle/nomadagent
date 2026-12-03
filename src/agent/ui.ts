@@ -1172,8 +1172,7 @@ function renderExtensions(data){
   if(!items.length){
     var empty=document.createElement("div");empty.className="mcp-empty";
     var title=document.createElement("strong");title.textContent="No extensions yet";
-    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";
-    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
+    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
   }
   items.forEach(function(ext){
     var packaged=ext.kind==="package";
@@ -1182,7 +1181,8 @@ function renderExtensions(data){
     var name=document.createElement("span");name.className="mcp-name";
     name.textContent=ext.name;name.title=ext.name;
     var badge=document.createElement("span");badge.className="badge";
-    badge.textContent=packaged?"Package":"MCP";
+    badge.textContent=ext.builtin===true?"Built-in":packaged?"Package":"MCP";
+    if(ext.builtin===true&&typeof ext.description==="string")badge.title=ext.description;
     top.appendChild(name);top.appendChild(badge);
     if(!packaged){
       var status=document.createElement("span");status.className=extStatusClass(ext.status);
@@ -1190,6 +1190,10 @@ function renderExtensions(data){
     }
     top.appendChild(extSwitch(ext));
     item.appendChild(top);
+    if(ext.builtin===true&&typeof ext.description==="string"){
+      var about=document.createElement("p");about.className="mcp-hint";
+      about.textContent=ext.description;item.appendChild(about);
+    }
     if(!packaged){
       var url=document.createElement("p");url.className="mcp-url";
       url.textContent=ext.url;url.title=ext.url;item.appendChild(url);

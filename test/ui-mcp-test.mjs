@@ -545,6 +545,19 @@ check("패키지 스위치는 POST /extensions/hello/toggle 을 {enabled:false} 
 check("토글 뒤 목록을 다시 읽어 꺼진 상태를 그린다", part(item(0), "switch").getAttribute("aria-checked") === "false");
 packages = [];
 
+/* ── A built-in extension ───────────────────────────────────────────── */
+packages = [{ kind: "package", name: "coding-tools", enabled: false, builtin: true, description: "read, write, edit and bash", tools: ["read", "write", "edit", "bash"] }];
+context.renderExtensions({ extensions: packages, tools: [] });
+const builtinRow = item(0);
+check("내장 확장은 Built-in 배지를 단다", part(builtinRow, "badge").textContent === "Built-in", part(builtinRow, "badge").textContent);
+check(
+	"내장 확장은 설명을 한 줄로 보여 준다",
+	builtinRow.children[1]?.className === "mcp-hint" && builtinRow.children[1].textContent === "read, write, edit and bash",
+	JSON.stringify({ className: builtinRow.children[1]?.className, text: builtinRow.children[1]?.textContent })
+);
+check("내장 확장도 스위치로 켜고 끈다", part(builtinRow, "switch").getAttribute("aria-checked") === "false");
+packages = [];
+
 /* ── 401 retry ───────────────────────────────────────────────────────── */
 fail401 = "/extensions";
 click(openButton);

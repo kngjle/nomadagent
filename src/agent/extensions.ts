@@ -1,8 +1,13 @@
 /**
- * The package extensions a build carries: each one is a pi-durable
- * `Extension` bundled into the deployment at build or deploy time
- * (`ownagent create --ext <pkg|path>`, repeatable), and each has a switch the
- * web UI turns on or off while the agent runs.
+ * The extensions a build can switch: each one is a pi-durable `Extension`
+ * bundled into the deployment at build or deploy time
+ * (`ownagent create --ext <pkg|path>`, repeatable), or one of the built-ins
+ * `ownagent` carries itself (`coding-tools`, `tool-search`, `codemode`), and each
+ * has a switch the web UI turns on or off while the agent runs.
+ *
+ * A `--ext` extension starts on the first time a build carries it; a built-in
+ * starts off, because its tools reach files, a shell or a sandbox and that is
+ * the user's call.
  *
  * Where the switch lives is the runtime's business — a Durable Object's SQLite,
  * the Node server's SQLite file, a Firestore collection, or a Map for a
@@ -27,12 +32,40 @@ export interface PackageExtensionInfo {
 	/** The tool names the extension declares, for the UI to list. */
 	readonly tools: readonly string[];
 	/**
+	 * Whether the extension ships with `ownagent` (a pi-durable built-in such as
+	 * `coding-tools`) rather than being named by `--ext`. A built-in starts off:
+	 * its tools touch files, a shell or a sandbox, so they are the user's call.
+	 */
+	readonly builtin?: boolean;
+	/** One line about what a built-in brings, for the drawer. */
+	readonly description?: string;
+	/**
 	 * The `--ext` specifier this extension was bundled from — a package name or
 	 * a path — when the build recorded one. It is what `ownagent ext` names the
 	 * extension by on the command line, so the list the CLI keeps (the
 	 * deployment's `PACKAGE_EXTENSIONS`) and the list the agent reports agree.
 	 */
 	readonly specifier?: string;
+}
+
+/**
+ * An extension `ownagent` carries itself, in the runtime that can host it. Its
+ * switch lives in the same table as a `--ext` extension's; only its first state
+ * differs (off, not on).
+ */
+export interface BuiltinExtension {
+	readonly extension: Extension;
+	/** One line about the tools it brings, shown beside its name in the drawer. */
+	readonly description?: string;
+}
+
+/** One extension this build can switch: a `--ext` one, or a built-in. */
+interface SwitchableExtension {
+	readonly extension: Extension;
+	/** `--ext` extensions only: the specifier the build recorded. */
+	readonly specifier: string;
+	readonly builtin: boolean;
+	readonly description?: string;
 }
 
 /** A bundled extension in the unified list. */
@@ -154,65 +187,93 @@ export class MemoryExtensionStore implements ExtensionStore {
 
 /** The tool names an extension declares, for the UI. */
 function toolNames(extension: Extension): string[] {
-	return (extension.tools ?? []).map((tool) => tool.name);
+	// `pi.*` tools are pi's own machinery (`codemode` calls its model helpers
+	// that way): they are not offered to the model as tools of their own, so the
+	// drawer does not list them.
+	return (extension.tools ?? []).map((tool) => tool.name).filter((name) => !name.startsWith("pi."));
 }
 
 /** The bundled extensions and the switches that decide which are installed. */
 export class PackageExtensions {
-	private readonly bundled: readonly Extension[];
-	/** The specifiers the build recorded, in the same order as `bundled` (`bundledExtensionSpecs`). */
-	private readonly specifiers: readonly string[];
+	/** Every extension this build offers, `--ext` ones first, each name once. */
+	private readonly entries: readonly SwitchableExtension[];
 	private readonly store: ExtensionStore;
 	private readonly registry: Registry;
 
-	constructor(input: { readonly bundled: readonly Extension[]; readonly store: ExtensionStore; readonly registry: Registry }) {
-		this.bundled = input.bundled;
-		this.specifiers = bundledExtensionSpecs();
+	constructor(input: {
+		readonly bundled: readonly Extension[];
+		/** The runtime's own extensions (pi-durable built-ins); a name `--ext` already carries is skipped. */
+		readonly builtins?: readonly BuiltinExtension[];
+		readonly store: ExtensionStore;
+		readonly registry: Registry;
+	}) {
+		const specifiers = bundledExtensionSpecs();
+		const entries: SwitchableExtension[] = input.bundled.map((extension, index) => ({
+			extension,
+			specifier: specifiers[index] ?? "",
+			builtin: false
+		}));
+		for (const item of input.builtins ?? []) {
+			if (entries.some((entry) => entry.extension.name === item.extension.name)) continue;
+			const entry: SwitchableExtension = { extension: item.extension, specifier: "", builtin: true };
+			entries.push(item.description === undefined ? entry : { ...entry, description: item.description });
+		}
+		this.entries = entries;
 		this.store = input.store;
 		this.registry = input.registry;
 	}
 
 	/**
 	 * Install every extension left on, before the first request is served. A
-	 * bundled extension with no row yet is new in this build, so it starts on
-	 * and gets its row here; one switched off stays off across restarts.
+	 * `--ext` extension with no row yet is new in this build, so it starts on and
+	 * gets its row here; a built-in starts off and keeps a row only once someone
+	 * switches it on. One switched off stays off across restarts.
 	 */
 	async restore(): Promise<void> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
-		for (const extension of this.bundled) {
-			const row = rows.get(extension.name);
+		for (const entry of this.entries) {
+			const name = entry.extension.name;
+			const row = rows.get(name);
 			if (row === undefined) {
-				await this.store.put({ name: extension.name, enabled: 1, updated_at: Date.now() });
-				this.registry.install(extension);
+				if (entry.builtin) {
+					this.registry.uninstall(entry.extension);
+					continue;
+				}
+				await this.store.put({ name, enabled: 1, updated_at: Date.now() });
+				this.registry.install(entry.extension);
 				continue;
 			}
-			if (row.enabled === 1) this.registry.install(extension);
-			else this.registry.uninstall(extension);
+			if (row.enabled === 1) this.registry.install(entry.extension);
+			else this.registry.uninstall(entry.extension);
 		}
 	}
 
-	/** Every bundled extension and whether it is on. */
+	/** Every extension this build offers and whether it is on. */
 	async state(): Promise<PackageExtensionInfo[]> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
-		return this.bundled.map((extension, index) => {
+		return this.entries.map((entry) => {
+			const row = rows.get(entry.extension.name);
 			const info: PackageExtensionInfo = {
-				name: extension.name,
-				// A build that just gained this extension has no row: it is on until switched off.
-				enabled: rows.get(extension.name)?.enabled !== 0,
-				tools: toolNames(extension)
+				name: entry.extension.name,
+				// A `--ext` extension new in this build has no row: it is on until switched off.
+				// A built-in has no row until someone switches it on: it is off.
+				enabled: row === undefined ? !entry.builtin : row.enabled !== 0,
+				tools: toolNames(entry.extension)
 			};
-			const specifier = this.specifiers[index] ?? "";
-			return specifier === "" ? info : { ...info, specifier };
+			const withBuiltin: PackageExtensionInfo = entry.builtin ? { ...info, builtin: true } : info;
+			const withDescription =
+				entry.description === undefined ? withBuiltin : { ...withBuiltin, description: entry.description };
+			return entry.specifier === "" ? withDescription : { ...withDescription, specifier: entry.specifier };
 		});
 	}
 
 	/** Switch one extension on or off, keeping the choice for the next start. */
 	async toggle(name: string, enabled: boolean): Promise<PackageExtensionInfo[]> {
-		const extension = this.bundled.find((candidate) => candidate.name === name);
-		if (extension === undefined) throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
+		const entry = this.entries.find((candidate) => candidate.extension.name === name);
+		if (entry === undefined) throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
 		await this.store.put({ name, enabled: enabled ? 1 : 0, updated_at: Date.now() });
-		if (enabled) this.registry.install(extension);
-		else this.registry.uninstall(extension);
+		if (enabled) this.registry.install(entry.extension);
+		else this.registry.uninstall(entry.extension);
 		return this.state();
 	}
 }
@@ -289,7 +350,12 @@ export function extensionsState(packages: readonly PackageExtensionInfo[], mcp: 
 						enabled: extension.enabled,
 						tools: extension.tools
 					};
-					return extension.specifier === undefined ? entry : { ...entry, specifier: extension.specifier };
+					const withSpecifier =
+						extension.specifier === undefined ? entry : { ...entry, specifier: extension.specifier };
+					const withBuiltin = extension.builtin === true ? { ...withSpecifier, builtin: true } : withSpecifier;
+					return extension.description === undefined
+						? withBuiltin
+						: { ...withBuiltin, description: extension.description };
 				}
 			),
 			...mcp.servers.map((server): McpExtensionEntry => {

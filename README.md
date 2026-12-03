@@ -189,8 +189,8 @@ Do not do that on a public address.
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches are re-applied) |
-| `GET /extensions` | Package extensions and MCP servers as one list, with the registry's tool names |
-| `POST /extensions/:name/toggle` | Switch one bundled package extension (`{ enabled }`) |
+| `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names |
+| `POST /extensions/:name/toggle` | Switch one extension on or off (`{ enabled }`), built-in or bundled |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
 | `POST /mcp/:id/toggle` · `POST /mcp/:id/refresh` · `DELETE /mcp/:id` | Enable or disable, reconnect, remove an MCP server |
 
@@ -203,8 +203,17 @@ both, each with a switch.
 
 | Kind | Where it comes from | What the UI does |
 |---|---|---|
+| **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
 | **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
 | **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete |
+
+The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
+keeps its choice the same way a package extension's does. `coding-tools` reaches the files and the
+shell of the machine the agent runs on (a Node server, Cloud Run) through pi-durable's
+`ExecutionEnv`. `codemode` runs model-written JavaScript that calls the agent's tools in a QuickJS
+sandbox; the wasm ships inside `dist/node-server.mjs`, since a deployment has no `node_modules`.
+On Cloudflare Workers neither can run (no file system, and the wasm cannot be compiled there), so
+the Worker carries only `tool-search`.
 
 A module given to `--ext` exports its extension as `default` or as `extension`, and its tools are
 named as it declares them. The bundle is built around the deployment's own runtime, so the target
@@ -216,7 +225,7 @@ environment, or `agent.env` — and read back from there:
 
 | Command | What it does |
 |---|---|
-| `ownagent ext list mybot` | The package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
+| `ownagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
 | `ownagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
 | `ownagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
 | `ownagent upgrade mybot` | Keeps the recorded list as it is |
@@ -311,6 +320,8 @@ src/
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
 │   ├── extensions.ts     bundled package extensions and their switches
+│   ├── builtins.node.ts  built-in extensions of a Node runtime (coding-tools · tool-search · codemode)
+│   ├── builtins.worker.ts built-in extensions of a Worker (tool-search)
 │   └── ui.ts             the single-page web chat
 ├── runtimes/             where the agent rides
 │   ├── cf-worker.ts      Cloudflare Worker + Durable Object
