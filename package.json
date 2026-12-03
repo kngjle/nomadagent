@@ -1,7 +1,7 @@
 {
 	"name": "ownagent",
 	"version": "0.1.0",
-	"description": "자기 소유 에이전트 — 내 클라우드·내 서버에 만들고, 옮기고, 지우는 CLI(ownagent)와 에이전트 본체. AG-UI 를 말하고 pi-durable 기억을 내 손에 쥔다.",
+	"description": "An AI agent that runs on your cloud or your own server — and stays yours.",
 	"license": "MIT",
 	"type": "module",
 	"bin": {

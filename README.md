@@ -27,9 +27,9 @@ a Node + SQLite process on any machine you can SSH into. The target needs no bui
 There is no vendor lock-in because no target is special. The agent hands out its whole state through
 `GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
 and a health check — conversations, memory, documents, AG-UI threads, MCP servers and extension
-switches included. The
-new agent issues its own `AUTH_TOKEN`, so nothing secret travels between platforms. Cloudflare ↔
-Cloud Run ↔ your server, in either direction.
+switches included. The destination is a new agent with a new `AUTH_TOKEN`, while the source keeps its
+own, so no token crosses platforms — only the state snapshot does. Cloudflare ↔ Cloud Run ↔ your
+server, in either direction.
 
 **3. Ultra-lightweight, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
