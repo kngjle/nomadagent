@@ -28,25 +28,26 @@ a Node + SQLite process on any machine you can SSH into. The target needs no bui
 **2. Move freely across clouds (`move`).**
 There is no vendor lock-in because no target is special. The agent hands out its whole state through
 `GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
-and a health check — conversations, memory, documents, AG-UI threads and MCP servers included. The
-new agent issues its own `AUTH_TOKEN`, so nothing secret travels between platforms. Cloudflare ↔
-Cloud Run ↔ your server, in either direction.
+and a health check — conversations, memory, documents, AG-UI threads, MCP servers and extension
+switches included. The destination is a new agent with a new `AUTH_TOKEN`, while the source keeps its
+own, so no token crosses platforms — only the state snapshot does. Cloudflare ↔ Cloud Run ↔ your
+server, in either direction.
 
 **3. Ultra-lightweight, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
-memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.0 MB for the Worker,
-6.1 MB for the Node server, dependencies and all (870 KB / 1.1 MB gzipped). Point any AG-UI client at
+memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.3 MB for the Worker,
+7.6 MB for the Node server, dependencies and all (905 KB / 1.6 MB gzipped). Point any AG-UI client at
 it, or use the single-page web chat it serves at `/` — no build step, no CDN.
+
+**4. Upgrade code without touching memory (`upgrade`).**
+`ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
+stored memory, the `AUTH_TOKEN`, the extensions and the settings it was deployed with (port, model,
+prompt, provider keys) exactly where they are. New behavior, same agent.
 
 **5. Five providers, any number of keys, any model.**
 One agent can hold keys for Google, OpenAI, Anthropic and OpenRouter at once (Workers AI comes free
 with the `cf` target), and a conversation can switch between their models — or to a model id this
 build predates — on any turn.
-
-**4. Upgrade code without touching memory (`upgrade`).**
-`ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
-stored memory, the `AUTH_TOKEN` and the settings it was deployed with (port, model, prompt, Gemini
-key) exactly where they are. New behavior, same agent.
 
 ## Requirements
 
@@ -132,6 +133,16 @@ ownagent upgrade mybot --target cf
 # Give a live agent one more provider (only what you name changes)
 ownagent upgrade mybot --target cf --openai-key "$OPENAI_API_KEY"
 
+# Extensions: see what it bundles, add one, take one out (each re-bundles and redeploys)
+ownagent ext list mybot --target cf
+#   hello   on   ./hello-ext.mjs   tools: hello_tool
+#   wiki    on   https://mcp.example/mcp
+# Package extensions are code, so they are chosen at deploy time; the deployment
+# records them as PACKAGE_EXTENSIONS, and `upgrade` keeps that list unless told otherwise.
+ownagent create mybot --target cf --ext @scope/ext --ext ./my-ext.ts
+ownagent ext install mybot ./another-ext.ts
+ownagent ext remove mybot another-ext
+
 # What is out there now — every target, or one of them
 ownagent list
 ownagent list --target gcp --project my-project
@@ -146,6 +157,9 @@ ownagent delete mybot --target gcp
 ```
 --target cf|gcp|server   Where it runs (asked with descriptions when omitted)
 --model <id>             Default model (DEFAULT_MODEL) — any model id, listed or custom
+--ext <pkg|path>         Bundle a pi-durable extension into the agent (repeatable; create, upgrade, ext, move)
+                          create records the list; upgrade keeps it when --ext is omitted; --ext replaces it
+--no-ext                  Bundle none: upgrade drops the recorded list, create starts without one
 --prompt <text>          System prompt (--prompt-file <path> reads it from a file)
 --token <secret>         Use this as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)
 --gemini-key <key>       Google API key      (otherwise GEMINI_API_KEY, then a question)
@@ -225,6 +239,7 @@ The agent reads its settings from the environment; `create` writes them for you
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
 | `DEFAULT_MODEL` | Model a new session starts on |
+| `PACKAGE_EXTENSIONS` | The `--ext` list this deployment was built with, as JSON — written by `create`/`upgrade`, read back so an upgrade keeps it and `ownagent ext` can change it |
 | `PORT` | Listen port (default `8787`) |
 | `HOST` | Listen host (default `127.0.0.1`) |
 
@@ -243,11 +258,90 @@ variables it accepts and stops, because it would have no model to answer with.
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and with its last answer |
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
-| `POST /_import` | Restore a snapshot (records already present are skipped) |
+| `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
+| `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names and a package's settings (a secret only as "saved", never its value) |
+| `POST /extensions/:name/toggle` | Switch one extension on or off (`{ enabled }`), built-in or bundled |
+| `POST /extensions/:name/config` | Save settings a package extension asked for (`{ config: { key: value } }`; a key left out keeps its value) |
+| `/ext/<name>/*` | A package extension's own routes — see [Extensions](#extensions) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
 | `POST /mcp/:id/toggle` · `POST /mcp/:id/refresh` · `DELETE /mcp/:id` | Enable or disable, reconnect, remove an MCP server |
 
-Everything except `/` and `/health` needs `Authorization: Bearer <AUTH_TOKEN>`.
+Everything except `/`, `/health` and `/ext/<name>/*` needs `Authorization: Bearer <AUTH_TOKEN>`.
+
+## Extensions
+
+Two kinds of extension reach the model's tool list, and the web UI's **Extensions** button shows
+both, each with a switch.
+
+| Kind | Where it comes from | What the UI does |
+|---|---|---|
+| **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
+| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
+| **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete |
+
+The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
+keeps its choice the same way a package extension's does. `coding-tools` reaches the files and the
+shell of the machine the agent runs on (a Node server, Cloud Run) through pi-durable's
+`ExecutionEnv`. `codemode` runs model-written JavaScript that calls the agent's tools in a QuickJS
+sandbox; the wasm ships inside `dist/node-server.mjs`, since a deployment has no `node_modules`.
+On Cloudflare Workers neither can run (no file system, and the wasm cannot be compiled there), so
+the Worker carries only `tool-search`.
+
+A module given to `--ext` exports its extension as `default` or as `extension`, and its tools are
+named as it declares them. The bundle is built around the deployment's own runtime, so the target
+still needs no install step.
+
+Package extensions are **code**, so the list is fixed when the deployment is built. That list is
+recorded beside the agent's settings — `PACKAGE_EXTENSIONS` in `wrangler.jsonc` `vars`, the Cloud Run
+environment, or `agent.env` — and read back from there:
+
+| Command | What it does |
+|---|---|
+| `ownagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
+| `ownagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
+| `ownagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
+| `ownagent upgrade mybot` | Keeps the recorded list as it is |
+| `ownagent upgrade mybot --ext ./other.ts` | Replaces the list with what `--ext` names |
+| `ownagent upgrade mybot --no-ext` | Drops every package extension |
+
+`ext` asks which target when `--target` is left out, like `create`, and `--dry-run` plans without
+deploying. `ownagent move` carries the list: the destination is built with the same extensions as
+the source (or with `--ext` / `--no-ext` when you say so). A local path (`./my-ext.ts`) is read on
+the machine that runs `ownagent`, from the directory it is run in; an npm package name is resolved
+from `node_modules` there.
+
+Each switch lives in the agent's database — the Durable Object's SQLite, the server's SQLite file,
+or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it when the agent moves.
+
+### Settings and routes
+
+An `ownagent` extension is a `pi-durable` `Extension` with two optional additions; one that has
+neither is a plain `pi-durable` extension and works as before:
+
+```ts
+export default {
+  ...piExtension,                       // name, tools, sections, hooks, tasks, …
+  config: [                             // the owner fills these in the Extensions drawer
+    { key: "apiKey", label: "API key", secret: true },
+    { key: "channel", label: "Channel" }
+  ],
+  fetch: async (request, ctx) => {      // /ext/<name>/… , with the request as it was sent
+    const detail = await ctx.run({ threadId: "inbox", message: request.headers.get("X-Text") ?? "" });
+    ctx.waitUntil(sendReceipt(detail.text));   // background work the runtime keeps alive
+    return Response.json({ ok: true });
+  }
+};
+```
+
+- `ctx.config` is every saved setting, secrets included. `GET /extensions` shows non-secret values
+  and only whether a secret is saved, so a key never travels back to a browser.
+- `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
+  the same thread mapping and model choice `POST /run` uses.
+- `ctx.waitUntil()` keeps work going after the response: a Durable Object's `ctx.waitUntil` on
+  Cloudflare, logged-and-continued in the Node server.
+- `/ext/<name>/*` is **not** behind `AUTH_TOKEN`: it is for webhooks, whose sender verifies itself
+  (a signature over the exact bytes, so the request reaches `fetch` untouched). An unknown name or
+  an extension without `fetch` is 404; a switched-off one is 503, so its webhook stops with it.
 
 ```bash
 curl https://mybot.xxx.workers.dev/health
@@ -292,9 +386,10 @@ destination's URL and `AUTH_TOKEN` and the `delete` command for it when that hap
 One database per agent, in every target, and each layer's part of it is named for its owner:
 `pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
 SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
-agent's own tables — the AG-UI threads and the MCP servers — keep their names (`agui_threads`,
-`agui_state`, `mcp_servers`; `mcp`, `threads`, `threadStates`). A backup, a move or a delete is
-therefore one file or one database, and nothing of one layer can be left behind on its own.
+agent's own tables — the AG-UI threads, the MCP servers and the package extension switches — keep
+their names (`agui_threads`, `agui_state`, `mcp_servers`, `package_extensions`; `mcp`, `threads`,
+`threadStates`, `extensions`). A backup, a move or a delete is therefore one file or one database,
+and nothing of one layer can be left behind on its own.
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
 process writes a store. Requests get a 3600 s timeout and 512 MiB.
@@ -305,7 +400,7 @@ process writes a store. Requests get a 3600 s timeout and 512 MiB.
 npm install
 npm run check     # tsc for the Node side and for the Worker side
 npm run build     # dist/cf-worker.mjs · dist/node-server.mjs · dist/cli.mjs
-npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), CLI
+npm test          # ownership/move, AG-UI and routes, Firestore names, server (SQLite and memory), extensions, web UI, CLI
 GEMINI_API_KEY=... npm run dev
 ```
 
@@ -323,11 +418,14 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /mcp · /
+│   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /extensions · /ext/<name>/* · /mcp · /
 │   ├── models.ts         the five providers and their model catalogs (from pi-ai)
 │   ├── providers.ts      the pi-ai provider factories a process builds
 │   ├── registry.ts       the pi Models registry: listed and custom model ids
 │   ├── mcp.ts            remote MCP servers and their tools
+│   ├── extensions.ts     built-in and bundled package extensions, their switches, settings and /ext/<name>
+│   ├── builtins.node.ts  built-in extensions of a Node runtime (coding-tools · tool-search · codemode)
+│   ├── builtins.worker.ts built-in extensions of a Worker (tool-search)
 │   └── ui.ts             the single-page web chat
 ├── runtimes/             where the agent rides
 │   ├── cf-worker.ts      Cloudflare Worker + Durable Object
@@ -338,7 +436,7 @@ src/
     ├── index.ts          create · upgrade · list · move · delete
     ├── kit.ts            shared helpers and the target contract
     ├── targets/          cf.ts · gcp.ts · server.ts (the only platform-aware code)
-    └── lib/              gcloud · Firestore Admin REST
+    └── lib/              gcloud · Firestore Admin REST · --ext bundling
 ```
 
 ## Things to know
@@ -352,8 +450,8 @@ src/
   visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
   that account's access like the token itself. A Worker from an older `ownagent` keeps its secret
   until you run `ownagent upgrade <name> --target cf --generate-token`.
-- A `/_export` snapshot contains every conversation and the **header values of your MCP servers**
-  (which may be credentials). It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
+- A `/_export` snapshot contains every conversation, the **header values of your MCP servers**
+  (which may be credentials), and the extension switches. It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
 - Storage names changed once, in both layouts: a `server` agent kept pi's data in a second file
   (`data/pi.sqlite`), and a `gcp` agent's database was `<name>-db`; now there is one file

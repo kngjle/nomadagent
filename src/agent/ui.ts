@@ -4,7 +4,7 @@
  * once, and talks to it; the page keeps the token in this browser's
  * `localStorage`.
  *
- * Layout: a collapsible left sidebar of conversations with `New chat`, `MCP`
+ * Layout: a collapsible left sidebar of conversations with `New chat`, `Extensions`
  * and `Log out` at its foot, a slim header with the agent's name and the model
  * picker, a centered 760px conversation column, and a centered composer. Below
  * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
@@ -27,12 +27,16 @@
  * custom events without breaking the stream. Kept to plain HTML/CSS/JS so the
  * page stays small and the worker bundle barely moves.
  *
- * The `MCP` drawer keeps its server list as cards: a name with a status pill, a
- * switch for `/mcp/:id/toggle`, a one-line URL, an error line when there is
- * one, and the tool names folded behind a `N tools` pill. The `+ Add server`
- * form stays closed until asked for, so browsing the list stays compact, and
- * asks for authentication as None, a Bearer token or custom header rows
- * rather than a JSON blob while still posting `{ name, url, headers }`.
+ * The `Extensions` drawer holds both kinds of extension as one list of cards:
+ * package extensions bundled at deploy time (`ownagent create --ext`), switched
+ * on or off through `/extensions/:name/toggle`, and MCP servers, added,
+ * reconnected and deleted through `/mcp*`. A card carries the name, a
+ * Package/MCP badge, a switch and the tool names folded behind a `N tools`
+ * pill; an MCP server adds its status pill, one-line URL and error line. The
+ * `+ Add server` form stays closed until asked for, so browsing the list stays
+ * compact, and asks for authentication as None, a Bearer token or custom
+ * header rows rather than a JSON blob while still posting
+ * `{ name, url, headers }`.
  *
  * When the worker has `AUTH_TOKEN` set, `/models`, `/threads` and `/run` answer 401
  * until the page carries it: the token is kept in `localStorage` (`own_token`)
@@ -222,13 +226,14 @@ details[open]>summary{margin-bottom:8px}
 .stack input:focus{outline:2px solid var(--line)}
 .primary{border:0;border-radius:10px;padding:10px 12px;background:var(--accent);color:var(--accent-fg);
  font-weight:600;cursor:pointer}
-/* The MCP drawer: one card per server — name and status pill, a switch, a
-   one-line URL, a collapsible tool list and the row's actions. */
+/* The Extensions drawer: one card per extension — name with its Package/MCP
+   badge, an MCP server's status pill and one-line URL, a switch, a collapsible
+   tool list and, for an MCP server, its reconnect and delete buttons. */
 .mcp-card{padding:0;gap:0;max-width:600px}
 .mcp-card .card-head{padding:13px 16px;border-bottom:1px solid var(--line);gap:8px;
  position:sticky;top:0;background:var(--bg);z-index:1}
 .mcp-body{padding:14px 16px 16px;display:flex;flex-direction:column;gap:10px}
-.mcp-body #mcp-msg:empty{display:none}
+.mcp-body #ext-msg:empty{display:none}
 .mcp-addbtn{flex:none;border:1px solid var(--line);border-radius:999px;background:transparent;
  color:var(--fg);font-size:12.5px;font-weight:500;padding:5px 11px;cursor:pointer}
 .mcp-addbtn:hover{background:var(--hover)}
@@ -280,6 +285,18 @@ details[open]>summary{margin-bottom:8px}
 .mcp-empty{border:1px dashed var(--line);border-radius:14px;padding:22px 14px;text-align:center}
 .mcp-empty strong{display:block;font-size:14px;font-weight:600;margin-bottom:4px}
 .mcp-empty p{margin:0;font-size:12.5px;color:var(--dim)}
+/* A package extension's settings: one input per declared field, under the
+   card's name row, with its Save. */
+.mcp-config{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding-top:10px;
+ border-top:1px solid var(--line)}
+.mcp-config input{border:1px solid var(--line);border-radius:10px;padding:8px 10px;
+ background:transparent;color:inherit;font:inherit;font-size:13.5px;min-width:0}
+.mcp-config input:focus{outline:2px solid var(--link);outline-offset:-1px}
+.mcp-config .mcp-save{align-self:flex-start;padding:7px 14px;font-size:13px}
+.mcp-clear{align-self:flex-start;border:0;padding:0;background:transparent;color:var(--dim);
+ font-size:11.5px;text-decoration:underline;cursor:pointer}
+.mcp-clear:hover{color:var(--err)}
+.mcp-clear:disabled{opacity:.5;cursor:default}
 .mcp-add{display:none;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:14px;
  padding:12px;background:var(--panel)}
 .mcp-add.on{display:flex;animation:mcp-in .16s ease}
@@ -308,6 +325,8 @@ details[open]>summary{margin-bottom:8px}
 .mcp-add-actions .primary{padding:8px 14px;font-size:13.5px}
 .mcp-hint{margin:0;font-size:11.5px;line-height:1.5;color:var(--dim)}
 .mcp-hint code{font-family:var(--mono);font-size:11px;background:var(--inline);padding:1px 4px;border-radius:4px}
+.badge{flex:none;font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;
+ color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 7px}
 #auth .card{max-width:340px}
 #auth strong{font-size:16px}
 
@@ -339,7 +358,7 @@ details[open]>summary{margin-bottom:8px}
   <div class="sb-label">Chats</div>
   <nav id="thread-list" class="threads" aria-label="Chats"></nav>
   <div class="sb-foot">
-   <button id="mcp-open" type="button" class="sb-btn">MCP</button>
+   <button id="ext-open" type="button" class="sb-btn">Extensions</button>
    <button id="lock" type="button" class="sb-btn" title="Log out and clear the saved token">Log out</button>
   </div>
  </aside>
@@ -370,39 +389,41 @@ details[open]>summary{margin-bottom:8px}
   </div>
  </main>
 </div>
-<div id="mcp-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+<div id="ext-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="ext-title">
  <div class="card mcp-card">
   <header class="card-head">
-   <strong id="mcp-title">MCP servers</strong>
-   <button id="mcp-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="mcp-form">+ Add server</button>
-   <button id="mcp-close" type="button" class="icon" aria-label="Close" title="Close">&#10005;</button>
+   <strong id="ext-title">Extensions</strong>
+   <button id="ext-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="ext-form">+ Add server</button>
+   <button id="ext-close" type="button" class="icon" aria-label="Close" title="Close">&#10005;</button>
   </header>
   <div class="mcp-body">
-   <form id="mcp-form" class="mcp-add" aria-label="Add MCP server">
+   <form id="ext-form" class="mcp-add" aria-label="Add MCP server">
     <label class="mcp-field"><span>Name <em>optional</em></span>
-     <input id="mcp-name" placeholder="DeepWiki" autocomplete="off"></label>
+     <input id="ext-name" placeholder="DeepWiki" autocomplete="off"></label>
     <label class="mcp-field"><span>Server URL</span>
-     <input id="mcp-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url"></label>
+     <input id="ext-url" placeholder="https://mcp.deepwiki.com/mcp" autocapitalize="off" autocomplete="off" inputmode="url"></label>
     <label class="mcp-field"><span>Authentication</span>
-     <select id="mcp-auth" class="mcp-select">
+     <select id="ext-auth" class="mcp-select">
       <option value="none">None</option>
       <option value="bearer">Bearer token</option>
       <option value="custom">Custom headers</option>
      </select></label>
-    <label id="mcp-token-row" class="mcp-field" hidden><span>Token</span>
-     <input id="mcp-token" type="password" placeholder="Paste token" autocomplete="off" autocapitalize="off"></label>
-    <div id="mcp-headers-box" class="mcp-field" role="group" aria-label="Headers" hidden><span>Headers</span>
-     <div id="mcp-header-rows" class="mcp-hrows"></div>
-     <button id="mcp-add-header" type="button" class="mcp-addheader">+ Add header</button></div>
+    <label id="ext-token-row" class="mcp-field" hidden><span>Token</span>
+     <input id="ext-token" type="password" placeholder="Paste token" autocomplete="off" autocapitalize="off"></label>
+    <div id="ext-headers-box" class="mcp-field" role="group" aria-label="Headers" hidden><span>Headers</span>
+     <div id="ext-header-rows" class="mcp-hrows"></div>
+     <button id="ext-add-header" type="button" class="mcp-addheader">+ Add header</button></div>
     <div class="mcp-add-actions">
-     <button id="mcp-cancel" type="button" class="ghost-btn">Cancel</button>
+     <button id="ext-cancel" type="button" class="ghost-btn">Cancel</button>
      <button type="submit" class="primary">Add server</button>
     </div>
    </form>
-   <div id="mcp-list" class="mcp-list"></div>
-   <p id="mcp-msg" class="status"></p>
-   <p class="mcp-hint">Authentication is stored with the server and sent as request headers when the agent connects.</p>
+   <div id="ext-list" class="mcp-list"></div>
+   <p id="ext-msg" class="status"></p>
+   <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here; one that asks for settings shows them under its name. Authentication is stored with the server and sent as request headers when the agent connects.</p>
   </div>
+ </div>
+</div>
  </div>
 </div>
 <div id="auth" class="sheet" role="dialog" aria-modal="true" aria-labelledby="auth-title">
@@ -424,16 +445,16 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     lockButton=document.getElementById("lock"),authBox=document.getElementById("auth"),
     authForm=document.getElementById("auth-form"),tokenInput=document.getElementById("token"),
     authNote=document.getElementById("auth-note"),
-    mcpSheet=document.getElementById("mcp-sheet"),mcpOpenButton=document.getElementById("mcp-open"),
-    mcpCloseButton=document.getElementById("mcp-close"),mcpBox=document.getElementById("mcp-list"),
-    mcpForm=document.getElementById("mcp-form"),mcpName=document.getElementById("mcp-name"),
-    mcpUrl=document.getElementById("mcp-url"),
-    mcpAuth=document.getElementById("mcp-auth"),mcpTokenRow=document.getElementById("mcp-token-row"),
-    mcpToken=document.getElementById("mcp-token"),mcpHeadersBox=document.getElementById("mcp-headers-box"),
-    mcpHeaderRows=document.getElementById("mcp-header-rows"),
-    mcpAddHeaderButton=document.getElementById("mcp-add-header"),
-    mcpAddButton=document.getElementById("mcp-add-open"),mcpCancelButton=document.getElementById("mcp-cancel"),
-    mcpMessage=document.getElementById("mcp-msg");
+    extSheet=document.getElementById("ext-sheet"),extOpenButton=document.getElementById("ext-open"),
+    extCloseButton=document.getElementById("ext-close"),extBox=document.getElementById("ext-list"),
+    extForm=document.getElementById("ext-form"),extName=document.getElementById("ext-name"),
+    extUrl=document.getElementById("ext-url"),
+    extAuth=document.getElementById("ext-auth"),extTokenRow=document.getElementById("ext-token-row"),
+    extToken=document.getElementById("ext-token"),extHeadersBox=document.getElementById("ext-headers-box"),
+    extHeaderRows=document.getElementById("ext-header-rows"),
+    extAddHeaderButton=document.getElementById("ext-add-header"),
+    extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
+    extMessage=document.getElementById("ext-msg");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},controller=null,stick=true;
 var TICK=String.fromCharCode(96);
 var wide=window.matchMedia("(min-width: 768px)");
@@ -1123,10 +1144,18 @@ modelSelect.addEventListener("change",function(){
 });
 function loadAll(){loadModels();loadThreads()}
 
-/* ── The MCP drawer ──────────────────────────────────────────────────── */
-function mcpMsg(text,error){
-  mcpMessage.textContent=text||"";
-  mcpMessage.className=error?"status err":"status";
+/* ── The Extensions drawer ──────────────────────────────────────────── */
+/* One list of both kinds: package extensions (bundled at deploy time, switched
+   on or off here) and MCP servers (added, reconnected and deleted here). Each
+   is a card — name, a Package/MCP badge, a switch and the tool names folded
+   behind a 'N tools' pill; an MCP server adds its status, one-line URL, error
+   line and its own reconnect and delete buttons. The '+ Add server' form stays
+   closed until asked for, so browsing the list stays compact, and asks for
+   authentication as None, a Bearer token or custom header rows rather than a
+   JSON blob while still posting { name, url, headers }. */
+function extMsg(text,error){
+  extMessage.textContent=text||"";
+  extMessage.className=error?"status err":"status";
 }
 function api(method,path,body){
   var options={method:method,headers:headers(body?{"content-type":"application/json"}:{})};
@@ -1142,41 +1171,46 @@ function api(method,path,body){
     return r.json();
   });
 }
-var MCP_REFRESH='<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-var MCP_TRASH='<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-function mcpIcon(label,svg,danger,onClick){
+var EXT_REFRESH='<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+var EXT_TRASH='<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+function extIcon(label,svg,danger,onClick){
   var button=document.createElement("button");button.type="button";
   button.className=danger?"mcp-icon danger":"mcp-icon";
   button.setAttribute("aria-label",label);button.title=label;button.innerHTML=svg;
   button.addEventListener("click",onClick);
   return button;
 }
-function mcpStatusLabel(status){
+function extStatusLabel(status){
   return status==="connected"?"Connected":status==="cached"?"Cached":status==="error"?"Error":"Off";
 }
-function mcpStatusClass(status){
+function extStatusClass(status){
   return status==="connected"?"pill ok":status==="cached"?"pill warn":status==="error"?"pill bad":"pill";
 }
-/* The switch keeps the old /mcp/:id/toggle call and its guard: while the
-   request is out the switch is disabled, and a failure puts it back. */
-function mcpSwitch(server){
+/* The switch posts to the route of its kind — a package extension's own name,
+   an MCP server's id — and keeps the guard: disabled while the request is out,
+   and put back when it fails. The list is read again afterwards, because the
+   two routes answer with their own state and only /extensions carries both. */
+function extSwitch(ext){
   var box=document.createElement("button");box.type="button";box.className="switch";
   box.setAttribute("role","switch");
-  box.setAttribute("aria-checked",server.enabled?"true":"false");
-  box.setAttribute("aria-label",server.name+" enabled");
-  box.title=server.enabled?"Turn off":"Turn on";
+  box.setAttribute("aria-checked",ext.enabled?"true":"false");
+  box.setAttribute("aria-label",ext.name+" enabled");
+  box.title=ext.enabled?"Turn off":"Turn on";
   box.addEventListener("click",function(){
-    var next=!server.enabled;
-    box.disabled=true;box.setAttribute("aria-checked",next?"true":"false");mcpMsg("",false);
-    api("POST","/mcp/"+encodeURIComponent(server.id)+"/toggle",{enabled:next}).then(renderMcp).catch(function(err){
-      box.setAttribute("aria-checked",server.enabled?"true":"false");mcpMsg(err.message,true);
+    var next=!ext.enabled;
+    var path=ext.kind==="package"
+      ?"/extensions/"+encodeURIComponent(ext.name)+"/toggle"
+      :"/mcp/"+encodeURIComponent(ext.id)+"/toggle";
+    box.disabled=true;box.setAttribute("aria-checked",next?"true":"false");extMsg("",false);
+    api("POST",path,{enabled:next}).then(loadExtensions).catch(function(err){
+      box.setAttribute("aria-checked",ext.enabled?"true":"false");extMsg(err.message,true);
     }).then(function(){box.disabled=false});
   });
   return box;
 }
-/* Tools fold into one pill per server; with none the pill is plain text. */
-function mcpToolList(server){
-  var names=server.tools||[];
+/* Tools fold into one pill per extension; with none the pill is plain text. */
+function extToolList(ext){
+  var names=ext.tools||[];
   if(!names.length){
     var none=document.createElement("span");none.className="pill tools";
     none.textContent="No tools";return none;
@@ -1193,54 +1227,140 @@ function mcpToolList(server){
   details.appendChild(chips);
   return details;
 }
-function renderMcp(data){
-  var servers=(data&&data.servers)||[];
-  mcpBox.textContent="";
-  if(!servers.length){
+/* A package extension that asks for settings gets a form under its name row:
+   one input per declared field. A secret is never read back from the agent —
+   the input starts empty, its placeholder only says one is saved, and an
+   empty input on Save means "keep it", so clearing one is its own button. */
+function extConfigForm(ext){
+  var fields=ext.configFields||[];
+  if(!fields.length)return null;
+  var config=ext.config||{};
+  var secrets=ext.secrets||[];
+  var form=document.createElement("div");form.className="mcp-config";
+  var inputs={};
+  fields.forEach(function(field){
+    var row=document.createElement("div");row.className="mcp-field";
+    var label=document.createElement("span");label.textContent=field.label||field.key;
+    var input=document.createElement("input");
+    input.type=field.secret?"password":"text";
+    input.autocomplete="off";
+    input.setAttribute("aria-label",field.label||field.key);
+    if(field.placeholder)input.placeholder=field.placeholder;
+    if(field.secret){
+      var saved=secrets.indexOf(field.key)!==-1;
+      input.value="";
+      input.placeholder=saved?"Saved \u2014 type to replace":(field.placeholder||"Not set");
+    }else{
+      input.value=config[field.key]||"";
+    }
+    row.appendChild(label);row.appendChild(input);
+    if(field.secret&&secrets.indexOf(field.key)!==-1){
+      var clear=document.createElement("button");clear.type="button";clear.className="mcp-clear";
+      clear.textContent="Clear";
+      clear.addEventListener("click",function(){
+        clear.disabled=true;
+        saveExtConfig(ext,[[field.key,""]]);
+      });
+      row.appendChild(clear);
+    }
+    form.appendChild(row);
+    inputs[field.key]=input;
+  });
+  var save=document.createElement("button");save.type="button";save.className="primary mcp-save";
+  save.textContent="Save";
+  save.addEventListener("click",function(){
+    var patch=[];
+    fields.forEach(function(field){
+      var input=inputs[field.key];
+      if(!input)return;
+      var value=input.value;
+      // An empty secret means "keep what is saved"; a secret is never sent
+      // back by a save, because the drawer never received it.
+      if(field.secret&&value==="")return;
+      if(!field.secret&&value===(config[field.key]||""))return;
+      patch.push([field.key,value]);
+    });
+    if(!patch.length){extMsg("No changes to save.",false);return;}
+    save.disabled=true;
+    saveExtConfig(ext,patch,function(){save.disabled=false});
+  });
+  form.appendChild(save);
+  return form;
+}
+function saveExtConfig(ext,patch,done){
+  var body={config:{}};
+  patch.forEach(function(pair){body.config[pair[0]]=pair[1]});
+  extMsg("",false);
+  api("POST","/extensions/"+encodeURIComponent(ext.name)+"/config",body).then(function(){
+    extMsg("Settings saved.",false);loadExtensions();
+  }).catch(function(err){
+    extMsg(err.message,true);
+  }).then(function(){if(done)done()});
+}
+function renderExtensions(data){
+  var items=(data&&data.extensions)||[];
+  extBox.textContent="";
+  if(!items.length){
     var empty=document.createElement("div");empty.className="mcp-empty";
-    var title=document.createElement("strong");title.textContent="No MCP servers yet";
-    var hint=document.createElement("p");hint.textContent="Connect a server to give this agent more tools.";
-    empty.appendChild(title);empty.appendChild(hint);mcpBox.appendChild(empty);
+    var title=document.createElement("strong");title.textContent="No extensions yet";
+    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
   }
-  servers.forEach(function(server){
+  items.forEach(function(ext){
+    var packaged=ext.kind==="package";
     var item=document.createElement("div");item.className="mcp-item";
     var top=document.createElement("div");top.className="mcp-top";
     var name=document.createElement("span");name.className="mcp-name";
-    name.textContent=server.name;name.title=server.name;
-    var status=document.createElement("span");status.className=mcpStatusClass(server.status);
-    status.textContent=mcpStatusLabel(server.status);
-    top.appendChild(name);top.appendChild(status);top.appendChild(mcpSwitch(server));
+    name.textContent=ext.name;name.title=ext.name;
+    var badge=document.createElement("span");badge.className="badge";
+    badge.textContent=ext.builtin===true?"Built-in":packaged?"Package":"MCP";
+    if(ext.builtin===true&&typeof ext.description==="string")badge.title=ext.description;
+    top.appendChild(name);top.appendChild(badge);
+    if(!packaged){
+      var status=document.createElement("span");status.className=extStatusClass(ext.status);
+      status.textContent=extStatusLabel(ext.status);top.appendChild(status);
+    }
+    top.appendChild(extSwitch(ext));
     item.appendChild(top);
-    var url=document.createElement("p");url.className="mcp-url";
-    url.textContent=server.url;url.title=server.url;item.appendChild(url);
-    if(server.error){
-      var error=document.createElement("p");error.className="mcp-err";
-      error.textContent=server.error;item.appendChild(error);
+    if(packaged){
+      var configForm=extConfigForm(ext);
+      if(configForm)item.appendChild(configForm);
+    }
+    if(ext.builtin===true&&typeof ext.description==="string"){
+      var about=document.createElement("p");about.className="mcp-hint";
+      about.textContent=ext.description;item.appendChild(about);
+    }
+    if(!packaged){
+      var url=document.createElement("p");url.className="mcp-url";
+      url.textContent=ext.url;url.title=ext.url;item.appendChild(url);
+      if(ext.error){
+        var error=document.createElement("p");error.className="mcp-err";
+        error.textContent=ext.error;item.appendChild(error);
+      }
     }
     var foot=document.createElement("div");foot.className="mcp-foot";
-    foot.appendChild(mcpToolList(server));
-    var actions=document.createElement("div");actions.className="mcp-actions";
-    actions.appendChild(mcpIcon("Reconnect "+server.name,MCP_REFRESH,false,function(){
-      mcpMsg("Reconnecting...",false);
-      api("POST","/mcp/"+encodeURIComponent(server.id)+"/refresh",{}).then(function(next){
-        mcpMsg("",false);renderMcp(next);
-      }).catch(function(err){mcpMsg(err.message,true)});
-    }));
-    actions.appendChild(mcpIcon("Delete "+server.name,MCP_TRASH,true,function(){
-      if(!confirm("Delete the MCP server "+server.name+"?"))return;
-      api("DELETE","/mcp/"+encodeURIComponent(server.id)).then(renderMcp).catch(function(err){mcpMsg(err.message,true)});
-    }));
-    foot.appendChild(actions);item.appendChild(foot);
-    mcpBox.appendChild(item);
+    foot.appendChild(extToolList(ext));
+    if(!packaged){
+      var actions=document.createElement("div");actions.className="mcp-actions";
+      actions.appendChild(extIcon("Reconnect "+ext.name,EXT_REFRESH,false,function(){
+        extMsg("Reconnecting...",false);
+        api("POST","/mcp/"+encodeURIComponent(ext.id)+"/refresh",{}).then(function(){
+          extMsg("",false);loadExtensions();
+        }).catch(function(err){extMsg(err.message,true)});
+      }));
+      actions.appendChild(extIcon("Delete "+ext.name,EXT_TRASH,true,function(){
+        if(!confirm("Delete the MCP server "+ext.name+"?"))return;
+        api("DELETE","/mcp/"+encodeURIComponent(ext.id)).then(loadExtensions).catch(function(err){extMsg(err.message,true)});
+      }));
+      foot.appendChild(actions);
+    }
+    item.appendChild(foot);
+    extBox.appendChild(item);
   });
 }
-function loadMcp(){
-  mcpMsg("",false);
-  api("GET","/mcp").then(renderMcp).catch(function(err){mcpMsg(err.message,true)});
+function loadExtensions(){
+  extMsg("",false);
+  api("GET","/extensions").then(renderExtensions).catch(function(err){extMsg(err.message,true)});
 }
-/* The add form stays folded behind + Add server so the modal is compact
-   while browsing; a successful add closes it again. Authentication is a mode
-   rather than raw JSON, but the request still carries { name, url, headers }. */
 function addHeaderRow(key,value){
   var row=document.createElement("div");row.className="mcp-hrow";
   var name=document.createElement("input");name.className="mcp-hkey";
@@ -1251,74 +1371,74 @@ function addHeaderRow(key,value){
   remove.setAttribute("aria-label","Remove header");remove.textContent="\u00d7";
   remove.addEventListener("click",function(){row.parentNode.removeChild(row)});
   row.appendChild(name);row.appendChild(val);row.appendChild(remove);
-  mcpHeaderRows.appendChild(row);
+  extHeaderRows.appendChild(row);
   return name;
 }
 function setAuthMode(mode){
-  mcpAuth.value=mode;
-  mcpTokenRow.hidden=mode!=="bearer";
-  mcpHeadersBox.hidden=mode!=="custom";
-  if(mode==="custom"&&!mcpHeaderRows.children.length)addHeaderRow("","");
+  extAuth.value=mode;
+  extTokenRow.hidden=mode!=="bearer";
+  extHeadersBox.hidden=mode!=="custom";
+  if(mode==="custom"&&!extHeaderRows.children.length)addHeaderRow("","");
 }
 function authHeaders(){
-  var mode=mcpAuth.value;
+  var mode=extAuth.value;
   if(mode==="none")return {};
   if(mode==="bearer"){
-    var token=mcpToken.value.trim();
-    if(!token){mcpMsg("Enter a token for Bearer authentication.",true);mcpToken.focus();return null}
+    var token=extToken.value.trim();
+    if(!token){extMsg("Enter a token for Bearer authentication.",true);extToken.focus();return null}
     return {Authorization:token.slice(0,7).toLowerCase()==="bearer "?token:"Bearer "+token};
   }
-  var headers={},rows=mcpHeaderRows.children;
+  var headers={},rows=extHeaderRows.children;
   for(var i=0;i<rows.length;i++){
     var key=rows[i].children[0].value.trim();
     var value=rows[i].children[1].value.trim();
     if(!key&&!value)continue;
-    if(!key){mcpMsg("Every header value needs a header name.",true);rows[i].children[0].focus();return null}
+    if(!key){extMsg("Every header value needs a header name.",true);rows[i].children[0].focus();return null}
     headers[key]=value;
   }
   return headers;
 }
 function resetAdd(){
-  mcpName.value="";mcpUrl.value="";mcpToken.value="";
-  mcpHeaderRows.textContent="";
+  extName.value="";extUrl.value="";extToken.value="";
+  extHeaderRows.textContent="";
   setAuthMode("none");
-  mcpMsg("",false);
+  extMsg("",false);
 }
 function setAddOpen(open){
-  mcpForm.classList.toggle("on",open);
-  mcpAddButton.setAttribute("aria-expanded",open?"true":"false");
-  if(open)mcpUrl.focus();
+  extForm.classList.toggle("on",open);
+  extAddButton.setAttribute("aria-expanded",open?"true":"false");
+  if(open)extUrl.focus();
 }
-mcpAuth.addEventListener("change",function(){
-  setAuthMode(mcpAuth.value);
-  if(mcpAuth.value==="bearer")mcpToken.focus();
+extAuth.addEventListener("change",function(){
+  setAuthMode(extAuth.value);
+  if(extAuth.value==="bearer")extToken.focus();
 });
-mcpAddHeaderButton.addEventListener("click",function(){addHeaderRow("","").focus()});
-mcpAddButton.addEventListener("click",function(){
-  var open=!mcpForm.classList.contains("on");
+extAddHeaderButton.addEventListener("click",function(){addHeaderRow("","").focus()});
+extAddButton.addEventListener("click",function(){
+  var open=!extForm.classList.contains("on");
   if(open)setAddOpen(true);else{resetAdd();setAddOpen(false)}
 });
-mcpCancelButton.addEventListener("click",function(){resetAdd();setAddOpen(false)});
-mcpOpenButton.addEventListener("click",function(){
+extCancelButton.addEventListener("click",function(){resetAdd();setAddOpen(false)});
+extOpenButton.addEventListener("click",function(){
   document.body.classList.remove("sb-open");
   resetAdd();setAddOpen(false);
-  mcpSheet.classList.add("on");loadMcp();
+  extSheet.classList.add("on");loadExtensions();
 });
-mcpCloseButton.addEventListener("click",function(){mcpSheet.classList.remove("on")});
-mcpSheet.addEventListener("click",function(e){if(e.target===mcpSheet)mcpSheet.classList.remove("on")});
-mcpForm.addEventListener("submit",function(e){
+extCloseButton.addEventListener("click",function(){extSheet.classList.remove("on")});
+extSheet.addEventListener("click",function(e){if(e.target===extSheet)extSheet.classList.remove("on")});
+extForm.addEventListener("submit",function(e){
   e.preventDefault();
-  var url=mcpUrl.value.trim();
-  if(!url){mcpMsg("Enter the server URL.",true);mcpUrl.focus();return}
+  var url=extUrl.value.trim();
+  if(!url){extMsg("Enter the server URL.",true);extUrl.focus();return}
   var headers=authHeaders();
   if(headers===null)return;
   var body={url:url};
-  if(mcpName.value.trim())body.name=mcpName.value.trim();
+  if(extName.value.trim())body.name=extName.value.trim();
   if(Object.keys(headers).length)body.headers=headers;
-  mcpMsg("Connecting...",false);
-  api("POST","/mcp",body).then(function(data){
-    resetAdd();setAddOpen(false);renderMcp(data);
-  }).catch(function(err){mcpMsg(err.message,true)});
+  extMsg("Connecting...",false);
+  api("POST","/mcp",body).then(function(){
+    resetAdd();setAddOpen(false);loadExtensions();
+  }).catch(function(err){extMsg(err.message,true)});
 });
 
 /* ── One run ─────────────────────────────────────────────────────────── */

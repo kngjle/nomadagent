@@ -9,7 +9,7 @@
 //  - 배포 CLI 의 인덱스(FIRESTORE_INDEXES)가 그 컬렉션 이름들과 같다 — 어긋나면 인덱스가 헛돈다.
 // 데이터베이스는 에이전트마다 하나(`agent-<name>`)이고, 이 시험은 그 안의 이름만 본다.
 import { FIRESTORE_INDEXES } from "../src/cli/lib/firestore-admin.ts";
-import { FirestoreClient, FirestoreMcpStore, FirestoreThreads, openFirestoreStorage } from "../src/runtimes/firestore.ts";
+import { FirestoreClient, FirestoreExtensionStore, FirestoreMcpStore, FirestoreThreads, openFirestoreStorage } from "../src/runtimes/firestore.ts";
 
 let passed = 0;
 const failures = [];
@@ -231,6 +231,25 @@ try {
 	check("AG-UI 스레드 표는 threads·threadStates 아래다", own.includes("threads/thread-1") && own.includes("threadStates/thread-1"), own.join(", "));
 	check("에이전트 자신의 표에는 pi_ 접두사가 없다", !own.some((name) => rootOf(name).startsWith("pi_")), own.join(", "));
 	check("스레드 상태를 되읽는다", JSON.stringify(await threads.state("thread-1")) === JSON.stringify({ lastRun: "run-1" }));
+
+	// ── 패키지 확장: 스위치와 설정 ───────────────────────────────────────
+	const extensions = new FirestoreExtensionStore(client);
+	await extensions.put({ name: "hello", enabled: 0, config: JSON.stringify({ channel: "#ops", apiKey: "k" }), updated_at: 2 });
+	const extensionWrite = fake.calls.filter((call) => call.path.endsWith(":commit")).at(-1);
+	const extensionFields = extensionWrite.body.writes[0].update.fields;
+	check("확장은 extensions/<이름> 아래다", extensionWrite.body.writes[0].update.name.endsWith("extensions/hello"));
+	check("설정은 맵으로 들어간다", extensionFields.config.mapValue.fields.channel.stringValue === "#ops", JSON.stringify(extensionFields));
+	const readBack = await extensions.get("hello");
+	check(
+		"저장한 설정을 JSON 으로 되읽는다",
+		readBack?.enabled === 0 && readBack?.config === JSON.stringify({ channel: "#ops", apiKey: "k" }),
+		JSON.stringify(readBack)
+	);
+
+	// A document from the build before settings: no `config` field at all.
+	await client.commit([client.fieldsOf("extensions/legacy", { name: "legacy", enabled: true, updatedAt: 1 })]);
+	const legacy = await extensions.get("legacy");
+	check("설정이 없던 문서는 {} 로 읽힌다", legacy?.enabled === 1 && legacy?.config === "{}", JSON.stringify(legacy));
 } finally {
 	globalThis.fetch = realFetch;
 }

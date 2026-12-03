@@ -1,9 +1,10 @@
 /**
- * The MCP drawer of the built page, run for real: the inline script is pulled
- * out of `page()`, `node --check`-parsed, then executed in a small DOM and
- * fetch stand-in. It renders the list empty and populated, toggles a server,
- * folds and unfolds its tools, opens and submits `+ Add server`, and deletes
- * a server — the same calls the drawer makes in a browser.
+ * The Extensions drawer of the built page, run for real: the inline script is
+ * pulled out of `page()`, `node --check`-parsed, then executed in a small DOM
+ * and fetch stand-in. It renders the list empty and populated, toggles a server
+ * and a package extension, folds and unfolds tools, opens and submits
+ * `+ Add server`, and deletes a server — the same calls the drawer makes in a
+ * browser.
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -174,7 +175,11 @@ function response(data, status = 200) {
 }
 
 let servers = [];
+/** Package extensions bundled into the agent; `GET /extensions` puts them first. */
+let packages = [];
 const tools = [];
+const mcpRows = () => servers.map((server) => ({ kind: "mcp", ...server }));
+const extensions = () => [...packages, ...mcpRows()];
 const calls = [];
 let override = null;
 let failToggle = null;
@@ -199,7 +204,14 @@ const fetchStub = async (path, options = {}) => {
 		return response({ models: [{ id: "test-model", label: "Test" }], default: "test-model" });
 	}
 	if (path === "/threads" && method === "GET") return response({ threads: [] });
-	if (path === "/mcp" && method === "GET") return response({ servers, tools });
+	if (path === "/extensions" && method === "GET") return response({ extensions: extensions(), tools });
+	const packageToggle = /^\/extensions\/([^/]+)\/toggle$/.exec(path);
+	if (packageToggle && method === "POST") {
+		packages = packages.map((one) =>
+			one.name === decodeURIComponent(packageToggle[1]) ? { ...one, enabled: body.enabled } : one
+		);
+		return response({ extensions: extensions(), tools });
+	}
 	if (path === "/mcp" && method === "POST") {
 		servers = [
 			...servers,
@@ -273,17 +285,17 @@ await flush();
 
 /* ── Markup ──────────────────────────────────────────────────────────── */
 check("모달에 + Add server 버튼이 있다", html.includes(">+ Add server</button>"));
-const formEl = byId.get("mcp-form");
+const formEl = byId.get("ext-form");
 check("추가 폼은 처음에 접혀 있다", !formEl.classList.contains("on"));
-check("추가 폼 버튼은 aria-expanded=false 로 시작한다", /id="mcp-add-open"[^>]*aria-expanded="false"/.test(html));
-check("하단 중복 Tools 요약(#mcp-tools)이 사라졌다", !html.includes('id="mcp-tools"'));
+check("추가 폼 버튼은 aria-expanded=false 로 시작한다", /id="ext-add-open"[^>]*aria-expanded="false"/.test(html));
+check("도구 요약 줄은 모달 아래에 없다", !html.includes('id="mcp-tools"') && !html.includes('id="ext-tools"'));
 check("인증 방식 선택지가 None / Bearer token / Custom headers 다", html.includes('<option value="none">None</option>') && html.includes('<option value="bearer">Bearer token</option>') && html.includes('<option value="custom">Custom headers</option>'));
-check("Headers JSON 입력은 더 이상 없다", !html.includes('id="mcp-headers"') && !html.includes("Headers JSON"));
+check("Headers JSON 입력은 더 이상 없다", !html.includes('id="ext-headers"') && !html.includes("Headers JSON"));
 check("인증 안내는 헤더로 설명한다", html.includes("sent as request headers when the agent connects"));
 
-const openButton = byId.get("mcp-open");
-const list = byId.get("mcp-list");
-const message = byId.get("mcp-msg");
+const openButton = byId.get("ext-open");
+const list = byId.get("ext-list");
+const message = byId.get("ext-msg");
 const click = (element) => element.dispatchEvent("click");
 
 function items() {
@@ -306,9 +318,9 @@ function all(parent, className, found = []) {
 /* ── Empty list ──────────────────────────────────────────────────────── */
 click(openButton);
 await flush();
-check("MCP 모달이 열린다", byId.get("mcp-sheet").classList.contains("on"));
-check("GET /mcp 를 부른다", calls.some((call) => call.method === "GET" && call.path === "/mcp"));
-check("서버가 없으면 빈 상태를 보여 준다", list.textContent.includes("No MCP servers yet"));
+check("Extensions 드로어가 열린다", byId.get("ext-sheet").classList.contains("on"));
+check("GET /extensions 를 부른다", calls.some((call) => call.method === "GET" && call.path === "/extensions"));
+check("확장이 없으면 빈 상태를 보여 준다", list.textContent.includes("No extensions yet"));
 check("빈 상태에서도 추가 폼은 접혀 있다", !formEl.classList.contains("on"));
 
 /* ── Populated list ──────────────────────────────────────────────────── */
@@ -333,7 +345,7 @@ servers = [
 		tools: []
 	}
 ];
-context.renderMcp({ servers, tools: [] });
+context.renderExtensions({ extensions: extensions(), tools: [] });
 check("서버마다 카드가 하나씩 생긴다", items().length === 2, String(items().length));
 
 const first = item(0);
@@ -409,25 +421,25 @@ check("삭제는 DELETE /mcp/srv_1 을 부른다", calls.some((call) => call.met
 check("삭제한 서버가 목록에서 빠진다", items().length === 1 && !list.textContent.includes("deepwiki"));
 
 /* ── Add server: folded form and the auth selector ───────────────────── */
-const authSelect = byId.get("mcp-auth");
-const tokenRow = byId.get("mcp-token-row");
-const tokenInput = byId.get("mcp-token");
-const headersBox = byId.get("mcp-headers-box");
-const headerRows = byId.get("mcp-header-rows");
-const nameInput = byId.get("mcp-name");
-const urlInput = byId.get("mcp-url");
+const authSelect = byId.get("ext-auth");
+const tokenRow = byId.get("ext-token-row");
+const tokenInput = byId.get("ext-token");
+const headersBox = byId.get("ext-headers-box");
+const headerRows = byId.get("ext-header-rows");
+const nameInput = byId.get("ext-name");
+const urlInput = byId.get("ext-url");
 const addCalls = () => calls.filter((call) => call.method === "POST" && call.path === "/mcp");
 const openAdd = () => {
-	if (!formEl.classList.contains("on")) click(byId.get("mcp-add-open"));
+	if (!formEl.classList.contains("on")) click(byId.get("ext-add-open"));
 };
 const chooseAuth = (mode) => {
 	authSelect.value = mode;
 	authSelect.dispatchEvent("change");
 };
 
-click(byId.get("mcp-add-open"));
+click(byId.get("ext-add-open"));
 check("+ Add server 를 누르면 폼이 열린다", formEl.classList.contains("on"));
-check("열린 폼은 aria-expanded=true", byId.get("mcp-add-open").getAttribute("aria-expanded") === "true");
+check("열린 폼은 aria-expanded=true", byId.get("ext-add-open").getAttribute("aria-expanded") === "true");
 check("열면 URL 입력에 포커스가 간다", activeElement === urlInput);
 check("입력 폼은 color:inherit 을 쓴다", html.includes(".mcp-add input{") && html.includes("color:inherit"));
 check("기본 인증 방식은 None 이다", authSelect.value === "none");
@@ -481,12 +493,12 @@ check("Custom 은 빈 헤더 행 하나로 시작한다", headerRows.children.le
 let row = headerRows.children[0];
 row.children[0].value = "X-Api-Key";
 row.children[1].value = "k1";
-click(byId.get("mcp-add-header"));
+click(byId.get("ext-add-header"));
 check("+ Add header 가 행을 하나 더한다", headerRows.children.length === 2);
 row = headerRows.children[1];
 row.children[0].value = "X-Team";
 row.children[1].value = "core";
-click(byId.get("mcp-add-header"));
+click(byId.get("ext-add-header"));
 check("빈 행을 더해도 그대로 둔다", headerRows.children.length === 3);
 nameInput.value = "custom";
 urlInput.value = "https://mcp.example.com/custom";
@@ -510,13 +522,44 @@ const rowsBeforeRemove = headerRows.children.length;
 click(headerRows.children[0].children[2]);
 check("헤더 행의 × 가 행을 지운다", headerRows.children.length === rowsBeforeRemove - 1);
 
-click(byId.get("mcp-cancel"));
+click(byId.get("ext-cancel"));
 check("Cancel 은 폼을 닫고 입력을 비운다", !formEl.classList.contains("on") && urlInput.value === "" && tokenInput.value === "");
 check("Cancel 은 헤더 행과 인증 방식도 되돌린다", headerRows.children.length === 0 && authSelect.value === "none" && headersBox.hidden === true);
-check("Cancel 뒤 aria-expanded=false", byId.get("mcp-add-open").getAttribute("aria-expanded") === "false");
+check("Cancel 뒤 aria-expanded=false", byId.get("ext-add-open").getAttribute("aria-expanded") === "false");
+
+/* ── A package extension shares the same list ────────────────────────── */
+packages = [{ kind: "package", name: "hello", enabled: true, tools: ["hello_tool"] }];
+context.renderExtensions({ extensions: extensions(), tools: ["hello_tool"] });
+check("패키지 확장도 같은 목록의 카드다", items().length > 1 && part(item(0), "badge").textContent === "Package");
+const packageRow = item(0);
+check("패키지 줄에는 MCP 주소·상태·재연결이 없다", part(packageRow, "mcp-url") === undefined && part(packageRow, "mcp-icon") === undefined && all(packageRow, "pill").length === 1);
+check("패키지 줄의 도구도 접혀 있다", part(packageRow, "mcp-tools") !== undefined);
+check("MCP 줄에는 MCP 배지가 붙는다", part(item(1), "badge").textContent === "MCP");
+check("전체 도구 목록은 따로 적지 않는다", !html.includes("Tools: ") && [list, message].every((node) => !node.textContent.includes("Tools: ")), list.textContent);
+const packageSwitch = part(packageRow, "switch");
+check("패키지 스위치도 role=switch 이고 켜져 있다", packageSwitch.getAttribute("role") === "switch" && packageSwitch.getAttribute("aria-checked") === "true");
+click(packageSwitch);
+await flush();
+const packageCall = calls.find((call) => call.path === "/extensions/hello/toggle");
+check("패키지 스위치는 POST /extensions/hello/toggle 을 {enabled:false} 로 부른다", packageCall?.method === "POST" && packageCall.body.enabled === false, JSON.stringify(packageCall));
+check("토글 뒤 목록을 다시 읽어 꺼진 상태를 그린다", part(item(0), "switch").getAttribute("aria-checked") === "false");
+packages = [];
+
+/* ── A built-in extension ───────────────────────────────────────────── */
+packages = [{ kind: "package", name: "coding-tools", enabled: false, builtin: true, description: "read, write, edit and bash", tools: ["read", "write", "edit", "bash"] }];
+context.renderExtensions({ extensions: packages, tools: [] });
+const builtinRow = item(0);
+check("내장 확장은 Built-in 배지를 단다", part(builtinRow, "badge").textContent === "Built-in", part(builtinRow, "badge").textContent);
+check(
+	"내장 확장은 설명을 한 줄로 보여 준다",
+	builtinRow.children[1]?.className === "mcp-hint" && builtinRow.children[1].textContent === "read, write, edit and bash",
+	JSON.stringify({ className: builtinRow.children[1]?.className, text: builtinRow.children[1]?.textContent })
+);
+check("내장 확장도 스위치로 켜고 끈다", part(builtinRow, "switch").getAttribute("aria-checked") === "false");
+packages = [];
 
 /* ── 401 retry ───────────────────────────────────────────────────────── */
-fail401 = "/mcp";
+fail401 = "/extensions";
 click(openButton);
 await flush();
 check("401 이면 토큰 창을 연다", byId.get("auth").classList.contains("on"));
@@ -524,7 +567,7 @@ byId.get("token").value = "secret-token";
 byId.get("auth-form").dispatchEvent("submit");
 await flush();
 await flush();
-const retried = calls.filter((call) => call.method === "GET" && call.path === "/mcp");
+const retried = calls.filter((call) => call.method === "GET" && call.path === "/extensions");
 check("토큰을 넣으면 같은 요청을 다시 보낸다", retried.length >= 2);
 check("다시 보낸 요청에 Bearer 토큰이 실린다", retried.at(-1).headers.Authorization === "Bearer secret-token");
 check("재시도 뒤에도 목록이 그려진다", items().length > 0);
