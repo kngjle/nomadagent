@@ -392,6 +392,11 @@ export class Agent {
 			const merged = input.state === undefined ? state : { ...state, ...input.state };
 			await stream.snapshot(merged);
 
+			// The transcript already holds every earlier turn's tool results. Mark
+			// them before the watch is attached, so neither the watch's first
+			// window nor the transcript read at the end reports them again.
+			stream.seedResults(await session.messages());
+
 			watch = await session.watch();
 			watch.start(async (call) => {
 				if (call.kind !== "value") return;
