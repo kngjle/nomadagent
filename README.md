@@ -155,7 +155,7 @@ The agent reads its settings from the environment; `create` writes them for you
 | `GEMINI_API_KEY` | Gemini API key (GCP and server targets) |
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
-| `DEFAULT_MODEL` | Model a new session starts on |
+| `DEFAULT_MODEL` | Model a new conversation starts on |
 | `PORT` | Listen port (default `8787`) |
 | `HOST` | Listen host (default `127.0.0.1`) |
 
@@ -225,7 +225,7 @@ One database per agent, in every target, and each layer's part of it is named fo
 SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
 agent's own tables — the AG-UI threads and the MCP servers — keep their names (`agui_threads`,
 `mcp_servers`; `aguiThreads`, `mcpServers`). A thread is one row, or one `aguiThreads` document:
-the session it continues, the state it keeps between runs, and the title its conversation is
+the conversation it continues, the state it keeps between runs, and the title its conversation is
 listed by. A backup, a move or a delete is therefore one file or one database, and nothing of one
 layer can be left behind on its own.
 

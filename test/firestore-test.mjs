@@ -5,7 +5,7 @@
 //    pi_entries·pi_entryIds·pi_convHeads·pi_tasks·pi_submissions·pi_submissionRequests·
 //    pi_documents·pi_documentIds). 접두사 없는 `conversations/…` 같은 자리는 쓰지 않는다.
 //  - 에이전트 자신의 표(`aguiThreads`·`mcpServers`)는 접두사 없이 같은 데이터베이스에 둔다.
-//  - 스레드의 세션·상태·제목은 `aguiThreads/{threadId}` 문서 하나에 있고, 쓰기는 자기 필드만
+//  - 스레드의 대화·상태·제목은 `aguiThreads/{threadId}` 문서 하나에 있고, 쓰기는 자기 필드만
 //    (`updateMask`), 목록·제목 읽기는 `state` 를 빼고 고른다(`select`·`mask.fieldPaths`).
 //  - 질의(runQuery)·읽기(GET)도 그 이름을 쓴다.
 //  - 배포 CLI 의 인덱스(FIRESTORE_INDEXES)가 그 컬렉션 이름들과 같다 — 어긋나면 인덱스가 헛돈다.
@@ -277,17 +277,17 @@ try {
 	);
 	check("에이전트 자신의 표에는 pi_ 접두사가 없다", !own.some((name) => rootOf(name).startsWith("pi_")), own.join(", "));
 	check("스레드 상태를 되읽는다", JSON.stringify(await threads.state("thread-1")) === JSON.stringify({ lastRun: "run-1" }));
-	check("스레드의 세션을 되읽는다", (await threads.session("thread-1")) === "2");
+	check("스레드의 대화를 되읽는다", (await threads.conversation("thread-1")) === "2");
 	check(
 		"상태·제목이 먼저 온 스레드도 링크가 그 둘을 지우지 않는다",
-		(await threads.session("thread-2")) === "3" &&
+		(await threads.conversation("thread-2")) === "3" &&
 			JSON.stringify(await threads.state("thread-2")) === JSON.stringify({ imported: true }) &&
 			(await threads.titles(["thread-2"])).get("thread-2") === "가져온 대화"
 	);
 	const fieldsOfThread = (threadId) => Object.keys(fake.documents.get(`aguiThreads/${threadId}`) ?? {});
 	check(
-		"세션·상태·제목이 한 문서에 공존한다",
-		["sessionId", "state", "title"].every((name) => fieldsOfThread("thread-1").includes(name) && fieldsOfThread("thread-2").includes(name)),
+		"대화·상태·제목이 한 문서에 공존한다",
+		["conversationId", "state", "title"].every((name) => fieldsOfThread("thread-1").includes(name) && fieldsOfThread("thread-2").includes(name)),
 		`thread-1=${fieldsOfThread("thread-1")} thread-2=${fieldsOfThread("thread-2")}`
 	);
 	// 스레드 쓰기는 자기 필드만 쓴다(`updateMask`): 상태 저장이 제목을 지우지 않는다.
@@ -298,7 +298,7 @@ try {
 		.map((write) => write.updateMask.fieldPaths.join(","));
 	check(
 		"스레드 쓰기는 updateMask 로 자기 필드만 쓴다",
-		["sessionId", "title", "state", "state", "title", "sessionId"].every((field) => maskedWrites.includes(field)),
+		["conversationId", "title", "state", "state", "title", "conversationId"].every((field) => maskedWrites.includes(field)),
 		JSON.stringify(maskedWrites)
 	);
 	const maskedWrite = fake.calls
@@ -321,7 +321,7 @@ try {
 	const listQuery = queries().filter((query) => query?.from?.[0]?.collectionId === "aguiThreads").at(-1);
 	check(
 		"list() 질의는 state 를 빼고 고른다",
-		JSON.stringify((listQuery?.select?.fields ?? []).map((field) => field.fieldPath)) === JSON.stringify(["threadId", "sessionId"]),
+		JSON.stringify((listQuery?.select?.fields ?? []).map((field) => field.fieldPath)) === JSON.stringify(["threadId", "conversationId"]),
 		JSON.stringify(listQuery?.select ?? null)
 	);
 } finally {

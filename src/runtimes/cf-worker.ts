@@ -24,11 +24,11 @@ import { Lifecycle } from "agents/lifecycle";
 import { createAI } from "agents/models/pi-ai";
 import {
 	Agent as CoreAgent,
-	type AgentSession,
-	type AgentSessions,
-	type SessionSettled,
-	type SessionSettings,
-	type SessionSummary
+	type AgentConversation,
+	type AgentConversations,
+	type ConversationSettled,
+	type ConversationSettings,
+	type ConversationSummary
 } from "../agent/core.ts";
 import type { AgentRun } from "../agent/agui.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
@@ -50,18 +50,18 @@ export interface Env {
 	AUTH_TOKEN?: string;
 	/** The name the chat page shows, set per deployment. */
 	AGENT_NAME?: string;
-	/** The model a new session starts on, one of `WORKERS_AI_MODELS`' ids. */
+	/** The model a new conversation starts on, one of `WORKERS_AI_MODELS`' ids. */
 	DEFAULT_MODEL?: string;
 	/** The agent's own instructions, written as pi's `agent.instructions`. */
 	SYSTEM_PROMPT?: string;
 }
 
-/** The models a session can switch to; every id is on the `cloudflare` provider's list. */
+/** The models a conversation can switch to; every id is on the `cloudflare` provider's list. */
 const MODELS: readonly ModelInfo[] = WORKERS_AI_MODELS;
 
 /**
  * The name of the one Durable Object that hosts the agent. Every request goes
- * to it, whatever its `sessionId`: the object keeps all of the agent's
+ * to it, whatever its `conversationId`: the object keeps all of the agent's
  * conversations in its own SQLite.
  */
 const INSTANCE = "agent";
@@ -150,12 +150,12 @@ export class Agent extends DurableObject<Env> {
 	ai = createAI({ binding: this.env.AI });
 	// One registry per object: pi keeps every Harness subscribed to it until close.
 	registry = createRegistry();
-	/** The model a new session starts on: this deployment's `DEFAULT_MODEL`, else the built-in one. */
+	/** The model a new conversation starts on: this deployment's `DEFAULT_MODEL`, else the built-in one. */
 	defaultModel = this.ai(defaultModelFor(this.env.DEFAULT_MODEL, MODELS).id);
 
 	/**
-	 * The models a session can switch to, built once per object: `PiHarness`
-	 * stores a session's model as provider and id and resolves it against the
+	 * The models a conversation can switch to, built once per object: `PiHarness`
+	 * stores a conversation's model as provider and id and resolves it against the
 	 * `Models` registry the factory opens pi with, so every id here is one that
 	 * registry lists.
 	 */
@@ -182,9 +182,9 @@ export class Agent extends DurableObject<Env> {
 	/** The remote MCP servers this object has, restored on every wake. */
 	mcp = new Mcp(new SqlMcpStore(this.ctx.storage.sql), this.registry);
 
-	/** The runtime-independent agent: sessions, model choice, AG-UI runs. */
+	/** The runtime-independent agent: conversations, model choice, AG-UI runs. */
 	agent = new CoreAgent({
-		sessions: new HarnessSessions(this.harness),
+		conversations: new HarnessConversations(this.harness),
 		threads: this.threads,
 		models: MODELS,
 		switchable: this.switchable,
@@ -284,30 +284,30 @@ export class Agent extends DurableObject<Env> {
 	}
 }
 
-/** The object's sessions: `PiHarness`'s, one per pi conversation. */
-class HarnessSessions implements AgentSessions {
+/** The object's conversations: `PiHarness`'s, one per pi conversation. */
+class HarnessConversations implements AgentConversations {
 	private readonly harness: PiHarness;
 
 	constructor(harness: PiHarness) {
 		this.harness = harness;
 	}
 
-	get(id: string): AgentSession {
-		return new HarnessSession(this.harness, id);
+	get(id: string): AgentConversation {
+		return new HarnessConversation(this.harness, id);
 	}
 
-	async create(): Promise<AgentSession> {
-		const session = await this.harness.sessions.create();
-		return new HarnessSession(this.harness, session.id);
+	async create(): Promise<AgentConversation> {
+		const conversation = await this.harness.sessions.create();
+		return new HarnessConversation(this.harness, conversation.id);
 	}
 
-	async list(): Promise<SessionSummary[]> {
+	async list(): Promise<ConversationSummary[]> {
 		return this.harness.sessions.list();
 	}
 }
 
 /** One pi conversation in the object, as the core `Agent` uses it. */
-class HarnessSession implements AgentSession {
+class HarnessConversation implements AgentConversation {
 	readonly id: string;
 	private readonly harness: PiHarness;
 
@@ -317,7 +317,7 @@ class HarnessSession implements AgentSession {
 	}
 
 	/** The pi session handle `PiHarness` addresses this conversation by. */
-	private session(): PiSession {
+	private piSession(): PiSession {
 		return this.harness.sessions.get(this.id);
 	}
 
@@ -325,7 +325,7 @@ class HarnessSession implements AgentSession {
 	private async conversation(): Promise<Conversation> {
 		const pi = await this.harness.pi();
 		const conversation = await pi.conversation(conversationId(this.id), BACKGROUND_CONTEXT);
-		if (conversation === undefined) throw new Error(`Unknown pi session ${this.id}`);
+		if (conversation === undefined) throw new Error(`Unknown pi conversation ${this.id}`);
 		return conversation;
 	}
 
@@ -334,7 +334,7 @@ class HarnessSession implements AgentSession {
 		return (await pi.conversation(conversationId(this.id), BACKGROUND_CONTEXT)) !== undefined;
 	}
 
-	async settings(): Promise<SessionSettings> {
+	async settings(): Promise<ConversationSettings> {
 		const agent = await (await this.conversation()).agent(BACKGROUND_CONTEXT);
 		return { model: agent.model, instructions: agent.instructions, thinkingLevel: agent.thinkingLevel };
 	}
@@ -344,36 +344,36 @@ class HarnessSession implements AgentSession {
 	}
 
 	async setModel(model: Model<Api>): Promise<void> {
-		await this.session().setModel(model);
+		await this.piSession().setModel(model);
 	}
 
 	messages(): Promise<EntryRecord[]> {
-		return this.session().messages();
+		return this.piSession().messages();
 	}
 
 	async entries(
 		query: { order?: "ascending" | "descending" },
 		limit: number
 	): Promise<{ items: readonly EntryRecord[] }> {
-		return this.session().entries(query, limit);
+		return this.piSession().entries(query, limit);
 	}
 
 	watch(): Promise<ConversationWatch> {
-		return this.session().watch();
+		return this.piSession().watch();
 	}
 
 	async submit(input: string): Promise<{ operationId: string }> {
-		const receipt = await this.session().submit(input);
+		const receipt = await this.piSession().submit(input);
 		return { operationId: receipt.operationId };
 	}
 
-	async wait(operationId: string, signal?: AbortSignal): Promise<SessionSettled> {
-		const settled = await this.session().wait(operationId, signal);
+	async wait(operationId: string, signal?: AbortSignal): Promise<ConversationSettled> {
+		const settled = await this.piSession().wait(operationId, signal);
 		return { status: settled.status, reason: settled.reason, text: settled.text };
 	}
 }
 
-/** A pi session's id, as pi's numeric conversation id. */
-function conversationId(session: string): ConversationId {
-	return Number(session) as ConversationId;
+/** A pi conversation's id, as pi's numeric conversation id. */
+function conversationId(conversation: string): ConversationId {
+	return Number(conversation) as ConversationId;
 }

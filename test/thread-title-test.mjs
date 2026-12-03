@@ -38,11 +38,11 @@ function answer(conversationId, text) {
 }
 
 /**
- * pi's sessions and the agent's thread table, in memory, with the calls they
+ * pi's conversations and the agent's thread table, in memory, with the calls they
  * receive counted: a title check has to see that no transcript is read.
  */
 function world() {
-	const sessions = new Map();
+	const conversations = new Map();
 	const links = new Map();
 	const states = new Map();
 	const titles = new Map();
@@ -51,7 +51,7 @@ function world() {
 	let created = 0;
 
 	function open(id) {
-		const session = {
+		const conversation = {
 			id,
 			/** What `messages()` returns: the active transcript. */
 			history: [],
@@ -62,56 +62,56 @@ function world() {
 			exists: async () => true,
 			settings: async () => ({}),
 			configure: async (change) => {
-				session.configured.push(change);
+				conversation.configured.push(change);
 			},
 			setModel: async (model) => {
-				session.model = model.id;
+				conversation.model = model.id;
 			},
-			messages: async () => session.history,
+			messages: async () => conversation.history,
 			entries: async (_query, limit) => {
 				entriesCalls.set(id, (entriesCalls.get(id) ?? 0) + 1);
-				return { items: session.page.slice(0, limit) };
+				return { items: conversation.page.slice(0, limit) };
 			},
 			watch: async () => ({ start: async () => undefined, stop: async () => undefined }),
 			submit: async (text) => {
-				session.submitted.push(text);
-				return { operationId: `op-${session.submitted.length}` };
+				conversation.submitted.push(text);
+				return { operationId: `op-${conversation.submitted.length}` };
 			},
 			wait: async () => ({ status: "done", text: "알겠습니다" })
 		};
-		sessions.set(id, session);
-		return session;
+		conversations.set(id, conversation);
+		return conversation;
 	}
 
-	/** The session `id` already has, so a second look is the same conversation. */
-	function session(id) {
-		return sessions.get(id) ?? open(id);
+	/** The conversation `id` already has, so a second look is the same conversation. */
+	function conversation(id) {
+		return conversations.get(id) ?? open(id);
 	}
 
-	const sessionsApi = {
+	const conversationsApi = {
 		async create() {
 			created += 1;
 			return open(String(created));
 		},
 		get(id) {
-			const known = sessions.get(id);
+			const known = conversations.get(id);
 			if (known !== undefined) return known;
 			// A handle on a conversation that does not exist yet: pi answers `false`.
 			const stub = open(id);
-			sessions.delete(id);
+			conversations.delete(id);
 			return { ...stub, exists: async () => false };
 		},
 		async list() {
-			return [...sessions.keys()].map((id) => ({ id, busy: false }));
+			return [...conversations.keys()].map((id) => ({ id, busy: false }));
 		}
 	};
 
 	const threads = {
-		async session(threadId) {
+		async conversation(threadId) {
 			return links.get(threadId);
 		},
-		async link(threadId, sessionId) {
-			if (!links.has(threadId)) links.set(threadId, sessionId);
+		async link(threadId, conversationId) {
+			if (!links.has(threadId)) links.set(threadId, conversationId);
 		},
 		async list() {
 			return [...links.keys()];
@@ -135,7 +135,7 @@ function world() {
 		}
 	};
 
-	return { sessions: sessionsApi, threads, session, titles, titleSaves, entriesCalls };
+	return { conversations: conversationsApi, threads, conversation, titles, titleSaves, entriesCalls };
 }
 
 /** One AG-UI run against `agent`, with the events it emits collected. */
@@ -167,7 +167,7 @@ check("prompt 에는 참고 정보가 접힌다", withContext.prompt.includes("�
 // ── 첫 질문이 제목이 된다 ───────────────────────────────────────────────
 const w = world();
 const agent = new Agent({
-	sessions: w.sessions,
+	conversations: w.conversations,
 	threads: w.threads,
 	models: GEMINI_MODELS,
 	switchable,
@@ -176,8 +176,8 @@ const agent = new Agent({
 });
 
 await run(agent, request("thr-1", "r-1", "첫  질문입니다\n반가워요", { context: [{ description: "위치", value: "수원" }] }));
-const first = w.session("1");
-check("첫 실행의 세션이 열렸다", first.id === "1" && first.submitted.length === 1, JSON.stringify(first.submitted));
+const first = w.conversation("1");
+check("첫 실행의 대화가 열렸다", first.id === "1" && first.submitted.length === 1, JSON.stringify(first.submitted));
 check(
 	"첫 질문이 공백을 하나로 접혀 제목이 된다",
 	w.titles.get("thr-1") === "첫 질문입니다 반가워요",
@@ -222,11 +222,11 @@ check("재개만 있는 실행은 제목을 남기지 않는다", !w.titles.has(
 
 // ── GET /threads ──────────────────────────────────────────────────────
 // Conversation 4 is older than saved titles: a transcript, and no title.
-const old = w.session("4");
+const old = w.conversation("4");
 old.page.push(answer(4, "  옛  대화의\n마지막 답 "));
 
 const list = await agent.listThreads();
-// /threads 는 대화를 그 실행이 받은 threadId 로 부르고, threadId 가 없는 옛 대화만 session id 로 남는다.
+// /threads 는 대화를 그 실행이 받은 threadId 로 부르고, threadId 가 없는 옛 대화만 conversation id 로 남는다.
 const byId = new Map(list.map((info) => [info.id, info]));
 check("대화는 실행이 받은 threadId 로 온다", byId.has("thr-1") && byId.has("thr-2"), list.map((info) => info.id).join(","));
 check("제목이 있는 대화는 title 로 온다", byId.get("thr-1")?.title === "첫 질문입니다 반가워요", JSON.stringify(byId.get("thr-1")));
@@ -235,12 +235,12 @@ check("제목이 없는 옛 대화는 빈 제목으로 온다", byId.get("4")?.t
 check("어떤 대화도 lastAnswer 를 갖지 않는다", list.every((info) => !("lastAnswer" in info)), JSON.stringify(list));
 check("GET /threads 는 기록을 한 번도 읽지 않는다", w.entriesCalls.size === 0, `${[...w.entriesCalls]}회`);
 
-// ── 숫자 threadId (pi 세션 id) 로 온 실행 ──────────────────────────────
-// 링크가 없는 대화라도 제목은 그 이름(session id)으로 목록에 보인다.
+// ── 숫자 threadId (pi 대화 id) 로 온 실행 ──────────────────────────────
+// 링크가 없는 대화라도 제목은 그 이름(conversation id)으로 목록에 보인다.
 await run(agent, request("4", "r-5", "옛  대화의 질문"));
 const relisted = new Map((await agent.listThreads()).map((info) => [info.id, info]));
 check(
-	"세션 id 로 온 실행의 제목도 목록에 보인다",
+	"대화 id 로 온 실행의 제목도 목록에 보인다",
 	relisted.get("4")?.title === "옛 대화의 질문",
 	JSON.stringify(relisted.get("4"))
 );
@@ -345,8 +345,8 @@ await store.link("7", "3");
 await store.saveState("7", { lastRun: "run-1" });
 const one = firestore.docs.get("aguiThreads/7")?.fields ?? {};
 check(
-	"Firestore: 세션·상태·제목이 한 문서에 함께 있다",
-	one.sessionId === "3" && one.title === "첫 질문" && one.state === JSON.stringify({ lastRun: "run-1" }),
+	"Firestore: 대화·상태·제목이 한 문서에 함께 있다",
+	one.conversationId === "3" && one.title === "첫 질문" && one.state === JSON.stringify({ lastRun: "run-1" }),
 	JSON.stringify(one)
 );
 check(
@@ -382,7 +382,7 @@ check(
 check("Firestore: list() 는 이어진 스레드만 준다", JSON.stringify(listed) === '["7"]', JSON.stringify(listed));
 check(
 	"Firestore: list() 질의는 state 를 빼고 고른다",
-	JSON.stringify(listQuery?.fields) === JSON.stringify(["threadId", "sessionId"]),
+	JSON.stringify(listQuery?.fields) === JSON.stringify(["threadId", "conversationId"]),
 	JSON.stringify(listQuery?.fields)
 );
 

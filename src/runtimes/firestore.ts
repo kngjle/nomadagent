@@ -30,7 +30,7 @@
  *   pi_documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
  *   pi_documentIds/{id}                   문서 id → 배치 문서 id
  *   mcpServers/{id}                       MCP 서버
- *   aguiThreads/{threadId}                AG-UI 스레드: sessionId·state·title (SQLite 의 agui_threads 한 줄)
+ *   aguiThreads/{threadId}                AG-UI 스레드: conversationId·state·title (SQLite 의 agui_threads 한 줄)
  *
  * id 는 16자리 0 패딩 문자열로 적는다. Firestore 는 문서 id 로 정렬하므로
  * 패딩이 있으면 사전순이 곧 숫자순이고, 한 대화의 엔트리를 id 범위로 잘라
@@ -1862,7 +1862,7 @@ export class FirestoreMcpStore implements McpStore {
 
 /**
  * Firestore 위의 AG-UI 스레드 표: 스레드 하나가 `aguiThreads/{threadId}` 문서 하나다 —
- * SQLite 의 `agui_threads` 한 줄과 같은 자리로, 세션·상태·제목을 함께 둔다.
+ * SQLite 의 `agui_threads` 한 줄과 같은 자리로, 대화·상태·제목을 함께 둔다.
  *
  * 쓰기는 자기 필드만 쓴다(`updateMask`). 그래서 상태를 저장해도 제목이 지워지지
  * 않고, 제목을 저장해도 상태를 다시 내려받지 않는다. 목록·제목·상태를 읽을 때는
@@ -1875,25 +1875,25 @@ export class FirestoreThreads implements AgentThreads {
 		this.client = client;
 	}
 
-	async session(threadId: string): Promise<string | undefined> {
-		const document = await this.client.get(pathOf(threadId), ["sessionId"]);
-		const sessionId = document?.fields.sessionId;
-		return typeof sessionId === "string" ? sessionId : undefined;
+	async conversation(threadId: string): Promise<string | undefined> {
+		const document = await this.client.get(pathOf(threadId), ["conversationId"]);
+		const conversationId = document?.fields.conversationId;
+		return typeof conversationId === "string" ? conversationId : undefined;
 	}
 
-	async link(threadId: string, sessionId: string): Promise<void> {
+	async link(threadId: string, conversationId: string): Promise<void> {
 		// 이미 있는 문서는 그대로 둔다(먼저 쓴 쪽이 이긴다). 상태·제목은 건드리지 않는다.
 		try {
-			await this.client.commit([this.client.create(pathOf(threadId), { threadId, sessionId })]);
+			await this.client.commit([this.client.create(pathOf(threadId), { threadId, conversationId })]);
 			return;
 		} catch (error) {
 			if (!isConflict(error)) throw error;
 		}
-		// 문서는 있는데 아직 세션이 없으면(`POST /_import` 가 상태를 먼저 썼다) 그 필드만 채운다.
-		const document = await this.client.get(pathOf(threadId), ["sessionId"]);
-		if (document === undefined || typeof document.fields.sessionId === "string") return;
+		// 문서는 있는데 아직 대화가 이어지지 않았으면(`POST /_import` 가 상태를 먼저 썼다) 그 필드만 채운다.
+		const document = await this.client.get(pathOf(threadId), ["conversationId"]);
+		if (document === undefined || typeof document.fields.conversationId === "string") return;
 		await this.client
-			.commit([this.client.patch(pathOf(threadId), { sessionId }, preconditionOf(document))])
+			.commit([this.client.patch(pathOf(threadId), { conversationId }, preconditionOf(document))])
 			.catch((error: unknown) => {
 				if (!isConflict(error)) throw error;
 			});
@@ -1909,11 +1909,11 @@ export class FirestoreThreads implements AgentThreads {
 				descending: false,
 				...(lower === undefined ? {} : { lower }),
 				limit: 300,
-				fields: ["threadId", "sessionId"]
+				fields: ["threadId", "conversationId"]
 			});
 			for (const document of documents) {
 				// 이어지지 않은 문서는 제목이나 상태만 있는 자리다(스레드가 아니다).
-				if (typeof document.fields.sessionId !== "string") continue;
+				if (typeof document.fields.conversationId !== "string") continue;
 				const threadId = document.fields.threadId;
 				ids.push(typeof threadId === "string" ? threadId : document.id);
 			}
@@ -1939,8 +1939,8 @@ export class FirestoreThreads implements AgentThreads {
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
-		// `state` 만 쓴다: 세션·제목 필드는 그대로 남는다. 아직 문서가 없는 스레드
-		// (세션 id 로 온 실행의 첫 상태)면 그 필드만 가진 문서를 만든다.
+		// `state` 만 쓴다: 대화·제목 필드는 그대로 남는다. 아직 문서가 없는 스레드
+		// (대화 id 로 온 실행의 첫 상태)면 그 필드만 가진 문서를 만든다.
 		const stored = JSON.stringify(state);
 		try {
 			await this.client.commit([this.client.patch(pathOf(threadId), { state: stored })]);

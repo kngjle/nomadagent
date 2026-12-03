@@ -10,7 +10,7 @@
  * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
  * insets of a notched phone. Light and dark follow the system. Picking a
  * conversation loads its whole transcript from `GET /threads/:id` and continues
- * that session on the next run.
+ * that conversation on the next run.
  *
  * Answers are rendered as escaped markdown — headings, emphasis, inline and
  * fenced code (with a copy button per block), lists, quotes, tables and
@@ -1276,7 +1276,7 @@ mcpForm.addEventListener("submit",function(e){
 
 /* ── One run ─────────────────────────────────────────────────────────── */
 /* AG-UI has no model field, so the picker rides in forwardedProps: the server
-   switches this thread's session to it before the turn, keeping the context.
+   switches this thread's conversation to it before the turn, keeping the context.
 
    Only the message just submitted rides along: the conversation itself lives
    in the agent's pi-durable storage, so the page never sends the transcript

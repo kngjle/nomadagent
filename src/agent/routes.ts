@@ -16,7 +16,7 @@ import { page } from "./ui.ts";
 export interface ThreadInfo {
 	/**
 	 * The thread id a run on this conversation was made on, as `POST /run` takes
-	 * it. pi's session id stands in only when no thread names the session.
+	 * it. pi's conversation id stands in only when no thread names the conversation.
 	 */
 	id: string;
 	/** The thread this one was forked from, when there is one, named the same way. */
@@ -35,7 +35,7 @@ export interface ThreadInfo {
  * transcript, the thread's state, and the id the request named.
  */
 export interface ThreadHistory {
-	/** A session id from `GET /threads`, or a thread id a run was mapped to. */
+	/** A conversation id from `GET /threads`, or a thread id a run was mapped to. */
 	id: string;
 	messages: AgUiMessage[];
 	state: Record<string, unknown>;

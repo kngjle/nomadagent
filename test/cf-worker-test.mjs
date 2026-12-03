@@ -2,11 +2,11 @@
 // Cloudflare Durable Object 의 AG-UI 스레드 표 시험 (`src/runtimes/durable-threads.ts`):
 //   node test/cf-worker-test.mjs
 //  - 새 Durable Object(`DurableThreads`)에서 `state()` 를 한 번도 부르지 않고 `saveState()`·`link()` 를
-//    불러도 된다. 표를 `session()`·`list()`·`state()` 안에서만 만들면, 새 객체가
+//    불러도 된다. 표를 `conversation()`·`list()`·`state()` 안에서만 만들면, 새 객체가
 //    `POST /_import` 를 받을 때 `saveState()` 가 `no such table: agui_threads` 로 실패했다.
-//  - 스레드 하나는 `agui_threads` 한 줄(세션·상태·제목)이고, 세 쓰기는 서로의 칸을 지우지 않는다.
-//    제목만 있는 줄(숫자 threadId 실행)은 세션이 없어 `list()` 에 들지 않는다.
-//  - 이 변경 전에 만든 표(thread_id, session_id NOT NULL)를 열면 링크는 지키고 칸을 더한다.
+//  - 스레드 하나는 `agui_threads` 한 줄(대화·상태·제목)이고, 세 쓰기는 서로의 칸을 지우지 않는다.
+//    제목만 있는 줄(숫자 threadId 실행)은 대화가 이어지지 않아 `list()` 에 들지 않는다.
+//  - 이 변경 전에 만든 표(thread_id, conversation_id NOT NULL)를 열면 링크는 지키고 칸을 더한다.
 //  - `importSnapshot()` 이 빈 표 위에 스레드를 그대로 넣는다 (move 가 부르는 `/_import` 의 순서).
 //  - 같은 스냅샷을 다시 넣으면 이미 있는 스레드를 건너뛴다.
 // `ctx.storage.sql` 과 같은 `exec(query, ...bindings)` 만 흉내 낸다 — node:sqlite 를 그 자리에 끼운다.
@@ -100,8 +100,8 @@ async function failureOf(run) {
 	check("그 state 를 그대로 읽는다", JSON.stringify(await threads.state("thr-new")) === '{"count":1}');
 
 	const linkError = await failureOf(() => threads.link("thr-new", "7"));
-	check("새 DurableThreads 에 session() 없이 link 한다", linkError === undefined, linkError);
-	check("link 한 세션을 읽는다", (await threads.session("thr-new")) === "7");
+	check("새 DurableThreads 에 conversation() 없이 link 한다", linkError === undefined, linkError);
+	check("link 한 대화를 읽는다", (await threads.conversation("thr-new")) === "7");
 	check("list() 에 그 스레드가 있다", JSON.stringify(await threads.list()) === '["thr-new"]');
 	check("모르는 스레드의 state 는 {}", JSON.stringify(await threads.state("thr-other")) === "{}");
 	sql.close();
@@ -112,8 +112,8 @@ async function failureOf(run) {
 	const sql = sqlOver(":memory:");
 	const state = emptyState(sql);
 	const snapshot = snapshotWith([
-		{ threadId: "thr-imported", sessionId: "3", state: { topic: "이사" } },
-		{ threadId: "thr-empty", sessionId: "4", state: {} }
+		{ threadId: "thr-imported", conversationId: "3", state: { topic: "이사" } },
+		{ threadId: "thr-empty", conversationId: "4", state: {} }
 	]);
 
 	let imported;
@@ -122,7 +122,7 @@ async function failureOf(run) {
 	});
 	check("새 객체가 /_import 를 받는다 (no such table 없이)", importError === undefined, importError);
 	check("스레드 2개를 넣었다", imported?.threads === 2, `threads=${imported?.threads}`);
-	check("넣은 스레드의 세션", (await state.threads.session("thr-imported")) === "3");
+	check("넣은 스레드의 대화", (await state.threads.conversation("thr-imported")) === "3");
 	check(
 		"넣은 스레드의 state",
 		JSON.stringify(await state.threads.state("thr-imported")) === '{"topic":"이사"}'
@@ -136,7 +136,7 @@ async function failureOf(run) {
 		`threads=${again.threads} skipped=${again.skipped}`
 	);
 
-	const later = snapshotWith([{ threadId: "thr-later", sessionId: "5", state: { again: true } }]);
+	const later = snapshotWith([{ threadId: "thr-later", conversationId: "5", state: { again: true } }]);
 	const added = await importSnapshot(state, later);
 	check("새 스레드만 더한다", added.threads === 1, `threads=${added.threads}`);
 	check(
@@ -146,7 +146,7 @@ async function failureOf(run) {
 	sql.close();
 }
 
-// ── 한 줄에 세션·상태·제목: 서로를 지우지 않는다 ───────────────────────────
+// ── 한 줄에 대화·상태·제목: 서로를 지우지 않는다 ───────────────────────────
 {
 	const sql = sqlOver(":memory:");
 	const threads = new DurableThreads(sql);
@@ -156,8 +156,8 @@ async function failureOf(run) {
 	await threads.link("thr-one", "7");
 	await threads.saveTitle("thr-one", "첫 질문");
 	check(
-		"한 줄에 세션·상태·제목이 함께 있다",
-		(await threads.session("thr-one")) === "7" &&
+		"한 줄에 대화·상태·제목이 함께 있다",
+		(await threads.conversation("thr-one")) === "7" &&
 			JSON.stringify(await threads.state("thr-one")) === '{"count":1}' &&
 			(await threads.titles(["thr-one"])).get("thr-one") === "첫 질문"
 	);
@@ -168,27 +168,27 @@ async function failureOf(run) {
 	await threads.saveState("thr-one", { count: 2 });
 	check(
 		"첫 링크와 첫 제목이 남고 상태만 바꿘다",
-		(await threads.session("thr-one")) === "7" &&
+		(await threads.conversation("thr-one")) === "7" &&
 			(await threads.titles(["thr-one"])).get("thr-one") === "첫 질문" &&
 			JSON.stringify(await threads.state("thr-one")) === '{"count":2}'
 	);
 
-	// 숫자 threadId(pi 세션 id) 실행은 링크 없이 제목만 남긴다: 그 줄은 목록의 스레드가 아니다.
-	await threads.saveTitle("42", "세션 id 로 붙인 제목");
+	// 숫자 threadId(pi 대화 id) 실행은 링크 없이 제목만 남긴다: 그 줄은 목록의 스레드가 아니다.
+	await threads.saveTitle("42", "대화 id 로 붙인 제목");
 	const listed = await threads.list();
 	check("제목만 있는 줄은 list() 에 없다", JSON.stringify(listed) === '["thr-one"]', JSON.stringify(listed));
-	check("그 제목은 그대로 읽힌다", (await threads.titles(["42"])).get("42") === "세션 id 로 붙인 제목");
-	check("그 줄에는 세션이 없다", (await threads.session("42")) === undefined);
+	check("그 제목은 그대로 읽힌다", (await threads.titles(["42"])).get("42") === "대화 id 로 붙인 제목");
+	check("그 줄에는 대화가 없다", (await threads.conversation("42")) === undefined);
 	sql.close();
 }
 
 // ── 예전 모양의 표(이 변경 전 배포)를 열면 링크를 지키고 칸을 더한다 ────────────
 {
 	const sql = sqlOver(":memory:");
-	sql.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)");
-	sql.exec("INSERT INTO agui_threads (thread_id, session_id) VALUES (?, ?)", "thr-old", "3");
+	sql.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL)");
+	sql.exec("INSERT INTO agui_threads (thread_id, conversation_id) VALUES (?, ?)", "thr-old", "3");
 	const threads = new DurableThreads(sql);
-	check("예전 표의 링크는 그대로다", (await threads.session("thr-old")) === "3");
+	check("예전 표의 링크는 그대로다", (await threads.conversation("thr-old")) === "3");
 	await threads.saveState("thr-old", { kept: true });
 	await threads.saveTitle("thr-old", "예전 대화");
 	check(

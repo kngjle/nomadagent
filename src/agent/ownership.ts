@@ -45,17 +45,17 @@ export interface SnapshotDocument {
 	readonly value: JsonObject;
 }
 
-/** One AG-UI thread: the session it is linked to and its state document. */
+/** One AG-UI thread: the conversation it is linked to and its state document. */
 export interface SnapshotThread {
 	readonly threadId: string;
-	readonly sessionId: string;
+	readonly conversationId: string;
 	readonly state: JsonObject;
 }
 
 /** One conversation's saved title: the first prompt it was given. */
 export interface SnapshotTitle {
-	/** pi's session id, which is also the conversation id. */
-	readonly sessionId: string;
+	/** The numeric conversation id pi keeps the conversation under. */
+	readonly conversationId: string;
 	readonly title: string;
 }
 
@@ -167,7 +167,8 @@ export async function exportSnapshot(
 		state.storage.scanSubmissions({ order: "ascending" }, SCAN_PAGE, cursor, context)
 	);
 
-	// A document lives in one scope: the session, one conversation, or one task.
+	// A document lives in one scope: the agent-wide "session" scope, one
+	// conversation, or one task.
 	const scopes: DocumentRecord["scope"][] = [{ kind: "session" }];
 	for (const conversation of conversations) {
 		scopes.push({ kind: "conversation", conversationId: conversation.id });
@@ -187,17 +188,17 @@ export async function exportSnapshot(
 		}
 	}
 
-	// The agent's own tables: which session each AG-UI thread continues, and the
+	// The agent's own tables: which conversation each AG-UI thread continues, and the
 	// remote MCP servers it was given. They are not pi records, so they are read
 	// through the stores that keep them.
 	const threadIds = await state.threads.list();
 	const threads: SnapshotThread[] = [];
 	for (const threadId of threadIds) {
-		const sessionId = await state.threads.session(threadId);
-		if (sessionId === undefined) continue;
+		const conversationId = await state.threads.conversation(threadId);
+		if (conversationId === undefined) continue;
 		threads.push({
 			threadId,
-			sessionId,
+			conversationId,
 			state: (await state.threads.state(threadId)) as JsonObject
 		});
 	}
@@ -205,22 +206,22 @@ export async function exportSnapshot(
 	const mcp = await state.mcp.list();
 
 	// A conversation's title is saved on the thread that names it (its thread id),
-	// or on its own session id when no thread names it.
-	const threadBySession = new Map<string, string>();
+	// or on its own conversation id when no thread names it.
+	const threadByConversation = new Map<string, string>();
 	for (const thread of threads) {
-		if (!threadBySession.has(thread.sessionId)) threadBySession.set(thread.sessionId, thread.threadId);
+		if (!threadByConversation.has(thread.conversationId)) threadByConversation.set(thread.conversationId, thread.threadId);
 	}
-	const nameOf = (sessionId: string): string => threadBySession.get(sessionId) ?? sessionId;
+	const nameOf = (conversationId: string): string => threadByConversation.get(conversationId) ?? conversationId;
 	const savedTitles = await state.threads.titles(
 		conversations.map((conversation) => nameOf(String(conversation.id)))
 	);
 	const titles: SnapshotTitle[] = [];
 	for (const conversation of conversations) {
-		const sessionId = String(conversation.id);
-		const title = savedTitles.get(nameOf(sessionId));
-		if (title !== undefined) titles.push({ sessionId, title });
+		const conversationId = String(conversation.id);
+		const title = savedTitles.get(nameOf(conversationId));
+		if (title !== undefined) titles.push({ conversationId, title });
 	}
-	titles.sort((left, right) => Number(left.sessionId) - Number(right.sessionId));
+	titles.sort((left, right) => Number(left.conversationId) - Number(right.conversationId));
 
 	return {
 		format: SNAPSHOT_FORMAT,
@@ -378,32 +379,32 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 	}
 
 	for (const thread of snapshot.threads) {
-		if ((await state.threads.session(thread.threadId)) !== undefined) {
+		if ((await state.threads.conversation(thread.threadId)) !== undefined) {
 			result.skipped += 1;
 			continue;
 		}
-		await state.threads.link(thread.threadId, thread.sessionId);
+		await state.threads.link(thread.threadId, thread.conversationId);
 		await state.threads.saveState(thread.threadId, thread.state);
 		result.threads += 1;
 	}
 
 	// Titles last: they name conversations the commits above brought in. A title
 	// the target already has is left as it is, like every other record. A title
-	// is saved on the thread that names its session, the way a run saves it; a
-	// session no thread names is titled under its own id.
+	// is saved on the thread that names its conversation, the way a run saves it; a
+	// conversation no thread names is titled under its own id.
 	const titles = snapshot.titles ?? [];
-	const threadOfSession = new Map<string, string>();
+	const threadOfConversation = new Map<string, string>();
 	for (const thread of snapshot.threads) {
-		if (!threadOfSession.has(thread.sessionId)) threadOfSession.set(thread.sessionId, thread.threadId);
+		if (!threadOfConversation.has(thread.conversationId)) threadOfConversation.set(thread.conversationId, thread.threadId);
 	}
-	const nameOf = (sessionId: string): string => threadOfSession.get(sessionId) ?? sessionId;
-	const heldTitles = await state.threads.titles(titles.map((entry) => nameOf(entry.sessionId)));
+	const nameOf = (conversationId: string): string => threadOfConversation.get(conversationId) ?? conversationId;
+	const heldTitles = await state.threads.titles(titles.map((entry) => nameOf(entry.conversationId)));
 	for (const entry of titles) {
-		if (heldTitles.has(nameOf(entry.sessionId))) {
+		if (heldTitles.has(nameOf(entry.conversationId))) {
 			result.skipped += 1;
 			continue;
 		}
-		await state.threads.saveTitle(nameOf(entry.sessionId), entry.title);
+		await state.threads.saveTitle(nameOf(entry.conversationId), entry.title);
 		result.titles += 1;
 	}
 

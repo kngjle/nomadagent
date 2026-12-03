@@ -62,7 +62,7 @@ function snapshot() {
 		documents: [],
 		threads: [],
 		// 대화의 제목: 첫 질문(첫 사용자 기록과 같은 글).
-		titles: [{ sessionId: "2", title: "안녕, 내 에이전트" }],
+		titles: [{ conversationId: "2", title: "안녕, 내 에이전트" }],
 		mcp: []
 	};
 }
@@ -194,7 +194,7 @@ try {
 	const absent = await fetch(`${a.url}/threads/999`, { headers: auth });
 	check("history: an unknown thread is 404", absent.status === 404, String(absent.status));
 	const afterMiss = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
-	check("history: a miss leaves no session behind", afterMiss.threads.length === 1, JSON.stringify(afterMiss));
+	check("history: a miss leaves no conversation behind", afterMiss.threads.length === 1, JSON.stringify(afterMiss));
 
 	const exported = await (await fetch(`${a.url}/_export`, { headers: auth })).json();
 	check("/_export 가 복원한 기록을 그대로 준다", exported.entries.length === 1 && exported.conversations.length === 1, JSON.stringify(exported.conversations));
@@ -227,11 +227,11 @@ try {
 	// 예전 모양의 파일(이 변경 전 배포)을 열면 링크는 지키고 새 칸을 더한다.
 	const legacyDir = mkdtempSync(join(tmpdir(), "ownagent-legacy-"));
 	const legacy = new DatabaseSync(join(legacyDir, "agent.sqlite"));
-	legacy.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)");
-	legacy.prepare("INSERT INTO agui_threads (thread_id, session_id) VALUES (?, ?)").run("thr-old", "3");
+	legacy.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL)");
+	legacy.prepare("INSERT INTO agui_threads (thread_id, conversation_id) VALUES (?, ?)").run("thr-old", "3");
 	legacy.close();
 	const legacyRuntime = await openSqliteRuntime(legacyDir);
-	check("예전 파일의 링크는 그대로다", (await legacyRuntime.threads.session("thr-old")) === "3");
+	check("예전 파일의 링크는 그대로다", (await legacyRuntime.threads.conversation("thr-old")) === "3");
 	await legacyRuntime.threads.saveState("thr-old", { kept: true });
 	await legacyRuntime.threads.saveTitle("thr-old", "예전 대화");
 	const legacyState = await legacyRuntime.threads.state("thr-old");
