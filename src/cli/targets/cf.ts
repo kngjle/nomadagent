@@ -97,10 +97,10 @@ function hint(output: string): void {
 	} else if (/code: 10053|already in use/.test(text)) {
 		console.log(
 			"\nHint: a secret and a var cannot share a name. Delete the secret first\n" +
-				"  (`npx wrangler secret delete AUTH_TOKEN --name <worker>`), or let `ownagent upgrade --generate-token` do it."
+				"  (`npx wrangler secret delete AUTH_TOKEN --name <worker>`), or let `nomadagent upgrade --generate-token` do it."
 		);
 	} else if (/code: 10007|already exists|duplicate/.test(text)) {
-		console.log("\nHint: a Worker with that name already exists. Use `ownagent upgrade` to replace only its code, or pick another name.");
+		console.log("\nHint: a Worker with that name already exists. Use `nomadagent upgrade` to replace only its code, or pick another name.");
 	} else if (/compatibility|bundle|esbuild/.test(text)) {
 		console.log("\nHint: the bundle step failed. Check it first with `npm run build` and `wrangler deploy --dry-run`.");
 	}
@@ -238,9 +238,9 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		ctx.fail(
 			`A Worker named ${ctx.name} already exists — it was not deployed and no var was replaced.\n` +
 				"  To replace only its code, keeping the conversations, memory and AUTH_TOKEN:\n" +
-				`    ownagent upgrade ${ctx.name} --target cf\n` +
-				`  Or delete it first: ownagent delete ${ctx.name} --target cf\n` +
-				"  Or pick another name: ownagent create <other-name> --target cf"
+				`    nomadagent upgrade ${ctx.name} --target cf\n` +
+				`  Or delete it first: nomadagent delete ${ctx.name} --target cf\n` +
+				"  Or pick another name: nomadagent create <other-name> --target cf"
 		);
 	}
 	if (existing.unknown !== "") {
@@ -283,7 +283,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 					"  Nothing was deployed: an upgrade writes the Worker's vars, and without reading them the\n" +
 					"  token and the system prompt would be replaced.\n" +
 					(read.notFound
-						? `  To create it: ownagent create ${ctx.name} --target cf`
+						? `  To create it: nomadagent create ${ctx.name} --target cf`
 						: "  Check `npx wrangler login` (or set CLOUDFLARE_API_TOKEN) and try again.")
 			);
 		}
@@ -343,8 +343,8 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	if (secretToken && token === "") {
 		console.log(
 			"\n  This Worker keeps AUTH_TOKEN as a secret, and a secret can never be read back, so it stays as it is.\n" +
-				"  To move it into vars (what `ownagent move` reads), run:\n" +
-				`    ownagent upgrade ${ctx.name} --target cf --generate-token\n` +
+				"  To move it into vars (what `nomadagent move` reads), run:\n" +
+				`    nomadagent upgrade ${ctx.name} --target cf --generate-token\n` +
 				"  or --token <the value this agent answers to>."
 		);
 	}
@@ -374,7 +374,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 				);
 		}
 		if (/does not exist|not found|10090/.test(deployed.output)) {
-			fail(`No Worker with that name: ${ctx.name}\n  To create it: ownagent create ${ctx.name} --target cf`);
+			fail(`No Worker with that name: ${ctx.name}\n  To create it: nomadagent create ${ctx.name} --target cf`);
 		}
 		ctx.fail("Upgrade failed.");
 	}
@@ -702,7 +702,7 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 		ctx.fail(
 			`Could not read the Worker's AUTH_TOKEN: ${read.error}\n` +
 				"  Nothing was exported. Pass the source's token yourself:\n" +
-				`    ownagent move ${ctx.name} --from cf --to <target> --token <AUTH_TOKEN>\n` +
+				`    nomadagent move ${ctx.name} --from cf --to <target> --token <AUTH_TOKEN>\n` +
 				"  Check `npx wrangler login` (or set CLOUDFLARE_API_TOKEN) and try again."
 		);
 	}
@@ -712,9 +712,9 @@ async function locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFou
 			ctx.fail(
 				"This Worker keeps AUTH_TOKEN as a secret, and a secret can never be read back.\n" +
 					"  Nothing was exported. Pass the source's token yourself:\n" +
-					`    ownagent move ${ctx.name} --from cf --to <target> --token <AUTH_TOKEN>\n` +
+					`    nomadagent move ${ctx.name} --from cf --to <target> --token <AUTH_TOKEN>\n` +
 					"  Or move it into vars on the next upgrade, then it is read for you:\n" +
-					`    ownagent upgrade ${ctx.name} --target cf --generate-token`
+					`    nomadagent upgrade ${ctx.name} --target cf --generate-token`
 			);
 		}
 		console.log("  This Worker has no AUTH_TOKEN set, so /_export is called without one.");

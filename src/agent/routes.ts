@@ -177,7 +177,7 @@ export async function handle(
 	}
 
 	if (url.pathname === "/" && request.method === "GET") {
-		return new Response(page(env.AGENT_NAME?.trim() || "OwnAgent"), {
+		return new Response(page(env.AGENT_NAME?.trim() || "NomadAgent"), {
 			headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
 		});
 	}
@@ -238,7 +238,7 @@ export async function handle(
 		}
 		if (!isSnapshot(body)) {
 			return Response.json(
-				{ error: "body must be a snapshot from ownagent /_export (this version)" },
+				{ error: "body must be a snapshot from nomadagent /_export (this version)" },
 				{ status: 400 }
 			);
 		}

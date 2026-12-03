@@ -2,7 +2,7 @@
  * `server`: any machine of the owner's — this laptop, a mini PC, a VPS — with
  * Node and a disk. The agent runs from the same bundle a container runs
  * (`dist/node-server.mjs`), keeps its conversations in SQLite under
- * `~/.ownagent/agents/<name>/data`, and is started in the background with a
+ * `~/.nomadagent/agents/<name>/data`, and is started in the background with a
  * pid file, so `upgrade` restarts it and `delete` stops it and removes the
  * directory.
  *
@@ -32,9 +32,9 @@ import {
 /** The Gemini models a plain server runs; the first is the default. */
 const MODELS = GEMINI_MODELS.map((model) => model.id);
 
-/** Where the agents sit: `--dir` (default `~/.ownagent`) + `/agents`. */
+/** Where the agents sit: `--dir` (default `~/.nomadagent`) + `/agents`. */
 function agentsRoot(ctx: TargetContext | TargetListContext): string {
-	const root = ctx.textOf(ctx.values, "dir", "--dir") || join(homedir(), ".ownagent");
+	const root = ctx.textOf(ctx.values, "dir", "--dir") || join(homedir(), ".nomadagent");
 	return join(root, "agents");
 }
 
@@ -228,7 +228,7 @@ function startCommand(dir: string): string {
 	return (
 		`cd ${quote(dir)} && if [ -f pid ]; then kill "$(cat pid)" 2>/dev/null || true; sleep 0.2; fi; ` +
 		`set -a; . ./agent.env; set +a; ` +
-		`nohup node node-server.mjs >> ownagent.log 2>&1 & echo $! > pid`
+		`nohup node node-server.mjs >> nomadagent.log 2>&1 & echo $! > pid`
 	);
 }
 
@@ -245,7 +245,7 @@ async function writeRemote(ctx: TargetContext, host: string, dir: string, env: s
 	if (made.code !== 0) {
 		ctx.fail("Could not create the directory on the remote server. Check the SSH connection and the path.");
 	}
-	const local = ctx.stage(ctx.packageRoot, [], { "agent.env": env }, "ownagent-env-");
+	const local = ctx.stage(ctx.packageRoot, [], { "agent.env": env }, "nomadagent-env-");
 	try {
 		const copied = await ctx.run(
 			"scp",
@@ -325,18 +325,18 @@ async function runningPid(ctx: TargetContext, dir: string): Promise<number | nul
 	return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
-/** The last lines of the agent's `ownagent.log` (as much as a failure message shows). */
+/** The last lines of the agent's `nomadagent.log` (as much as a failure message shows). */
 async function logTail(ctx: TargetContext, dir: string): Promise<string> {
 	const host = hostOf(ctx);
 	let text = "";
 	if (host === "") {
-		const path = join(dir, "ownagent.log");
+		const path = join(dir, "nomadagent.log");
 		if (existsSync(path)) text = readFileSync(path, "utf8");
 	} else {
 		const got = await ctx.capture(
 			"ssh",
-			[host, `tail -n 10 ${quote(join(dir, "ownagent.log"))} 2>/dev/null`],
-			`ssh ${host} tail -n 10 ${dir}/ownagent.log`
+			[host, `tail -n 10 ${quote(join(dir, "nomadagent.log"))} 2>/dev/null`],
+			`ssh ${host} tail -n 10 ${dir}/nomadagent.log`
 		);
 		if (got.code === 0) text = got.output;
 	}
@@ -409,7 +409,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		const at = host === "" ? dir : `${host}:${dir}`;
 		ctx.fail(
 			`No agent named ${ctx.name} at ${at}.\n` +
-				`  To create it: ownagent create ${ctx.name} --target server\n` +
+				`  To create it: nomadagent create ${ctx.name} --target server\n` +
 				"  (If it was created with --dir or --host, give the same --dir or --host here.)"
 		);
 	}
@@ -469,7 +469,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	}
 	console.log(`  - Auth token: ${authLine(given, { keepToken, tokenGiven, previousToken: tokenOf(previous) })}`);
 	if (keepToken && previous === "" && ctx.dryRun) {
-		console.log(`  - Note: no agent.env at ${dir} — a real upgrade stops there (ownagent create ${ctx.name} --target server)`);
+		console.log(`  - Note: no agent.env at ${dir} — a real upgrade stops there (nomadagent create ${ctx.name} --target server)`);
 	}
 
 	// `create` stops on an agent that is already there: writing its `agent.env`
@@ -482,15 +482,15 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 				`An agent named ${ctx.name} already exists at ${dir} (its agent.env or pid is there).\n` +
 					"  Nothing was written and no process was started. To replace only its code, keeping the\n" +
 					"  conversations, memory and AUTH_TOKEN:\n" +
-					`    ownagent upgrade ${ctx.name} --target server\n` +
-					`  Or delete it first: ownagent delete ${ctx.name} --target server\n` +
-					"  Or pick another name: ownagent create <other-name> --target server"
+					`    nomadagent upgrade ${ctx.name} --target server\n` +
+					`  Or delete it first: nomadagent delete ${ctx.name} --target server\n` +
+					"  Or pick another name: nomadagent create <other-name> --target server"
 			);
 		}
 		if (present) {
 			console.log(
 				`\nNote: ${dir} already holds an agent named ${ctx.name}. A real create stops there;\n` +
-					`  \`ownagent upgrade ${ctx.name} --target server\` replaces only its code.`
+					`  \`nomadagent upgrade ${ctx.name} --target server\` replaces only its code.`
 			);
 		}
 	}
@@ -519,7 +519,7 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	if (host === "") writeLocal(ctx, dir, env, bundle);
 	else await writeRemote(ctx, host, dir, env, bundle);
 
-	const started = await shellOn(ctx, `cd ${dir} && nohup node node-server.mjs >> ownagent.log 2>&1 & echo $! > pid`);
+	const started = await shellOn(ctx, `cd ${dir} && nohup node node-server.mjs >> nomadagent.log 2>&1 & echo $! > pid`);
 	if (started.code !== 0) ctx.fail("Could not start the agent. Check the output above.");
 	const state = await waitForStart(ctx, dir, port);
 	if (state === "down") {
@@ -531,8 +531,8 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 			`The agent ${ctx.name} exited right after it started, so it is not running.\n` +
 				(conflict ? `  Port ${port} was already in use (EADDRINUSE). Stop the other process or pass --port <port>.\n` : "") +
 				(tail === ""
-					? `  Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -n 10 ${dir}/ownagent.log`} (empty)\n`
-					: `  Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -n 10 ${dir}/ownagent.log`} (last lines):\n${tail
+					? `  Log: ${host === "" ? `${dir}/nomadagent.log` : `ssh ${host} tail -n 10 ${dir}/nomadagent.log`} (empty)\n`
+					: `  Log: ${host === "" ? `${dir}/nomadagent.log` : `ssh ${host} tail -n 10 ${dir}/nomadagent.log`} (last lines):\n${tail
 							.split("\n")
 							.map((line) => `    ${line}`)
 							.join("\n")}\n`) +
@@ -541,8 +541,8 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	}
 	console.log(`\n${keepToken ? "Upgraded" : "Deployed"}: ${ctx.name}`);
 	console.log(`  - URL: http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/`);
-	console.log(`  - Check: ${state === "up" ? "GET /health responded" : "no response yet — check ownagent.log"}`);
-	console.log(`  - Log: ${host === "" ? `${dir}/ownagent.log` : `ssh ${host} tail -f ${dir}/ownagent.log`}`);
+	console.log(`  - Check: ${state === "up" ? "GET /health responded" : "no response yet — check nomadagent.log"}`);
+	console.log(`  - Log: ${host === "" ? `${dir}/nomadagent.log` : `ssh ${host} tail -f ${dir}/nomadagent.log`}`);
 	if (given.token !== "") console.log(`  - API: curl -H "Authorization: Bearer <token>" http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}/threads`);
 	return { url: `http://${host === "" ? "127.0.0.1" : hostName(host)}:${port}`, token: given.token, generated: given.generated };
 }
@@ -694,7 +694,7 @@ async function scan(ctx: TargetListContext): Promise<{ found: Scanned[]; problem
 }
 
 /**
- * `list`: the agents under `agents/` — `--dir`, default `~/.ownagent` — on this
+ * `list`: the agents under `agents/` — `--dir`, default `~/.nomadagent` — on this
  * machine or on `--host`. Each `agent.env` gives the name, port and model; its
  * `pid` says whether the process still answers.
  */

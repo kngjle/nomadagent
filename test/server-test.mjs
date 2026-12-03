@@ -37,13 +37,13 @@ if (!existsSync(ENTRY)) {
 	process.exit(1);
 }
 
-const base = mkdtempSync(join(tmpdir(), "ownagent-server-test-"));
+const base = mkdtempSync(join(tmpdir(), "nomadagent-server-test-"));
 let nextPort = 21000 + Math.floor(Math.random() * 5000);
 
 /** A snapshot with one conversation and one entry: what an agent looks like after a talk. */
 function snapshot() {
 	return {
-		format: "ownagent.state",
+		format: "nomadagent.state",
 		version: 1,
 		exportedAt: new Date().toISOString(),
 		agent: { name: "mybot" },

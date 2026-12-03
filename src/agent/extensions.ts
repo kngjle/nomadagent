@@ -1,8 +1,8 @@
 /**
  * The extensions a build can switch: each one is a pi-durable `Extension`
  * bundled into the deployment at build or deploy time
- * (`ownagent create --ext <pkg|path>`, repeatable), or one of the built-ins
- * `ownagent` carries itself (`coding-tools`, `tool-search`, `codemode`), and each
+ * (`nomadagent create --ext <pkg|path>`, repeatable), or one of the built-ins
+ * `nomadagent` carries itself (`coding-tools`, `tool-search`, `codemode`), and each
  * has a switch the web UI turns on or off while the agent runs.
  *
  * A `--ext` extension starts on the first time a build carries it; a built-in
@@ -22,7 +22,7 @@
  * `GET /extensions` answers both kinds — the bundled packages here and the
  * remote MCP servers in `mcp.ts` — as one list, which is what the UI draws.
  *
- * An `ownagent` extension may also ask for settings (`config`) and bring its
+ * A `nomadagent` extension may also ask for settings (`config`) and bring its
  * own HTTP routes (`fetch`, answered under `/ext/<name>`); a plain pi-durable
  * `Extension` brings neither and works as it always did.
  */
@@ -76,12 +76,12 @@ export interface ExtensionHttpContext {
 }
 
 /**
- * A bundled extension as `ownagent` carries it: pi-durable's `Extension`, and —
+ * A bundled extension as `nomadagent` carries it: pi-durable's `Extension`, and —
  * both optional — the settings its owner fills in and the HTTP routes under
  * `/ext/<name>`. A plain `Extension` (such as `pi-durable-sprites`) is one of
  * these already, with neither.
  */
-export interface OwnExtension extends Extension {
+export interface NomadExtension extends Extension {
 	/** The settings the Extensions drawer asks for. */
 	readonly config?: readonly ExtensionConfigField[];
 	/**
@@ -107,7 +107,7 @@ export interface PackageExtensionInfo {
 	/** The secret settings that hold a value. The value itself stays in the agent. */
 	readonly secrets: readonly string[];
 	/**
-	 * Whether the extension ships with `ownagent` (a pi-durable built-in such as
+	 * Whether the extension ships with `nomadagent` (a pi-durable built-in such as
 	 * `coding-tools`) rather than being named by `--ext`. A built-in starts off:
 	 * its tools touch files, a shell or a sandbox, so they are the user's call.
 	 */
@@ -116,7 +116,7 @@ export interface PackageExtensionInfo {
 	readonly description?: string;
 	/**
 	 * The `--ext` specifier this extension was bundled from — a package name or
-	 * a path — when the build recorded one. It is what `ownagent ext` names the
+	 * a path — when the build recorded one. It is what `nomadagent ext` names the
 	 * extension by on the command line, so the list the CLI keeps (the
 	 * deployment's `PACKAGE_EXTENSIONS`) and the list the agent reports agree.
 	 */
@@ -124,19 +124,19 @@ export interface PackageExtensionInfo {
 }
 
 /**
- * An extension `ownagent` carries itself, in the runtime that can host it. Its
+ * An extension `nomadagent` carries itself, in the runtime that can host it. Its
  * switch lives in the same table as a `--ext` extension's; only its first state
  * differs (off, not on).
  */
 export interface BuiltinExtension {
-	readonly extension: OwnExtension;
+	readonly extension: NomadExtension;
 	/** One line about the tools it brings, shown beside its name in the drawer. */
 	readonly description?: string;
 }
 
 /** One extension this build can switch: a `--ext` one, or a built-in. */
 interface SwitchableExtension {
-	readonly extension: OwnExtension;
+	readonly extension: NomadExtension;
 	/** `--ext` extensions only: the specifier the build recorded. */
 	readonly specifier: string;
 	readonly builtin: boolean;
@@ -325,7 +325,7 @@ export class PackageExtensions {
 	private readonly registry: Registry;
 
 	constructor(input: {
-		readonly bundled: readonly OwnExtension[];
+		readonly bundled: readonly NomadExtension[];
 		/** The runtime's own extensions (pi-durable built-ins); a name `--ext` already carries is skipped. */
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
@@ -348,7 +348,7 @@ export class PackageExtensions {
 	}
 
 	/** The bundled extension with this name, when the build carries one. */
-	find(name: string): OwnExtension | undefined {
+	find(name: string): NomadExtension | undefined {
 		return this.entries.find((entry) => entry.extension.name === name)?.extension;
 	}
 
@@ -472,7 +472,7 @@ export class PackageExtensions {
 		return this.state();
 	}
 
-	private require(name: string): OwnExtension {
+	private require(name: string): NomadExtension {
 		const extension = this.find(name);
 		if (extension === undefined) throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
 		return extension;
@@ -556,20 +556,20 @@ export async function extensionResponse(
  * The entry and the runtime are two bundles that share no module instance, so
  * the list travels on `globalThis` rather than through an import.
  */
-const BUNDLED_KEY = "__ownagentExtensions";
+const BUNDLED_KEY = "__nomadagentExtensions";
 
 /** The entry's second list: the specifier each bundled module was named by, in the same order. */
-const SPECS_KEY = "__ownagentExtensionSpecs";
+const SPECS_KEY = "__nomadagentExtensionSpecs";
 
 /** An extension module's namespace, or the extension itself, as a bundle entry writes it. */
-function extensionOf(value: unknown): OwnExtension | undefined {
+function extensionOf(value: unknown): NomadExtension | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
 	const namespace = value as { name?: unknown; default?: unknown; extension?: unknown };
-	if (typeof namespace.name === "string" && namespace.name !== "") return namespace as unknown as OwnExtension;
+	if (typeof namespace.name === "string" && namespace.name !== "") return namespace as unknown as NomadExtension;
 	for (const candidate of [namespace.default, namespace.extension]) {
 		if (typeof candidate === "object" && candidate !== null) {
 			const named = (candidate as { name?: unknown }).name;
-			if (typeof named === "string" && named !== "") return candidate as OwnExtension;
+			if (typeof named === "string" && named !== "") return candidate as NomadExtension;
 		}
 	}
 	return undefined;
@@ -580,10 +580,10 @@ function extensionOf(value: unknown): OwnExtension | undefined {
  * put on `globalThis` before the runtime started. A bundle without `--ext` finds
  * nothing and carries none.
  */
-export function bundledExtensions(): readonly OwnExtension[] {
+export function bundledExtensions(): readonly NomadExtension[] {
 	const bundled = (globalThis as Record<string, unknown>)[BUNDLED_KEY];
 	if (!Array.isArray(bundled)) return [];
-	const extensions: OwnExtension[] = [];
+	const extensions: NomadExtension[] = [];
 	for (const [index, value] of bundled.entries()) {
 		const extension = extensionOf(value);
 		if (extension === undefined) {
@@ -595,7 +595,7 @@ export function bundledExtensions(): readonly OwnExtension[] {
 }
 
 /** Hand extensions to `bundledExtensions()`; the generated entry does this, and so does a test. */
-export function setBundledExtensions(extensions: readonly OwnExtension[], specifiers: readonly string[] = []): void {
+export function setBundledExtensions(extensions: readonly NomadExtension[], specifiers: readonly string[] = []): void {
 	(globalThis as Record<string, unknown>)[BUNDLED_KEY] = extensions;
 	(globalThis as Record<string, unknown>)[SPECS_KEY] = [...specifiers];
 }

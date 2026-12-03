@@ -145,7 +145,7 @@ async function failureOf(run) {
 
 // ── 다시 열린 객체(재시작): 표가 이미 있으면 그대로 쓴다 ──────────────────────
 {
-	const dir = mkdtempSync(join(tmpdir(), "ownagent-do-"));
+	const dir = mkdtempSync(join(tmpdir(), "nomadagent-do-"));
 	const file = join(dir, "do.sqlite");
 	const first = sqlOver(file);
 	await new DurableThreads(first).saveState("thr-kept", { run: 1 });

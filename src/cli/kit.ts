@@ -2,7 +2,7 @@
  * The pieces every command and every target shares, and the shape a target
  * has: the CLI knows what an agent is, a target knows where it runs.
  *
- * Node's own modules only — `ownagent` is run through `npx` out of someone else's
+ * Node's own modules only — `nomadagent` is run through `npx` out of someone else's
  * `node_modules`, so it installs nothing and writes nothing there.
  */
 import { spawn } from "node:child_process";
@@ -45,7 +45,7 @@ export interface RunResult {
 }
 
 /**
- * Run `command` in `cwd` (the directory the user ran `ownagent` in by default) and
+ * Run `command` in `cwd` (the directory the user ran `nomadagent` in by default) and
  * pass its output through. `input` goes to standard input, so a secret value
  * stays out of the command line and the shell history.
  */
@@ -134,7 +134,7 @@ const STAGES = new Set<string>();
  * A temporary directory this run removes however it ends. `stage` builds its
  * deploy folders in one; `--ext` writes its generated entry and bundle in one.
  */
-export function temporaryDir(prefix = "ownagent-"): string {
+export function temporaryDir(prefix = "nomadagent-"): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
 	STAGES.add(dir);
 	return dir;
@@ -151,7 +151,7 @@ export function stage(
 	packageRoot: string,
 	files: readonly string[],
 	extra: Record<string, string> = {},
-	prefix = "ownagent-"
+	prefix = "nomadagent-"
 ): string {
 	const dir = temporaryDir(prefix);
 	for (const entry of files) {
@@ -185,7 +185,7 @@ export function packageRootOf(start: string): string {
 		const manifest = resolve(at, "package.json");
 		if (existsSync(manifest)) {
 			try {
-				if (JSON.parse(readFileSync(manifest, "utf8")).name === "ownagent") return at;
+				if (JSON.parse(readFileSync(manifest, "utf8")).name === "nomadagent") return at;
 			} catch {
 				// A broken package.json — keep walking up.
 			}
@@ -377,7 +377,7 @@ export interface TargetContext {
 	name: string;
 	values: Values;
 	dryRun: boolean;
-	/** The directory `ownagent` was run in. */
+	/** The directory `nomadagent` was run in. */
 	cwd: string;
 	/** This package's root: the bundles in `dist/` are what a target uploads. */
 	packageRoot: string;
@@ -433,7 +433,7 @@ export interface TargetList {
 /**
  * The package extensions a deployment was built with, as its target records
  * them — the `--ext` specifiers, so an upgrade with no `--ext` keeps them and
- * `ownagent ext` can show, add to and take from the list.
+ * `nomadagent ext` can show, add to and take from the list.
  */
 export interface StoredExtensions {
 	/** The specifiers in bundle order; `[]` when the deployment records none. */
@@ -515,7 +515,7 @@ export interface Target {
 	 * The `--ext` specifiers this target's deployment records, read back from
 	 * the platform itself (`wrangler` vars, Cloud Run's environment, the
 	 * server's `agent.env`). This is what lets `upgrade` with no `--ext` keep
-	 * them and `ownagent ext` change the list without naming it. A target that
+	 * them and `nomadagent ext` change the list without naming it. A target that
 	 * cannot read it says why in `error` instead of stopping the command.
 	 */
 	installedExtensions?(ctx: TargetContext): Promise<StoredExtensions>;

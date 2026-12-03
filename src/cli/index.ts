@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * `ownagent` — the agent's own command line, and the only thing its owner touches:
+ * `nomadagent` — the agent's own command line, and the only thing its owner touches:
  *
- *   ownagent create <name>   where it runs, the key, the token — then the URL and token
- *   ownagent upgrade <name>  replace the code, keep the conversations and the token
- *   ownagent ext <cmd> <name>  the package extensions it bundles: list, install, remove
- *   ownagent list            what each target holds now: name, URL, state
- *   ownagent move <name>     export there, create here, import here, delete there
- *   ownagent delete <name>   remove the agent and its data completely
+ *   nomadagent create <name>   where it runs, the key, the token — then the URL and token
+ *   nomadagent upgrade <name>  replace the code, keep the conversations and the token
+ *   nomadagent ext <cmd> <name>  the package extensions it bundles: list, install, remove
+ *   nomadagent list            what each target holds now: name, URL, state
+ *   nomadagent move <name>     export there, create here, import here, delete there
+ *   nomadagent delete <name>   remove the agent and its data completely
  *
  * The agent itself is `src/agent/` and the three runtimes are `src/runtimes/`;
  * a target (`src/cli/targets/`) is the only place that knows a platform. A
@@ -188,20 +188,20 @@ export function parse(argv: readonly string[]): {
 /** The help text, with the targets this build carries. */
 export function usage(targets: readonly Target[] = TARGETS): string {
 	const lines = [
-		`ownagent ${PACKAGE.version} — your own agent`,
+		`nomadagent ${PACKAGE.version} — your own agent`,
 		"",
 		"Create an agent in your cloud or on your server, replace only its code, move it whole, delete it completely.",
 		"The agent speaks AG-UI; conversations and memory stay in your account, locked with AUTH_TOKEN.",
 		"",
-		"Usage (run 'npx ownagent …' when not installed)",
-		"  ownagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
-		"  ownagent upgrade <name> [options]         Replace the code, keeping memory, conversations, settings and AUTH_TOKEN",
-		"  ownagent ext <list|install|remove> <name>  Package extensions: show them, add one, remove one (re-bundles and redeploys)",
-		"  ownagent list [--target a] [options]      Show the agents that run now (every target when --target is left out)",
-		"  ownagent move <name> [--from a] [--to b]  Move it whole (source /_export → create → /_import → verify → delete source)",
-		"  ownagent delete <name> [options]          Delete the agent and its data completely",
-		"  ownagent help                             This help (-h, --help)",
-		"  ownagent --version                        Version (-v)",
+		"Usage (run 'npx nomadagent …' when not installed)",
+		"  nomadagent create <name> [options]          Create an agent and print its URL and AUTH_TOKEN",
+		"  nomadagent upgrade <name> [options]         Replace the code, keeping memory, conversations, settings and AUTH_TOKEN",
+		"  nomadagent ext <list|install|remove> <name>  Package extensions: show them, add one, remove one (re-bundles and redeploys)",
+		"  nomadagent list [--target a] [options]      Show the agents that run now (every target when --target is left out)",
+		"  nomadagent move <name> [--from a] [--to b]  Move it whole (source /_export → create → /_import → verify → delete source)",
+		"  nomadagent delete <name> [options]          Delete the agent and its data completely",
+		"  nomadagent help                             This help (-h, --help)",
+		"  nomadagent --version                        Version (-v)",
 		"",
 		"Targets (--target)",
 		...targets.flatMap((target) => [
@@ -232,8 +232,8 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  server   --port <port> --host <user@host> --dir <agent folder root>",
 		"",
 		"Move",
-		"  ownagent move mybot                       Ask which target holds it and where to move it",
-		"  ownagent move mybot --from cf --to gcp    Move it, reading the address and token from cf",
+		"  nomadagent move mybot                       Ask which target holds it and where to move it",
+		"  nomadagent move mybot --from cf --to gcp    Move it, reading the address and token from cf",
 		"  The source hands over its memory through /_export; the destination issues its own new AUTH_TOKEN and receives it through /_import.",
 		"  Without --from/--to the target is asked for. The source target always supplies the address and the token:",
 		"    server reads PORT and AUTH_TOKEN from agent.env, gcp from the Cloud Run service, cf from the Worker's vars",
@@ -249,15 +249,15 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  and gcp's own Firestore database agent-<name> (documents and indexes). No separate flag.",
 		"",
 		"List",
-		"  ownagent list                     Ask every target what it holds and print name, URL and state",
-		"  ownagent list --target gcp        Only that target — an unusable one is an error there, not a skip",
+		"  nomadagent list                     Ask every target what it holds and print name, URL and state",
+		"  nomadagent list --target gcp        Only that target — an unusable one is an error there, not a skip",
 		"  A target tells its own agents apart without a local cache: cf by the AGENT Durable Object binding,",
 		"    gcp by FIRESTORE_DATABASE (<name>-db or agent-<name>), server by agents/<name>/agent.env (--dir, --host)",
 		"",
 		"Extensions (--ext)",
-		"  ownagent ext list mybot                   What it bundles now: package extensions (on/off, tools) and MCP servers",
-		"  ownagent ext install mybot ./my-ext.ts    Add to the recorded list and redeploy (the upgrade path)",
-		"  ownagent ext remove mybot my-ext          Remove one, by package, path or extension name",
+		"  nomadagent ext list mybot                   What it bundles now: package extensions (on/off, tools) and MCP servers",
+		"  nomadagent ext install mybot ./my-ext.ts    Add to the recorded list and redeploy (the upgrade path)",
+		"  nomadagent ext remove mybot my-ext          Remove one, by package, path or extension name",
 		"  Every deployment records its list as PACKAGE_EXTENSIONS beside its settings (cf vars, gcp env, server agent.env),",
 		"    so an upgrade with no --ext keeps it; --ext replaces it and --no-ext clears it. A move carries it.",
 		"  ext asks which target when --target is left out, like create and upgrade; --dry-run plans without deploying."
@@ -320,7 +320,7 @@ async function nameOf(command: string, positionals: readonly string[]): Promise<
 		}
 		return name;
 	}
-	if (!process.stdin.isTTY) fail(`An agent name is required.\nExample: ownagent ${command} my-agent`);
+	if (!process.stdin.isTTY) fail(`An agent name is required.\nExample: nomadagent ${command} my-agent`);
 	return askText("Agent name (for example my-agent): ");
 }
 
@@ -341,7 +341,7 @@ async function chooseTarget(
 	if (!process.stdin.isTTY) {
 		fail(
 			`--target is required to choose where to ${purpose === "deploy" ? "deploy" : "delete"}.\n` +
-				`  Example: ownagent ${purpose === "deploy" ? "create" : "delete"} my-agent --target ${targets[0].key}\n` +
+				`  Example: nomadagent ${purpose === "deploy" ? "create" : "delete"} my-agent --target ${targets[0].key}\n` +
 				`  Available: ${targets.map((target) => target.key).join(", ")}`
 		);
 	}
@@ -562,7 +562,7 @@ function printExtensions(
 		const width = Math.min(24, Math.max(...packages.map((extension) => extension.name.length)));
 		for (const extension of packages) {
 			const tools = (extension.tools ?? []).length === 0 ? "—" : (extension.tools ?? []).join(", ");
-			// A built-in has no `--ext` specifier: it is part of ownagent, and the
+			// A built-in has no `--ext` specifier: it is part of nomadagent, and the
 			// record of `--ext` lists it is not in, so `remove` cannot touch it.
 			const specifier = (extension.builtin === true ? "(built-in)" : extension.specifier ?? "").padEnd(24);
 			console.log(
@@ -646,7 +646,7 @@ function sameSpecs(left: readonly string[], right: readonly string[]): boolean {
 }
 
 /**
- * `ownagent ext list|install|remove`: the package extensions an agent bundles,
+ * `nomadagent ext list|install|remove`: the package extensions an agent bundles,
  * kept as `PACKAGE_EXTENSIONS` in its deployment and read back from it. `install`
  * and `remove` change that record and redeploy through `upgrade`, so the code
  * bundle and the record always agree; with nothing to change, nothing is
@@ -659,7 +659,7 @@ async function extCommand(
 ): Promise<CommandResult> {
 	const [sub, name, ...items] = positionals;
 	if (sub === undefined) {
-		console.error("\nUse: ownagent ext <list|install|remove> <name> [pkg|path ...]");
+		console.error("\nUse: nomadagent ext <list|install|remove> <name> [pkg|path ...]");
 		console.log(usage(targets));
 		return { code: 1 };
 	}
@@ -669,7 +669,7 @@ async function extCommand(
 		return { code: 1 };
 	}
 	if (name === undefined) {
-		console.error(`\nAn agent name is required.\nExample: ownagent ext ${sub} my-agent${sub === "list" ? "" : " ./my-ext.ts"}`);
+		console.error(`\nAn agent name is required.\nExample: nomadagent ext ${sub} my-agent${sub === "list" ? "" : " ./my-ext.ts"}`);
 		return { code: 1 };
 	}
 	if (!NAME.test(name)) {
@@ -691,7 +691,7 @@ async function extCommand(
 
 	const wanted = items.map((item) => item.trim()).filter((item) => item !== "");
 	if (wanted.length === 0) {
-		console.error(`\nName at least one package or path to ${sub === "install" ? "add" : "remove"}.\n  Example: ownagent ext ${sub} ${name} ./my-ext.ts`);
+		console.error(`\nName at least one package or path to ${sub === "install" ? "add" : "remove"}.\n  Example: nomadagent ext ${sub} ${name} ./my-ext.ts`);
 		return { code: 1 };
 	}
 	if (stored.error !== undefined) {
@@ -699,8 +699,8 @@ async function extCommand(
 			`Could not read the extensions ${name} has on ${target.key}: ${stored.error}\n` +
 				"  Nothing was changed: the new list is built from the recorded one, and without it the\n" +
 				"  deploy would drop the extensions that are already there.\n" +
-				`  Name the whole list yourself: ownagent upgrade ${name} --target ${target.key} --ext <pkg|path> ...\n` +
-				(stored.error.includes("no ") ? `  Or create it: ownagent create ${name} --target ${target.key}` : "")
+				`  Name the whole list yourself: nomadagent upgrade ${name} --target ${target.key} --ext <pkg|path> ...\n` +
+				(stored.error.includes("no ") ? `  Or create it: nomadagent create ${name} --target ${target.key}` : "")
 		);
 	}
 
@@ -709,7 +709,7 @@ async function extCommand(
 		console.log(`  The running agent's extension names could not be read (${live.error}), so only a package or path can be matched.`);
 	}
 	if (sub === "remove") {
-		// A built-in is not in the `--ext` record: it is bundled with ownagent, and
+		// A built-in is not in the `--ext` record: it is bundled with nomadagent, and
 		// its switch is the web UI's (or `POST /extensions/<name>/toggle`).
 		const builtins = new Set(
 			(live.extensions ?? []).filter((extension) => extension.builtin === true).map((extension) => extension.name)
@@ -812,7 +812,7 @@ async function pickTarget(
 		const second = targets[1]?.key ?? "gcp";
 		fail(
 			`${flag} is required: ${flag === "--from" ? "which target holds the agent" : "where to move it"}.\n` +
-				`  Example: ownagent move my-agent --from ${first} --to ${second}\n` +
+				`  Example: nomadagent move my-agent --from ${first} --to ${second}\n` +
 				`  Available: ${targets.map((target) => target.key).join(", ")}`
 		);
 	}
@@ -952,7 +952,7 @@ function destinationLeftBehind(
 		`  It was created on ${run.destinationKey}${run.token === "" ? " without an AUTH_TOKEN" : ` with this AUTH_TOKEN: ${run.token}`}`
 	);
 	console.error(`  The source (${run.originKey}) was left in place and still holds all of its memory.`);
-	console.error(`  To remove the destination: ownagent delete ${run.name} --target ${run.destinationKey}`);
+	console.error(`  To remove the destination: nomadagent delete ${run.name} --target ${run.destinationKey}`);
 }
 
 async function move(
@@ -1021,8 +1021,8 @@ async function move(
 				`Could not read the package extensions ${name} was built with on ${origin.key}: ${record.error}\n` +
 					"  Nothing was exported or created: moving without them would leave the destination\n" +
 					"  missing the extensions the source bundles.\n" +
-					`  Name them yourself: ownagent move ${name} --from ${origin.key} --to ${destination.key} --ext <pkg|path> ...\n` +
-					`  Or move without extensions: ownagent move ${name} --from ${origin.key} --to ${destination.key} --no-ext`
+					`  Name them yourself: nomadagent move ${name} --from ${origin.key} --to ${destination.key} --ext <pkg|path> ...\n` +
+					`  Or move without extensions: nomadagent move ${name} --from ${origin.key} --to ${destination.key} --no-ext`
 			);
 		}
 		carried = record.specs;
@@ -1095,7 +1095,7 @@ async function move(
 		fail(
 			"The moved agent does not answer as much as the source. The source was left in place.\n" +
 				`  Check: ${created.url}/health · ${created.url}/threads\n` +
-				`  To delete the source: ownagent delete ${name} --target ${origin.key}`
+				`  To delete the source: nomadagent delete ${name} --target ${origin.key}`
 		);
 	}
 
@@ -1106,7 +1106,7 @@ async function move(
 		values.yes === true ||
 		(process.stdin.isTTY && (await confirmNo(`Delete the source ${origin.key} (${sourceUrl})?`)));
 	if (!answer) {
-		console.log(`  The source was left in place. To delete it later: ownagent delete ${name} --target ${origin.key}`);
+		console.log(`  The source was left in place. To delete it later: nomadagent delete ${name} --target ${origin.key}`);
 		return { code: 0, url: created.url, token: destinationToken };
 	}
 	const originValues: Values = { ...values, yes: true };
@@ -1169,7 +1169,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 
 /**
  * Whether this file is what was run. The two paths are compared after
- * `realpath`, because npm installs a `bin` as a symlink: `node_modules/.bin/ownagent`
+ * `realpath`, because npm installs a `bin` as a symlink: `node_modules/.bin/nomadagent`
  * and the bundle it points at are the same program.
  */
 function isEntry(): boolean {

@@ -404,7 +404,7 @@ const agent = {
 	removeMcp: async () => ({ servers: [], tools: [] }),
 	runResponse: async () => new Response("data: {}\n\n", { headers: { "Content-Type": "text/event-stream" } })
 };
-const ownership = { export: async () => ({ format: "ownagent.state", version: 1 }), import: async () => ({}) };
+const ownership = { export: async () => ({ format: "nomadagent.state", version: 1 }), import: async () => ({}) };
 const env = { AUTH_TOKEN: "t" };
 const auth = { Authorization: "Bearer t" };
 

@@ -38,7 +38,7 @@ const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
 check("페이지에 인라인 스크립트가 하나 있다", scriptMatch !== null);
 const script = scriptMatch ? scriptMatch[1] : "";
 
-const tmp = mkdtempSync(join(tmpdir(), "ownagent-ui-"));
+const tmp = mkdtempSync(join(tmpdir(), "nomadagent-ui-"));
 try {
 	writeFileSync(join(tmp, "script.js"), script);
 	execFileSync(process.execPath, ["--check", join(tmp, "script.js")]);

@@ -370,7 +370,7 @@ async function runDeploy(
 	let envDir: string | undefined;
 	try {
 		if (input.withEnv) {
-			envDir = mkdtempSync(join(tmpdir(), "ownagent-env-"));
+			envDir = mkdtempSync(join(tmpdir(), "nomadagent-env-"));
 			const envPath = join(envDir, "env.yaml");
 			writeFileSync(
 				envPath,
@@ -480,9 +480,9 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		ctx.fail(
 			`A Cloud Run service named ${ctx.name} already exists in ${shownProject} (${region}) — nothing was changed.\n` +
 				"  To replace only its image, keeping the conversations, memory, environment and AUTH_TOKEN:\n" +
-				`    ownagent upgrade ${ctx.name} --target gcp\n` +
-				`  Or delete it first: ownagent delete ${ctx.name} --target gcp\n` +
-				"  Or pick another name: ownagent create <other-name> --target gcp"
+				`    nomadagent upgrade ${ctx.name} --target gcp\n` +
+				`  Or delete it first: nomadagent delete ${ctx.name} --target gcp\n` +
+				"  Or pick another name: nomadagent create <other-name> --target gcp"
 		);
 	}
 	if (existing.unknown !== "") {
@@ -532,9 +532,9 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 				`${detail}\n` +
 					"  Nothing was deployed: an upgrade without --ext keeps the extensions the service records,\n" +
 					"  and without reading that list it would drop them.\n" +
-					`  Name the list yourself: ownagent upgrade ${ctx.name} --target gcp --ext <pkg|path> ...\n` +
+					`  Name the list yourself: nomadagent upgrade ${ctx.name} --target gcp --ext <pkg|path> ...\n` +
 					"  Or upgrade without extensions: --no-ext\n" +
-					`  Or create it: ownagent create ${ctx.name} --target gcp`
+					`  Or create it: nomadagent create ${ctx.name} --target gcp`
 			);
 		}
 		console.log(`\nNote: ${detail} A real run stops here instead of dropping the extension list.`);
@@ -656,7 +656,7 @@ async function destroy(ctx: TargetContext): Promise<void> {
 		fail(
 			`Could not delete the Firestore database ${database}. The service is already deleted.\n` +
 				`  Remaining: database ${database} in project ${project} (documents and indexes)\n` +
-				`  Retry: ownagent delete ${ctx.name} --target gcp${projectFlag}  (the service is gone, so this deletes only the database)`
+				`  Retry: nomadagent delete ${ctx.name} --target gcp${projectFlag}  (the service is gone, so this deletes only the database)`
 		);
 	}
 }

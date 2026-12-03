@@ -154,7 +154,7 @@ export interface AgentServerOptions {
 	systemPrompt: string;
 	/** The bearer token the routes require; `""` leaves them open. */
 	authToken: string;
-	/** The name the page shows; `""` shows `OwnAgent`. */
+	/** The name the page shows; `""` shows `NomadAgent`. */
 	agentName?: string;
 	port: number;
 	/** The interface to listen on; `0.0.0.0` in a container, `127.0.0.1` on a laptop. */
@@ -268,7 +268,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	});
 	await listen(server, options.port, options.host);
 
-	console.log(`OwnAgent (Node ${process.versions.node})`);
+	console.log(`NomadAgent (Node ${process.versions.node})`);
 	console.log(`  url:     http://${options.host}:${options.port}`);
 	console.log(`  model:   ${defaultModel.id} (${options.models.map((entry) => entry.id).join(", ")})`);
 	console.log(`  storage: ${options.storageLabel}`);
@@ -725,7 +725,7 @@ async function main(): Promise<void> {
 		console.error(
 			"\nGEMINI_API_KEY is not set.\n" +
 				"  Create a free key at Google AI Studio (https://aistudio.google.com/apikey),\n" +
-				"  then start with GEMINI_API_KEY=... or let `ownagent create` set it."
+				"  then start with GEMINI_API_KEY=... or let `nomadagent create` set it."
 		);
 		process.exit(1);
 	}
@@ -757,7 +757,7 @@ async function main(): Promise<void> {
 		// A laptop server stays on this machine; `HOST=0.0.0.0` opens it to the LAN.
 		host: process.env.HOST?.trim() || "127.0.0.1",
 		storageLabel,
-		// `ownagent create --ext` bundles a generated entry that sets these before
+		// `nomadagent create --ext` bundles a generated entry that sets these before
 		// this module starts; a build without it carries no package extensions.
 		extensions: bundledExtensions()
 	});

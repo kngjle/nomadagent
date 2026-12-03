@@ -1,5 +1,5 @@
 /**
- * The pi-durable extensions `ownagent` carries on Cloudflare Workers.
+ * The pi-durable extensions `nomadagent` carries on Cloudflare Workers.
  *
  * Only `tool-search` travels: `coding-tools` needs an `ExecutionEnv` (files and
  * a shell) that a Worker does not have, and `codemode` needs the QuickJS wasm

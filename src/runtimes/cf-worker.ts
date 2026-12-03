@@ -221,7 +221,7 @@ export class Agent extends DurableObject<Env> {
 		switchable: this.switchable,
 		defaultModel: this.defaultModel,
 		systemPrompt: this.env.SYSTEM_PROMPT ?? "",
-		// What `ownagent create --ext` bundled into this Worker (none otherwise),
+		// What `nomadagent create --ext` bundled into this Worker (none otherwise),
 		// and the one built-in a Worker can host (`tool-search`).
 		extensions: {
 			bundled: bundledExtensions(),

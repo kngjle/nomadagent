@@ -89,8 +89,8 @@ check("모르는 옵션은 오류", parse(["create", "--nope"]).error === undefi
 check("같은 플래그 두 번은 배열", Array.isArray(parse(["--project", "a", "--project", "b"]).values.project));
 
 const help = usage();
-check("도움말에 다섯 명령이 있다", ["create", "upgrade", "list", "move", "delete"].every((word) => help.includes(`ownagent ${word}`)), "");
-check("도움말에 dev 명령이 없다", !help.includes("ownagent dev"));
+check("도움말에 다섯 명령이 있다", ["create", "upgrade", "list", "move", "delete"].every((word) => help.includes(`nomadagent ${word}`)), "");
+check("도움말에 dev 명령이 없다", !help.includes("nomadagent dev"));
 check("도움말에 세 구성이 있다", ["cf", "gcp", "server"].every((key) => help.includes(key)));
 check("도움말이 영어다", ["Usage", "Targets (--target)", "Common options", "Target options", "Delete"].every((word) => help.includes(word)), help.split("\n")[0]);
 check("도움말에 --url 옵션이 없다", !help.includes("--url"), help.split("\n").filter((line) => line.includes("--url")).join(" | "));
@@ -175,7 +175,7 @@ check("delete 가 destroy 를 부른다", calls.length === 1 && calls[0].kind ==
 // 대상은 원본 토큰을 복사하지 않고 자기 AUTH_TOKEN 을 새로 발급하고, 원본은 자기 토큰을 지킨다.
 // 주소는 언제나 원본 타깃이 찾는다 (--url 옵션은 없다).
 const snapshot = {
-	format: "ownagent.state",
+	format: "nomadagent.state",
 	version: 1,
 	exportedAt: "2026-11-30T00:00:00.000Z",
 	agent: {},
@@ -615,7 +615,7 @@ check(
 	"만든 대상의 주소·토큰을 남겨 지울 수 있게 한다",
 	deadLines.some((line) => line.includes("did not answer /health")) &&
 		deadLines.some((line) => line.includes("https://gcp.test/mybot")) &&
-		deadLines.some((line) => line.includes("ownagent delete mybot --target gcp")),
+		deadLines.some((line) => line.includes("nomadagent delete mybot --target gcp")),
 	deadLines.join(" | ")
 );
 
@@ -669,7 +669,7 @@ function locateCtx(name, values, answerCapture) {
 }
 
 // server: agent.env 의 PORT·AUTH_TOKEN (인용부호 안의 작은따옴표까지)
-const locateRoot = mkdtempSync(join(tmpdir(), "ownagent-locate-"));
+const locateRoot = mkdtempSync(join(tmpdir(), "nomadagent-locate-"));
 const locateDir = join(locateRoot, "agents", "locbot");
 mkdirSync(locateDir, { recursive: true });
 const locateEnv = "STORAGE=sqlite\nPORT=9123\nAGENT_NAME=locbot\nAUTH_TOKEN='a'\\''b'\n";
@@ -751,7 +751,7 @@ const savedCfEnv = {
 	home: process.env.HOME,
 	xdg: process.env.XDG_CONFIG_HOME
 };
-const cfHome = mkdtempSync(join(tmpdir(), "ownagent-cf-home-"));
+const cfHome = mkdtempSync(join(tmpdir(), "nomadagent-cf-home-"));
 process.env.HOME = cfHome;
 process.env.XDG_CONFIG_HOME = join(cfHome, "xdg");
 delete process.env.CLOUDFLARE_API_TOKEN;
@@ -992,7 +992,7 @@ function configOf(run) {
 	return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
 }
 
-const stageHome = mkdtempSync(join(tmpdir(), "ownagent-cf-stage-"));
+const stageHome = mkdtempSync(join(tmpdir(), "nomadagent-cf-stage-"));
 const savedStageEnv = { home: process.env.HOME, xdg: process.env.XDG_CONFIG_HOME };
 process.env.HOME = stageHome;
 process.env.XDG_CONFIG_HOME = join(stageHome, "xdg");
@@ -1126,7 +1126,7 @@ check(
 	JSON.stringify(clearVars)
 );
 
-// The record is what `ownagent ext` reads.
+// The record is what `nomadagent ext` reads.
 const recordRead = cfCtx("stagetest", {}, wranglerTells());
 const recordReadApi = cfApi({ bindings: recordBindings, subdomain: "gjc" });
 globalThis.fetch = recordReadApi.fetch;
@@ -1182,7 +1182,7 @@ else process.env.XDG_CONFIG_HOME = savedStageEnv.xdg;
 
 // ── create 는 이미 있는 에이전트를 덮어쓰지 않는다 (회귀) ──────────────
 // 같은 이름 위로 create 가 다시 올라가면 agent.env(토큰·프롬프트)와 시크릿이 조용히
-// 바뀐다. 세 타깃 모두 그 자리에서 멈추고 `ownagent upgrade <name> --target …` 을
+// 바뀐다. 세 타깃 모두 그 자리에서 멈추고 `nomadagent upgrade <name> --target …` 을
 // 안내해야 하고, upgrade 자체는 예전처럼 진행해야 한다.
 /** One context that records the commands it asked for and never touches a real platform. */
 function recordingCtx(name, values, answerCapture) {
@@ -1236,7 +1236,7 @@ async function errorOf(run) {
 }
 
 // server: 로컬 디렉터리에 이미 agent.env 가 있으면 멈추고, 파일을 건드리지 않는다.
-const dupRoot = mkdtempSync(join(tmpdir(), "ownagent-dup-"));
+const dupRoot = mkdtempSync(join(tmpdir(), "nomadagent-dup-"));
 const dupDir = join(dupRoot, "agents", "dupbot");
 mkdirSync(dupDir, { recursive: true });
 const dupEnvPath = join(dupDir, "agent.env");
@@ -1252,7 +1252,7 @@ check(
 );
 check(
 	"server 안내가 올바른 upgrade 명령이다",
-	serverError !== null && serverError.message.includes("ownagent upgrade dupbot --target server"),
+	serverError !== null && serverError.message.includes("nomadagent upgrade dupbot --target server"),
 	String(serverError?.message)
 );
 check("server create 차단 시 agent.env 를 덮어쓰지 않는다", readFileSync(dupEnvPath, "utf8") === dupEnv);
@@ -1284,7 +1284,7 @@ rmSync(dupRoot, { recursive: true, force: true });
 // upgrade 가 agent.env 를 이번 실행의 기본값(PORT 8787·첫 모델·빈 키)으로 다시 쓰면,
 // 옵션 없이 코드만 올린 것만으로 실행 중이던 에이전트의 포트·모델·프롬프트가 바뀌고
 // GEMINI_API_KEY 가 지워져 답을 못 하게 된다. CLI 로 명시한 항목만 새 값이 되어야 한다.
-const keepRoot = mkdtempSync(join(tmpdir(), "ownagent-upgrade-"));
+const keepRoot = mkdtempSync(join(tmpdir(), "nomadagent-upgrade-"));
 const keepDir = join(keepRoot, "agents", "keepbot");
 mkdirSync(keepDir, { recursive: true });
 const keepEnvPath = join(keepDir, "agent.env");
@@ -1398,7 +1398,7 @@ check(
 	portEnv
 );
 
-const ghostRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const ghostRoot = mkdtempSync(join(tmpdir(), "nomadagent-ghost-"));
 const ghostError = await errorOf(() => realServer.upgrade(upgradeCtx("ghostbot", { dir: ghostRoot })));
 check(
 	"server upgrade 는 agent.env 이 없으면 멈춘다",
@@ -1407,7 +1407,7 @@ check(
 );
 check(
 	"server upgrade 안내가 create 명령이다",
-	ghostError !== null && ghostError.message.includes("ownagent create ghostbot --target server"),
+	ghostError !== null && ghostError.message.includes("nomadagent create ghostbot --target server"),
 	String(ghostError?.message)
 );
 check("server upgrade 는 없는 에이전트에 아무것도 쓰지 않는다", !existsSync(join(ghostRoot, "agents", "ghostbot")));
@@ -1427,7 +1427,7 @@ const busyHttp = createServer((_request, response) => {
 });
 await new Promise((settle) => busyHttp.listen(0, "127.0.0.1", settle));
 const busyPort = busyHttp.address().port;
-const busyRoot = mkdtempSync(join(tmpdir(), "ownagent-busy-"));
+const busyRoot = mkdtempSync(join(tmpdir(), "nomadagent-busy-"));
 const busyCtx = recordingCtx("busybot", { dir: busyRoot, port: String(busyPort) }, () => ({ code: 1, output: "" }));
 busyCtx.ctx.portOf = () => busyPort;
 const busyError = await errorOf(() => realServer.deploy(busyCtx.ctx));
@@ -1448,7 +1448,7 @@ rmSync(busyRoot, { recursive: true, force: true });
 
 // (2) 방금 띄운 pid 가 이미 죽었으면, 그 포트에서 대답하는 다른 프로세스의 /health 에 속지 않는다.
 const dead = spawnSync(process.execPath, ["-e", ""]);
-const crashRoot = mkdtempSync(join(tmpdir(), "ownagent-ghost-"));
+const crashRoot = mkdtempSync(join(tmpdir(), "nomadagent-ghost-"));
 const crashDir = join(crashRoot, "agents", "ghostbot");
 const crashCtx = recordingCtx("ghostbot", { dir: crashRoot }, () => ({ code: 1, output: "" }));
 crashCtx.ctx.portOf = () => 8787;
@@ -1456,7 +1456,7 @@ crashCtx.ctx.run = async (command, args, shown) => {
 	// startCommand 가 하는 일: pid 를 적는다. 다만 그 프로세스는 곧바로 죽는다.
 	mkdirSync(crashDir, { recursive: true });
 	writeFileSync(join(crashDir, "pid"), `${dead.pid}\n`);
-	writeFileSync(join(crashDir, "ownagent.log"), "Error: listen EADDRINUSE: address already in use 0.0.0.0:8787\n");
+	writeFileSync(join(crashDir, "nomadagent.log"), "Error: listen EADDRINUSE: address already in use 0.0.0.0:8787\n");
 	crashCtx.ran.push({ command, args, shown });
 	return { code: 0, output: "" };
 };
@@ -1475,7 +1475,7 @@ check(
 	String(crashError?.message)
 );
 check(
-	"그 실패가 ownagent.log 마지막 줄을 보여 준다",
+	"그 실패가 nomadagent.log 마지막 줄을 보여 준다",
 	crashError !== null && crashError.message.includes("listen EADDRINUSE: address already in use 0.0.0.0:8787"),
 	String(crashError?.message)
 );
@@ -1484,7 +1484,7 @@ rmSync(crashRoot, { recursive: true, force: true });
 // (3) --host 면 SSH 로 그 머신의 LISTEN 소켓을 한 번 읽어 포트 점유를 판단한다.
 const ssListing = (ports) =>
 	["State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process", ...ports.map((port) => `LISTEN 0      511          0.0.0.0:${port}       0.0.0.0:*`)].join("\n");
-const remoteRoot = mkdtempSync(join(tmpdir(), "ownagent-remotebusy-"));
+const remoteRoot = mkdtempSync(join(tmpdir(), "nomadagent-remotebusy-"));
 let remoteProbe = null;
 const remoteCtx = recordingCtx("remotebot", { dir: remoteRoot, host: "me@box", port: "8787" }, (command, args, shown) => {
 	if (String(shown).includes("ss -ltn")) {
@@ -1515,7 +1515,7 @@ const autoHttp = createServer((_request, response) => {
 });
 await new Promise((settle) => autoHttp.listen(0, "127.0.0.1", settle));
 const autoBase = autoHttp.address().port; // 8787 이 명령줄에서 들어오는 자리
-const autoRoot = mkdtempSync(join(tmpdir(), "ownagent-autoport-"));
+const autoRoot = mkdtempSync(join(tmpdir(), "nomadagent-autoport-"));
 const autoDir = join(autoRoot, "agents", "autobot");
 const autoCtx = recordingCtx("autobot", { dir: autoRoot }, () => ({ code: 1, output: "" }));
 autoCtx.ctx.portOf = () => autoBase;
@@ -1575,7 +1575,7 @@ async function occupyBlock(size) {
 const block = await occupyBlock(20);
 check("시험용으로 연속한 20개 포트를 잡았다", block !== null, "빈 연속 구간을 찾지 못함");
 if (block !== null) {
-	const fullRoot = mkdtempSync(join(tmpdir(), "ownagent-fullports-"));
+	const fullRoot = mkdtempSync(join(tmpdir(), "nomadagent-fullports-"));
 	const fullCtx = recordingCtx("fullbot", { dir: fullRoot }, () => ({ code: 1, output: "" }));
 	fullCtx.ctx.portOf = () => block.base;
 	const fullError = await errorOf(() => realServer.deploy(fullCtx.ctx));
@@ -1601,7 +1601,7 @@ const cfError = await errorOf(() => realCf.deploy(blockedCf.ctx));
 check("cf create 는 이미 있는 Worker 에서 멈춘다", cfError !== null && cfError.message.includes("already exists"), String(cfError?.message));
 check(
 	"cf 안내가 올바른 upgrade 명령이다",
-	cfError !== null && cfError.message.includes("ownagent upgrade dupbot --target cf"),
+	cfError !== null && cfError.message.includes("nomadagent upgrade dupbot --target cf"),
 	String(cfError?.message)
 );
 check(
@@ -1636,7 +1636,7 @@ const gcpError = await errorOf(() => realGcp.deploy(blockedGcp.ctx));
 check("gcp create 는 이미 있는 서비스에서 멈춘다", gcpError !== null && gcpError.message.includes("already exists"), String(gcpError?.message));
 check(
 	"gcp 안내가 올바른 upgrade 명령이다",
-	gcpError !== null && gcpError.message.includes("ownagent upgrade dupbot --target gcp"),
+	gcpError !== null && gcpError.message.includes("nomadagent upgrade dupbot --target gcp"),
 	String(gcpError?.message)
 );
 check(
@@ -2164,11 +2164,11 @@ check(
 );
 
 // ── list: 타깃마다 지금 있는 에이전트를 스스로 조회 (로컬 캐시 없음) ─
-// server 는 `--dir`(기본 ~/.ownagent) 의 agents/<이름>/agent.env 와 pid 로, gcp 는 Cloud Run 서비스의
+// server 는 `--dir`(기본 ~/.nomadagent) 의 agents/<이름>/agent.env 와 pid 로, gcp 는 Cloud Run 서비스의
 // 컨테이너 env(FIRESTORE_DATABASE)로, cf 는 Worker 설정의 AGENT Durable Object 바인딩으로 자기 에이전트를 가린다.
 
 // server: 실행 중인 pid·이미 끝난 pid·agent.env 가 없는 디렉터리
-const listRoot = mkdtempSync(join(tmpdir(), "ownagent-list-"));
+const listRoot = mkdtempSync(join(tmpdir(), "nomadagent-list-"));
 const listUp = join(listRoot, "agents", "upbot");
 mkdirSync(listUp, { recursive: true });
 writeFileSync(join(listUp, "agent.env"), "STORAGE=sqlite\nPORT=9123\nAGENT_NAME=upbot\nDEFAULT_MODEL=gemma-2.5-flash-lite\n");
@@ -2206,7 +2206,7 @@ check(
 
 // server --host: 한 번의 SSH 로 받은 스캔 결과를 그대로 읽는다.
 const remoteScanText =
-	"@@agent /home/me/.ownagent/agents/remotebot\nPORT=9300\nAGENT_NAME=remotebot\nDEFAULT_MODEL=gemma-3.5-flash-lite\n@@pid running\n";
+	"@@agent /home/me/.nomadagent/agents/remotebot\nPORT=9300\nAGENT_NAME=remotebot\nDEFAULT_MODEL=gemma-3.5-flash-lite\n@@pid running\n";
 const remoteList = await realServer.list(
 	locateCtx("", { host: "ubuntu@10.0.0.5" }, (command) =>
 		command === "ssh" ? { code: 0, output: remoteScanText } : { code: 1, output: "" }
@@ -2255,7 +2255,7 @@ const gcpListCtx = locateCtx("", { project: "my-project", region: "us-central1" 
 });
 const gcpList = await realGcp.list(gcpListCtx.ctx);
 check(
-	"gcp list 는 agent-<이름>·<이름>-db 를 쓰는 서비스만 ownagent 에이전트로 고른다",
+	"gcp list 는 agent-<이름>·<이름>-db 를 쓰는 서비스만 nomadagent 에이전트로 고른다",
 	JSON.stringify(gcpList.agents.map((agent) => agent.name)) === JSON.stringify(["mybot", "oldbot"]),
 	JSON.stringify(gcpList.agents.map((agent) => agent.name))
 );
@@ -2536,7 +2536,7 @@ check(
 );
 
 // ~/google-cloud-sdk 에 이미 있는 gcloud: PATH 에만 없을 때 다시 설치를 묻지 않는다.
-const sdkHome = mkdtempSync(join(tmpdir(), "ownagent-sdk-"));
+const sdkHome = mkdtempSync(join(tmpdir(), "nomadagent-sdk-"));
 mkdirSync(join(sdkHome, "google-cloud-sdk", "bin"), { recursive: true });
 writeFileSync(join(sdkHome, "google-cloud-sdk", "bin", "gcloud"), "#!/bin/sh\necho 'Google Cloud SDK 500.0.0'\n", { mode: 0o755 });
 const savedHome = process.env.HOME;
@@ -2573,7 +2573,7 @@ check("찾은 경로만으로는 셸 rc 를 건드리지 않는다", !existsSync
 // list 가 쓰는 gcloudProblem() 도 같은 곳을 본다: PATH 에 gcloud 가 없어도
 // ~/google-cloud-sdk/bin 에 있으면 "gcloud is not installed" 로 건너뛰지 않는다.
 // 안내 문구는 list 출력을 지저분하게 하지 않도록 쓰지 않는다 (회귀).
-const quietHome = mkdtempSync(join(tmpdir(), "ownagent-sdk-quiet-"));
+const quietHome = mkdtempSync(join(tmpdir(), "nomadagent-sdk-quiet-"));
 mkdirSync(join(quietHome, "google-cloud-sdk", "bin"), { recursive: true });
 writeFileSync(join(quietHome, "google-cloud-sdk", "bin", "gcloud"), "#!/bin/sh\necho 'Google Cloud SDK 500.0.0'\n", { mode: 0o755 });
 const quietHomeSaved = process.env.HOME;
@@ -2607,7 +2607,7 @@ check(
 );
 
 // 새 설치는 공식 설치 스크립트의 질문에 사용자가 답한다: --disable-prompts 없이, 터미널을 붙여.
-const freshHome = mkdtempSync(join(tmpdir(), "ownagent-gcloud-install-"));
+const freshHome = mkdtempSync(join(tmpdir(), "nomadagent-gcloud-install-"));
 const installHome = process.env.HOME;
 const installPath = process.env.PATH;
 process.env.HOME = freshHome;
@@ -2651,7 +2651,7 @@ check(
 	`${String(installError?.message)} ${installedOnPath} ${installCtx.captured.length}`
 );
 check(
-	"ownagent 는 셸 rc 파일을 직접 만들지 않는다",
+	"nomadagent 는 셸 rc 파일을 직접 만들지 않는다",
 	!existsSync(join(freshHome, ".zshrc")) && !existsSync(join(freshHome, ".bashrc"))
 );
 check("설치 안내가 터미널에서 직접 답한다고 말한다", installLines.some((line) => line.includes("answered")), installLines.join(" | "));
@@ -2866,7 +2866,7 @@ try {
 
 // ── server: PACKAGE_EXTENSIONS 를 읽어 upgrade 가 목록을 지킨다 ──────────
 {
-	const extRoot = mkdtempSync(join(tmpdir(), "ownagent-ext-record-"));
+	const extRoot = mkdtempSync(join(tmpdir(), "nomadagent-ext-record-"));
 	const extAgent = join(extRoot, "agents", "extbot");
 	mkdirSync(extAgent, { recursive: true });
 	const extEnvPath = join(extAgent, "agent.env");

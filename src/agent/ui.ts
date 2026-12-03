@@ -28,7 +28,7 @@
  * page stays small and the worker bundle barely moves.
  *
  * The `Extensions` drawer holds both kinds of extension as one list of cards:
- * package extensions bundled at deploy time (`ownagent create --ext`), switched
+ * package extensions bundled at deploy time (`nomadagent create --ext`), switched
  * on or off through `/extensions/:name/toggle`, and MCP servers, added,
  * reconnected and deleted through `/mcp*`. A card carries the name, a
  * Package/MCP badge, a switch and the tool names folded behind a `N tools`
@@ -414,7 +414,7 @@ details[open]>summary{margin-bottom:8px}
    </form>
    <div id="ext-list" class="mcp-list"></div>
    <p id="ext-msg" class="status"></p>
-   <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here; one that asks for settings shows them under its name. Authentication is stored with the server and sent as request headers when the agent connects.</p>
+   <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>nomadagent create --ext</code>) and switched on or off here; one that asks for settings shows them under its name. Authentication is stored with the server and sent as request headers when the agent connects.</p>
   </div>
  </div>
 </div>
@@ -1254,7 +1254,7 @@ function renderExtensions(data){
   if(!items.length){
     var empty=document.createElement("div");empty.className="mcp-empty";
     var title=document.createElement("strong");title.textContent="No extensions yet";
-    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
+    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (nomadagent create --ext) or connect an MCP server below.";    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
   }
   items.forEach(function(ext){
     var packaged=ext.kind==="package";
@@ -1532,5 +1532,5 @@ export function page(name: string): string {
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")
 		.replace(/"/g, "&quot;");
-	return PAGE.replaceAll("__NAME__", safe || "OwnAgent");
+	return PAGE.replaceAll("__NAME__", safe || "NomadAgent");
 }

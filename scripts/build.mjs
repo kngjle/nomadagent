@@ -3,7 +3,7 @@
 //
 //   dist/cf-worker.mjs    `src/runtimes/cf-worker.ts` — Cloudflare Worker 와 `Agent` Durable Object
 //   dist/node-server.mjs  `src/runtimes/node-server.ts` — 일반 서버·Cloud Run 이 실행하는 에이전트 (SQLite·Firestore·memory)
-//   dist/cli.mjs          `src/cli/index.ts` — `ownagent`(npx ownagent) CLI
+//   dist/cli.mjs          `src/cli/index.ts` — `nomadagent`(npx nomadagent) CLI
 //
 // 런타임 의존성(`@earendil-works/*`, `@modelcontextprotocol/client`, `agents`)은 모두 번들
 // 안에 들어가고, 밖에 두는 것은 Node 런타임이 주는 `node:*` 와 Cloudflare 가 주는
@@ -31,7 +31,7 @@ const NODE_REQUIRE_BANNER =
 function quickjsBanner() {
 	try {
 		const wasm = readFileSync(createRequire(import.meta.url).resolve("quickjs-wasi/quickjs.wasm"));
-		return `globalThis.__ownagentQuickJSWasm = ${JSON.stringify(wasm.toString("base64"))};`;
+		return `globalThis.__nomadagentQuickJSWasm = ${JSON.stringify(wasm.toString("base64"))};`;
 	} catch {
 		console.error("quickjs-wasi/quickjs.wasm not found — the node bundle loads it from node_modules at runtime");
 		return "";

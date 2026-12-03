@@ -75,8 +75,8 @@ function helloExtension(name = "hello") {
 }
 
 /**
- * An `ownagent` extension: pi-durable's `Extension` plus the two optional
- * things ownagent adds — settings its owner fills in, and a `fetch` under
+ * A `nomadagent` extension: pi-durable's `Extension` plus the two optional
+ * things nomadagent adds — settings its owner fills in, and a `fetch` under
  * `/ext/<name>` that echoes what it got.
  */
 function settingsExtension(name = "hello") {
@@ -722,7 +722,7 @@ function installed(registry) {
 
 // ── 실제 번들 (임시 확장) ────────────────────────────────────────────────
 const TOKEN = "ext-token";
-const base = mkdtempSync(join(tmpdir(), "ownagent-ext-test-"));
+const base = mkdtempSync(join(tmpdir(), "nomadagent-ext-test-"));
 const fixture = join(base, "fixture");
 mkdirSync(fixture, { recursive: true });
 writeFileSync(
@@ -739,7 +739,7 @@ const hello = defineExtension({
 		})
 	]
 });
-// An ownagent extension: settings the owner fills in, and a route under /ext/hello.
+// A nomadagent extension: settings the owner fills in, and a route under /ext/hello.
 export default {
 	...hello,
 	config: [
@@ -802,7 +802,7 @@ function start(bundle, dir, storage) {
  * the wasm the bundle carries. This is the build's half of the promise.
  */
 function embeddedQuickjs(text) {
-	const found = /globalThis\.__ownagentQuickJSWasm = "([A-Za-z0-9+/=]+)";/.exec(text);
+	const found = /globalThis\.__nomadagentQuickJSWasm = "([A-Za-z0-9+/=]+)";/.exec(text);
 	if (found === null) return undefined;
 	return Buffer.from(found[1], "base64");
 }
@@ -1021,7 +1021,7 @@ try {
 	check("cf-worker 번들에 확장이 들어간다", cfText.includes("hello from --ext"), cfBundle);
 	check(
 		"cf-worker 번들이 엔트리의 specifier 기록을 남긴다",
-		cfText.includes("__ownagentExtensionSpecs") && cfText.includes(JSON.stringify("./hello-ext.mjs")),
+		cfText.includes("__nomadagentExtensionSpecs") && cfText.includes(JSON.stringify("./hello-ext.mjs")),
 		cfBundle
 	);
 	check("cf-worker 번들이 Agent 를 내보낸다", /export\s*\{[^}]*\bAgent\b/.test(cfText), cfText.slice(-200));
@@ -1029,7 +1029,7 @@ try {
 	// Worker 런타임이 들고 갈 수 없는 내장 확장은 번들에도 없다.
 	check(
 		"cf-worker 번들에는 내장 tool-search 만 들어간다",
-		cfText.includes("tool_search") && !cfText.includes("coding-tools") && !cfText.includes("__ownagentQuickJSWasm"),
+		cfText.includes("tool_search") && !cfText.includes("coding-tools") && !cfText.includes("__nomadagentQuickJSWasm"),
 		cfBundle
 	);
 
@@ -1054,7 +1054,7 @@ try {
 	check("MCP 추가 버튼 문구가 그대로 있다", html.includes("Add MCP server") && html.includes("Package extensions are bundled"), "");
 
 	const script = html.slice(html.indexOf("<script>") + "<script>".length, html.lastIndexOf("</script>"));
-	const scriptFile = join(tmpdir(), `ownagent-ui-${process.pid}.js`);
+	const scriptFile = join(tmpdir(), `nomadagent-ui-${process.pid}.js`);
 	writeFileSync(scriptFile, script);
 	const parsed = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
 	rmSync(scriptFile, { force: true });
@@ -1162,7 +1162,7 @@ try {
 	};
 	vm.createContext(context);
 	try {
-		vm.runInContext(script, context, { filename: "ownagent-ui.js" });
+		vm.runInContext(script, context, { filename: "nomadagent-ui.js" });
 	} catch (error) {
 		check("내장 스크립트가 DOM 스텁에서 돈다", false, error instanceof Error ? error.message : String(error));
 	}

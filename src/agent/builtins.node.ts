@@ -1,5 +1,5 @@
 /**
- * The pi-durable extensions `ownagent` carries on a Node runtime (a laptop, a
+ * The pi-durable extensions `nomadagent` carries on a Node runtime (a laptop, a
  * plain server, Cloud Run): they are part of the agent already, so the drawer
  * lists them beside the `--ext` ones and each starts off until its switch is
  * turned on.
@@ -27,7 +27,7 @@ import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import type { BuiltinExtension } from "./extensions.ts";
 
 /** What `scripts/build.mjs` puts in front of the server bundle: the QuickJS wasm, base64. */
-const EMBEDDED_WASM = "__ownagentQuickJSWasm";
+const EMBEDDED_WASM = "__nomadagentQuickJSWasm";
 
 /**
  * The QuickJS wasm as a compiled module, read once on the first script.

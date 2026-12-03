@@ -10,7 +10,7 @@ import { delimiter, join } from "node:path";
 import type { RunResult, TargetContext } from "../kit.ts";
 
 /** The service account the Gemini key is bound to, named after this tool. */
-export const GEMINI_KEY_NAME = "ownagent-gemini";
+export const GEMINI_KEY_NAME = "nomadagent-gemini";
 
 /** The API the agent's model calls go through. */
 export const GEMINI_API = "generativelanguage.googleapis.com";
@@ -111,10 +111,10 @@ export async function ensureGcloud(ctx: TargetContext): Promise<void> {
 	console.log("\ngcloud CLI is not installed.");
 	console.log("  This runs the official installer (https://sdk.cloud.google.com) in this terminal, so its own");
 	console.log("  questions — where to install, usage statistics, and adding it to your shell PATH — are answered");
-	console.log("  by you there. ownagent does not touch your shell rc files.");
+	console.log("  by you there. nomadagent does not touch your shell rc files.");
 	if (!(await ctx.confirm("Install it?"))) ctx.fail("gcloud installation was cancelled. Install it and run again.");
 
-	const temp = mkdtempSync(join(tmpdir(), "ownagent-gcloud-"));
+	const temp = mkdtempSync(join(tmpdir(), "nomadagent-gcloud-"));
 	let downloaded;
 	let installed;
 	try {

@@ -1,15 +1,15 @@
-# OwnAgent
+# NomadAgent
 
 **An AI agent that runs on your cloud or your own server — and stays yours.**
 
-`ownagent` is a CLI plus a small agent runtime. One command puts an agent in a place you choose,
+`nomadagent` is a CLI plus a small agent runtime. One command puts an agent in a place you choose,
 from free serverless (Cloudflare Workers, Cloud Run) to a plain Node process on your machine.
 It speaks AG-UI, keeps conversations in your own storage, and treats the agent as something you
 own outright: replace its code without losing memory, move it whole to another cloud, delete it
 completely.
 
 ```bash
-npx ownagent create mybot
+npx nomadagent create mybot
 # → Where should it run? (cf · gcp · server) → Gemini key (gcp, server) → done
 # → prints the URL and the AUTH_TOKEN
 ```
@@ -18,14 +18,14 @@ npx ownagent create mybot
 
 **1. Deploy anywhere in one command.**
 Most agent frameworks want either a resident daemon bound to one server or a heavy all-in-one
-platform. `npx ownagent create` instead writes a single prebuilt bundle into the runtime you pick:
+platform. `npx nomadagent create` instead writes a single prebuilt bundle into the runtime you pick:
 a Cloudflare Worker with a Durable Object, a Cloud Run service with its own Firestore database, or
 a Node + SQLite process on any machine you can SSH into. The target needs no build step and no
 `npm install`; it receives one prebuilt bundle and runs it.
 
 **2. Move freely across clouds (`move`).**
 There is no vendor lock-in because no target is special. The agent hands out its whole state through
-`GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
+`GET /_export`, takes it back through `POST /_import`, and `nomadagent move` chains those with a create
 and a health check — conversations, memory, documents, AG-UI threads, MCP servers and extension
 switches included. The destination is a new agent with a new `AUTH_TOKEN`, while the source keeps its
 own, so no token crosses platforms — only the state snapshot does. Cloudflare ↔ Cloud Run ↔ your
@@ -38,7 +38,7 @@ dependencies and all. Point any AG-UI client at it, or use the single-page web c
 at `/` — no build step, no CDN.
 
 **4. Upgrade code without touching memory (`upgrade`).**
-`ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
+`nomadagent upgrade` replaces the agent's code or container image and keeps the conversations, the
 stored memory, the `AUTH_TOKEN` and the settings it was deployed with (port, model, prompt, Gemini
 key) exactly where they are. New behavior, same agent.
 
@@ -54,11 +54,11 @@ key) exactly where they are. New behavior, same agent.
 
 | Command | What it does |
 |---|---|
-| `ownagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
-| `ownagent upgrade <name>` | Replace the code/image only. Conversations, memory, settings and `AUTH_TOKEN` stay. |
-| `ownagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
-| `ownagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → wait for its `/health` → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
-| `ownagent delete <name>` | Delete the agent and its data completely: on `gcp` the service and its own Firestore database `agent-<name>` go together, in one confirmation. |
+| `nomadagent create <name>` | Pick a target and deploy. Prints the **URL and `AUTH_TOKEN`** when it is up. |
+| `nomadagent upgrade <name>` | Replace the code/image only. Conversations, memory, settings and `AUTH_TOKEN` stay. |
+| `nomadagent list [--target …]` | Show what exists now: every target, or only the one `--target` names. Each agent is a line with its URL and state (`running`/`stopped`, region, model). Nothing is cached: the platform's own listing answers. |
+| `nomadagent move <name>` | Pick the source and destination (asked when `--from`/`--to` are left out): source `/_export` → create at the destination (its own new token) → wait for its `/health` → `/_import` → health and thread check → delete the source. The address always comes from the source target; the source's token is read there too, unless `--token` gives it. |
+| `nomadagent delete <name>` | Delete the agent and its data completely: on `gcp` the service and its own Firestore database `agent-<name>` go together, in one confirmation. |
 
 Every command accepts `--dry-run`: it prints the plan and creates or deletes nothing.
 `move` asks which target holds the agent, and where it should go, when `--from`/`--to` are left out.
@@ -70,12 +70,12 @@ container's `AUTH_TOKEN`), and `cf` reads the account's `workers.dev` subdomain 
 `AUTH_TOKEN`, and the destination is a new agent on a new platform that issues its own — that is the
 token printed at the end. `--token` overrides the source's token.
 
-A Worker that was created by an older `ownagent` still keeps `AUTH_TOKEN` as a secret, and a secret
+A Worker that was created by an earlier version still keeps `AUTH_TOKEN` as a secret, and a secret
 can never be read back. `move` then stops before exporting anything and asks for `--token`; one
-`ownagent upgrade <name> --target cf --generate-token` moves that Worker onto the var.
+`nomadagent upgrade <name> --target cf --generate-token` moves that Worker onto the var.
 
 `create` never lands on a name that is already taken on the chosen target: it stops before writing
-anything and prints the `ownagent upgrade <name> --target <target>` command, which replaces only the
+anything and prints the `nomadagent upgrade <name> --target <target>` command, which replaces only the
 code and keeps the conversations, the memory, the settings and the `AUTH_TOKEN`. A new agent takes a
 new name, or the old one is deleted first.
 
@@ -87,13 +87,13 @@ starting (all 20 taken stops it, and says which range it looked at); a `--port` 
 given, and a taken one stops the deploy instead of quietly moving to another port. And once it
 starts, the process it launched has to be the one that answers `GET /health`; a process that died on
 its way up (a port it could not take, a key it could not use) is reported with the last lines of
-`ownagent.log` rather than passing on another server's answer.
+`nomadagent.log` rather than passing on another server's answer.
 
 `list` asks each target where its own agents are, so it needs no local state: `cf` reads the
 account's Workers through the Cloudflare API and keeps the ones whose settings bind the `AGENT`
 Durable Object, `gcp` lists Cloud Run services and keeps the ones whose container uses an agent's
 Firestore database (`<name>-db`, or `agent-<name>`), and `server` reads `agents/<name>/agent.env`
-under `--dir` (default `~/.ownagent`), over SSH with `--host`. A target that cannot be read at all
+under `--dir` (default `~/.nomadagent`), over SSH with `--host`. A target that cannot be read at all
 (no Wrangler login, no `gcloud`, an SSH host that is down) is one `skipped:` line and the other
 targets still answer — unless `--target` named that target, in which case the command fails.
 
@@ -101,42 +101,42 @@ targets still answer — unless `--target` named that target, in which case the 
 
 ```bash
 # Cloudflare — starts on the free tier, no card required (Workers AI models)
-ownagent create mybot --target cf
+nomadagent create mybot --target cf
 
 # GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
-ownagent create mybot --target gcp --project my-project --region us-central1
+nomadagent create mybot --target gcp --project my-project --region us-central1
 #   without a Gemini key it issues one in the same project and injects it
 
 # Your server — this machine, or a remote host over SSH
-ownagent create mybot --target server --gemini-key "$GEMINI_API_KEY"
-ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
+nomadagent create mybot --target server --gemini-key "$GEMINI_API_KEY"
+nomadagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
 
 # Move it, memory and all — the source target supplies the address and token
-ownagent move mybot --from cf --to gcp
-#   fully interactive (asks the name, then the two targets): ownagent move
+nomadagent move mybot --from cf --to gcp
+#   fully interactive (asks the name, then the two targets): nomadagent move
 #   the agent's files are not where its target expects them? point at them:
-#   ownagent move mybot --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/ownagent
+#   nomadagent move mybot --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/nomadagent
 
 # New code, same memory
-ownagent upgrade mybot --target cf
+nomadagent upgrade mybot --target cf
 
 # Extensions: see what it bundles, add one, take one out (each re-bundles and redeploys)
-ownagent ext list mybot --target cf
+nomadagent ext list mybot --target cf
 #   hello   on   ./hello-ext.mjs   tools: hello_tool
 #   wiki    on   https://mcp.example/mcp
 # Package extensions are code, so they are chosen at deploy time; the deployment
 # records them as PACKAGE_EXTENSIONS, and `upgrade` keeps that list unless told otherwise.
-ownagent create mybot --target cf --ext @scope/ext --ext ./my-ext.ts
-ownagent ext install mybot ./another-ext.ts
-ownagent ext remove mybot another-ext
+nomadagent create mybot --target cf --ext @scope/ext --ext ./my-ext.ts
+nomadagent ext install mybot ./another-ext.ts
+nomadagent ext remove mybot another-ext
 
 # What is out there now — every target, or one of them
-ownagent list
-ownagent list --target gcp --project my-project
-ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
+nomadagent list
+nomadagent list --target gcp --project my-project
+nomadagent list --target server --host ubuntu@10.0.0.5 --dir /srv/nomadagent
 
 # Gone, with its data (gcp: the agent-<name> database goes with the service)
-ownagent delete mybot --target gcp
+nomadagent delete mybot --target gcp
 ```
 
 ### Options
@@ -170,7 +170,7 @@ The agent reads its settings from the environment; `create` writes them for you
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
 | `DEFAULT_MODEL` | Model a new session starts on |
-| `PACKAGE_EXTENSIONS` | The `--ext` list this deployment was built with, as JSON — written by `create`/`upgrade`, read back so an upgrade keeps it and `ownagent ext` can change it |
+| `PACKAGE_EXTENSIONS` | The `--ext` list this deployment was built with, as JSON — written by `create`/`upgrade`, read back so an upgrade keeps it and `nomadagent ext` can change it |
 | `PORT` | Listen port (default `8787`) |
 | `HOST` | Listen host (default `127.0.0.1`) |
 
@@ -205,11 +205,11 @@ both, each with a switch.
 
 | Kind | Where it comes from | What the UI does |
 |---|---|---|
-| **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
-| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
+| **Built-in** | Ships with `nomadagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
+| **Package** | A `pi-durable` `Extension` bundled into the deployment: `nomadagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
 | **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete |
 
-The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
+The built-ins are code `nomadagent` already carries, so nothing is installed for them; each switch
 keeps its choice the same way a package extension's does. `coding-tools` reaches the files and the
 shell of the machine the agent runs on (a Node server, Cloud Run) through pi-durable's
 `ExecutionEnv`. `codemode` runs model-written JavaScript that calls the agent's tools in a QuickJS
@@ -227,17 +227,17 @@ environment, or `agent.env` — and read back from there:
 
 | Command | What it does |
 |---|---|
-| `ownagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
-| `ownagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
-| `ownagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
-| `ownagent upgrade mybot` | Keeps the recorded list as it is |
-| `ownagent upgrade mybot --ext ./other.ts` | Replaces the list with what `--ext` names |
-| `ownagent upgrade mybot --no-ext` | Drops every package extension |
+| `nomadagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
+| `nomadagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
+| `nomadagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
+| `nomadagent upgrade mybot` | Keeps the recorded list as it is |
+| `nomadagent upgrade mybot --ext ./other.ts` | Replaces the list with what `--ext` names |
+| `nomadagent upgrade mybot --no-ext` | Drops every package extension |
 
 `ext` asks which target when `--target` is left out, like `create`, and `--dry-run` plans without
-deploying. `ownagent move` carries the list: the destination is built with the same extensions as
+deploying. `nomadagent move` carries the list: the destination is built with the same extensions as
 the source (or with `--ext` / `--no-ext` when you say so). A local path (`./my-ext.ts`) is read on
-the machine that runs `ownagent`, from the directory it is run in; an npm package name is resolved
+the machine that runs `nomadagent`, from the directory it is run in; an npm package name is resolved
 from `node_modules` there.
 
 Each switch lives in the agent's database — the Durable Object's SQLite, the server's SQLite file,
@@ -245,7 +245,7 @@ or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it wh
 
 ### Settings and routes
 
-An `ownagent` extension is a `pi-durable` `Extension` with two optional additions; one that has
+A `nomadagent` extension is a `pi-durable` `Extension` with two optional additions; one that has
 neither is a plain `pi-durable` extension and works as before:
 
 ```ts
@@ -311,7 +311,7 @@ destination's URL and `AUTH_TOKEN` and the `delete` command for it when that hap
 |---|---|---|---|
 | `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite (`pi_*` tables) | Goes with the Worker |
 | `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service and its `agent-<name>` database, in one go |
-| `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
+| `server` | Node process at `~/.nomadagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
 
 One database per agent, in every target, and each layer's part of it is named for its owner:
 `pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
@@ -376,16 +376,16 @@ src/
 - On `cf`, the agent's settings (including `AUTH_TOKEN`) are Worker **vars**, not secrets: that is
   what lets `upgrade` keep them and `move` read them. They are not public — a Worker's vars are only
   visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
-  that account's access like the token itself. A Worker from an older `ownagent` keeps its secret
-  until you run `ownagent upgrade <name> --target cf --generate-token`.
+  that account's access like the token itself. A Worker from an earlier version keeps its secret
+  until you run `nomadagent upgrade <name> --target cf --generate-token`.
 - A `/_export` snapshot contains every conversation, the **header values of your MCP servers**
-  (which may be credentials), and the extension switches. It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
+  (which may be credentials), and the extension switches. It sits behind `AUTH_TOKEN` and `nomadagent move` passes it in memory,
   but a snapshot you saved to disk must be treated like a secret.
 - Storage names changed once, in both layouts: a `server` agent kept pi's data in a second file
   (`data/pi.sqlite`), and a `gcp` agent's database was `<name>-db`; now there is one file
   (`data/agent.sqlite`) and one database (`agent-<name>`). An agent made by an older version is not
   migrated automatically — before upgrading it, take its state (`GET /_export`) and put it back into
-  the new one (`POST /_import`); the snapshots are the same format (`ownagent move` carries them
+  the new one (`POST /_import`); the snapshots are the same format (`nomadagent move` carries them
   between two agents). The old file or database is left where it is: it is simply no longer read.
 
 ## License

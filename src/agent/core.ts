@@ -31,7 +31,7 @@ import {
 	type BuiltinExtension,
 	type ExtensionRunResult,
 	type ExtensionStore,
-	type OwnExtension,
+	type NomadExtension,
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
@@ -112,13 +112,13 @@ export interface AgentOptions {
 	/** The agent's instructions; `""` keeps pi's own prompt. */
 	systemPrompt: string;
 	/**
-	 * The extensions this build switches: the ones it bundles (`ownagent create
+	 * The extensions this build switches: the ones it bundles (`nomadagent create
 	 * --ext`), the built-ins its runtime carries, the registry their tools are
 	 * installed into, and the store that keeps each one's switch and settings.
 	 * Left out, the agent carries none.
 	 */
 	extensions?: {
-		readonly bundled: readonly OwnExtension[];
+		readonly bundled: readonly NomadExtension[];
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
 		readonly registry: Registry;

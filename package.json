@@ -1,11 +1,11 @@
 {
-	"name": "ownagent",
+	"name": "nomadagent",
 	"version": "0.1.0",
 	"description": "An AI agent that runs on your cloud or your own server — and stays yours.",
 	"license": "MIT",
 	"type": "module",
 	"bin": {
-		"ownagent": "dist/cli.mjs"
+		"nomadagent": "dist/cli.mjs"
 	},
 	"files": [
 		"dist",
