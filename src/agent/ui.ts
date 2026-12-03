@@ -402,7 +402,6 @@ details[open]>summary{margin-bottom:8px}
    </form>
    <div id="ext-list" class="mcp-list"></div>
    <p id="ext-msg" class="status"></p>
-   <p id="ext-tools" class="mcp-hint"></p>
    <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here. Authentication is stored with the server and sent as request headers when the agent connects.</p>
   </div>
  </div>
@@ -436,7 +435,7 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extHeaderRows=document.getElementById("ext-header-rows"),
     extAddHeaderButton=document.getElementById("ext-add-header"),
     extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
-    extMessage=document.getElementById("ext-msg"),extTools=document.getElementById("ext-tools");
+    extMessage=document.getElementById("ext-msg");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},controller=null,stick=true;
 var TICK=String.fromCharCode(96);
 var wide=window.matchMedia("(min-width: 768px)");
@@ -1218,7 +1217,6 @@ function renderExtensions(data){
     item.appendChild(foot);
     extBox.appendChild(item);
   });
-  extTools.textContent="Tools: "+(((data&&data.tools)||[]).join(", ")||"none");
 }
 function loadExtensions(){
   extMsg("",false);

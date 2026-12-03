@@ -459,7 +459,8 @@ try {
 {
 	const html = page("mybot");
 	check("상단 버튼이 Extensions 다", html.includes('id="ext-open"') && html.includes(">Extensions<"), "");
-	check("서랍이 한 목록과 MCP 추가 폼을 갖는다", ["ext-sheet", "ext-list", "ext-form", "ext-name", "ext-url", "ext-msg", "ext-tools"].every((id) => html.includes(`id="${id}"`)), "");
+	check("서랍이 한 목록과 MCP 추가 폼을 갖는다", ["ext-sheet", "ext-list", "ext-form", "ext-name", "ext-url", "ext-msg"].every((id) => html.includes(`id="${id}"`)), "");
+	check("도구 요약 줄은 모달 아래에 없다", !html.includes('id="ext-tools"') && !html.includes("Tools: "), "");
 	check("옛 MCP 서랍의 id 가 남지 않는다", !html.includes('id="mcp-open"') && !html.includes('id="mcp-list"') && !html.includes('id="mcp-form"'), "");
 	check("MCP 추가 버튼 문구가 그대로 있다", html.includes("Add MCP server") && html.includes("Package extensions are bundled"), "");
 
@@ -599,7 +600,7 @@ try {
 		check("패키지 줄에는 주소·상태·재연결이 없다", packaged.children.length === 2 && footOf(packaged).children.length === 1, String(packaged.children.length));
 		check("MCP 줄에는 상태·주소와 재연결·삭제가 있다", top(server).children.length === 4 && footOf(server).children.length === 2 && footOf(server).children[1].children.length === 2, String(footOf(server).children.length));
 		check("MCP 줄이 주소를 보여 준다", server.children[1].textContent.includes("https://mcp.example/mcp"), "");
-		check("전체 도구 목록을 아래에 적는다", byId.get("ext-tools").textContent === "Tools: hello_tool, mcp__srv_1__search", byId.get("ext-tools").textContent);
+		check("도구는 각 줄의 접히는 칩에만 있다", footOf(packaged).children[0].className === "mcp-tools" && footOf(server).children[0].className === "mcp-tools", String(footOf(server).children[0].className));
 
 		// The switch under a package row posts to its own route.
 		const selected = [];
