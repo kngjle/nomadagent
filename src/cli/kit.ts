@@ -131,6 +131,16 @@ export function capture(
 const STAGES = new Set<string>();
 
 /**
+ * A temporary directory this run removes however it ends. `stage` builds its
+ * deploy folders in one; `--ext` writes its generated entry and bundle in one.
+ */
+export function temporaryDir(prefix = "ownagent-"): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	STAGES.add(dir);
+	return dir;
+}
+
+/**
  * A throwaway working directory holding only what one deploy uploads. A
  * package installed through `npx` sits inside someone's `node_modules`, so
  * every command that writes (`wrangler` leaves `.wrangler`, `gcloud` reads a
@@ -143,8 +153,7 @@ export function stage(
 	extra: Record<string, string> = {},
 	prefix = "ownagent-"
 ): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
-	STAGES.add(dir);
+	const dir = temporaryDir(prefix);
 	for (const entry of files) {
 		const from = resolve(packageRoot, entry);
 		if (existsSync(from)) cpSync(from, resolve(dir, entry), { recursive: true });
@@ -310,6 +319,20 @@ export function tokenText(
 	return { token: "", generated: false };
 }
 
+/**
+ * `--ext`, repeatable: each value names a pi-durable extension — a package
+ * (`@scope/ext`, `ext`) or a path to a module (`./my-ext.ts`). The values are
+ * kept as given; a target resolves and bundles them.
+ */
+export function extensionSpecs(values: Values): string[] {
+	const given = values.ext;
+	if (given === undefined) return [];
+	return (Array.isArray(given) ? given : [given]).map((value) => {
+		if (typeof value !== "string" || value.trim() === "") fail("--ext needs a package or a path.");
+		return value.trim();
+	});
+}
+
 /** `--model`, checked against what the target can run. */
 export function modelText(
 	values: Values,
@@ -407,6 +430,30 @@ export interface TargetList {
 	skipped?: string;
 }
 
+/**
+ * The package extensions a deployment was built with, as its target records
+ * them — the `--ext` specifiers, so an upgrade with no `--ext` keeps them and
+ * `ownagent ext` can show, add to and take from the list.
+ */
+export interface StoredExtensions {
+	/** The specifiers in bundle order; `[]` when the deployment records none. */
+	specs: readonly string[];
+	/** Where the record was read, for the plan line ("the Worker's vars"). */
+	from: string;
+	/** Why it could not be read: `specs` is then empty because it is unknown, not because there are none. */
+	error?: string;
+}
+
+/** An agent reached for its live state (`ext list`): where it answers, and why it could not be read. */
+export interface AgentReach {
+	/** Where it answers, or `""` when even that is unknown. */
+	url: string;
+	/** The `AUTH_TOKEN` it runs behind, or `""`. */
+	token: string;
+	/** Why the live state cannot be asked for; the caller prints it and goes on with the record. */
+	error?: string;
+}
+
 /** What a `move` still needs from the target an agent already runs on. */
 export interface SourceLookup {
 	/** The agent's `AUTH_TOKEN` was left out and is to be found. */
@@ -464,6 +511,20 @@ export interface Target {
 	 * find it stops and says what to check.
 	 */
 	locate(ctx: TargetContext, want: SourceLookup): Promise<SourceFound>;
+	/**
+	 * The `--ext` specifiers this target's deployment records, read back from
+	 * the platform itself (`wrangler` vars, Cloud Run's environment, the
+	 * server's `agent.env`). This is what lets `upgrade` with no `--ext` keep
+	 * them and `ownagent ext` change the list without naming it. A target that
+	 * cannot read it says why in `error` instead of stopping the command.
+	 */
+	installedExtensions?(ctx: TargetContext): Promise<StoredExtensions>;
+	/**
+	 * Where an agent on this target answers and the token that opens it, for
+	 * `ext list`, which asks the running agent for its switches. Never stops
+	 * the command: an agent that cannot be reached says why in `error`.
+	 */
+	reach?(ctx: TargetContext): Promise<AgentReach>;
 }
 
 /**

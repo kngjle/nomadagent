@@ -43,8 +43,11 @@ import {
 	type ConversationWatch,
 	type Cursor,
 	type EntryRecord,
+	type Extension,
 	type Storage
 } from "@earendil-works/pi-durable";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
@@ -56,6 +59,14 @@ import {
 	type SessionSettings,
 	type SessionSummary
 } from "../agent/core.ts";
+import {
+	MemoryExtensionStore,
+	SqlExtensionStore,
+	bundledExtensions,
+	extensionsState,
+	type ExtensionStore
+} from "../agent/extensions.ts";
+import { nodeBuiltins } from "../agent/builtins.node.ts";
 import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
 import { GEMINI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
@@ -67,6 +78,8 @@ import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
  * the agent keeps beside it (the MCP switchboard and the AG-UI threads).
  */
 export interface Runtime extends OwnedState {
+	/** Which bundled package extensions are switched on. */
+	readonly extensions: ExtensionStore;
 	/** What the process closes on shutdown — a file close is I/O, so it may be awaited. */
 	close(): void | Promise<void>;
 }
@@ -81,6 +94,7 @@ export function openMemoryRuntime(): Runtime {
 		storage: new MemoryStorage(),
 		mcp: new MemoryMcpStore(),
 		threads: new MemoryThreads(),
+		extensions: new MemoryExtensionStore(),
 		close: () => undefined
 	};
 }
@@ -114,6 +128,7 @@ export async function openSqliteRuntime(dataDir: string): Promise<Runtime> {
 		storage,
 		mcp: new SqlMcpStore(new NodeSql(db)),
 		threads: new NodeThreads(db),
+		extensions: new SqlExtensionStore(new NodeSql(db)),
 		close: () => storage.close(BACKGROUND_CONTEXT)
 	};
 }
@@ -146,6 +161,8 @@ export interface AgentServerOptions {
 	host: string;
 	/** Where the conversations are, for the start-up log (`Firestore p · db`, a path, `memory`). */
 	storageLabel: string;
+	/** The package extensions this build bundles (`--ext`); none leaves the registry bare. */
+	extensions?: readonly Extension[];
 }
 
 /** A server that is listening: its address, and the one call that stops it. */
@@ -172,7 +189,18 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	const switchable = new Map(options.models.map((entry) => [entry.id, model(entry.id)] as const));
 
 	const registry = createRegistry();
-	const harness = await Harness.open(options.runtime.storage, { models, registry }, BACKGROUND_CONTEXT);
+	const harness = await Harness.open(
+		options.runtime.storage,
+		{
+			models,
+			registry,
+			// The conversation's files and shell, for `coding-tools` (a built-in) and
+			// any `--ext` tool that asks: one environment per working directory, since
+			// every local environment sees the same files anyway.
+			env: (target) => executionEnv(target.cwd)
+		},
+		BACKGROUND_CONTEXT
+	);
 	// Work the last process left — a run cut off by a restart — continues now.
 	harness.resume();
 
@@ -188,8 +216,17 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 		models: options.models,
 		switchable,
 		defaultModel,
-		systemPrompt: options.systemPrompt
+		systemPrompt: options.systemPrompt,
+		extensions: {
+			bundled: options.extensions ?? [],
+			builtins: nodeBuiltins(),
+			store: options.runtime.extensions,
+			registry
+		}
 	});
+	// The bundled extensions are installed, with the switch each one was left on,
+	// before the first request: a restart must not bring their tools back on.
+	await agent.restoreExtensions();
 
 	const api = nodeApi(agent, mcp, options.models, defaultModel.id);
 	const ownership: OwnershipApi = {
@@ -199,7 +236,12 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 				model: defaultModel.id,
 				source: options.storageLabel
 			}),
-		import: (snapshot) => importSnapshot(options.runtime, snapshot)
+		// A moved agent brings its extension switches: apply them before the next request.
+		import: async (snapshot) => {
+			const result = await importSnapshot(options.runtime, snapshot);
+			await agent.restoreExtensions();
+			return result;
+		}
 	};
 	const env = {
 		AUTH_TOKEN: options.authToken,
@@ -246,8 +288,22 @@ export function systemPromptText(): string {
 	return process.env.SYSTEM_PROMPT?.trim() ?? "";
 }
 
-/** `PORT`, checked. */
-export function portFrom(value: string | undefined, fallback: number): number {
+/**
+ * The files and shell a conversation's tools reach, for `coding-tools` and any
+ * `--ext` tool that takes an environment. One per working directory: every
+ * local environment sees the same files, so a chat stays in the process's one.
+ */
+const environments = new Map<string, ExecutionEnv>();
+function executionEnv(cwd?: string): ExecutionEnv {
+	const root = cwd ?? process.cwd();
+	const known = environments.get(root);
+	if (known !== undefined) return known;
+	const env = new NodeExecutionEnv({ cwd: root });
+	environments.set(root, env);
+	return env;
+}
+
+/** `PORT`, checked. */export function portFrom(value: string | undefined, fallback: number): number {
 	const port = Number(value ?? String(fallback));
 	if (!Number.isInteger(port) || port < 1 || port > 65535) {
 		throw new Error(`PORT is not a valid port: ${value ?? ""}`);
@@ -268,11 +324,17 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 
 /** The routes' view of the agent, over one `Agent` in this process. */
 function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultModel: string): AgentApi {
+	const extensions = async () => extensionsState(await agent.extensionState(), await mcp.state());
 	return {
 		modelList: () => ({ default: defaultModel, models }),
 		listThreads: () => agent.listThreads(),
+		extensionsState: extensions,
+		toggleExtension: async (name, enabled) => {
+			await agent.toggleExtension(name, enabled);
+			return extensions();
+		},
 		threadHistory: (id, limit) => agent.threadHistory(id, limit),
-		mcpState: () => Promise.resolve(mcp.state()),
+		mcpState: () => mcp.state(),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),
 		refreshMcp: (id) => mcp.refresh(id),
@@ -666,7 +728,10 @@ async function main(): Promise<void> {
 		port: portFrom(process.env.PORT, 8787),
 		// A laptop server stays on this machine; `HOST=0.0.0.0` opens it to the LAN.
 		host: process.env.HOST?.trim() || "127.0.0.1",
-		storageLabel
+		storageLabel,
+		// `ownagent create --ext` bundles a generated entry that sets these before
+		// this module starts; a build without it carries no package extensions.
+		extensions: bundledExtensions()
 	});
 
 	let closing = false;

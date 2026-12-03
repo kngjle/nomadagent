@@ -13,7 +13,9 @@ import type {
 	AgentChange,
 	ConversationWatch,
 	EntryRecord,
-	ModelRef
+	Extension,
+	ModelRef,
+	Registry
 } from "@earendil-works/pi-durable";
 import {
 	AgUiStream,
@@ -24,6 +26,12 @@ import {
 	type AgentRun,
 	type AgUiEvent
 } from "./agui.ts";
+import {
+	PackageExtensions,
+	type BuiltinExtension,
+	type ExtensionStore,
+	type PackageExtensionInfo
+} from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
 import { SSE_HEADERS, type ThreadHistory, type ThreadInfo } from "./routes.ts";
 
@@ -101,6 +109,18 @@ export interface AgentOptions {
 	defaultModel: Model<Api>;
 	/** The agent's instructions; `""` keeps pi's own prompt. */
 	systemPrompt: string;
+	/**
+	 * The extensions this build switches: the ones it bundles (`ownagent create
+	 * --ext`), the built-ins its runtime carries, the registry their tools are
+	 * installed into, and the store that keeps each one's switch. Left out, the
+	 * agent carries none.
+	 */
+	extensions?: {
+		readonly bundled: readonly Extension[];
+		readonly builtins?: readonly BuiltinExtension[];
+		readonly store: ExtensionStore;
+		readonly registry: Registry;
+	};
 }
 
 /**
@@ -124,9 +144,37 @@ const HISTORY_MAX = 500;
 /** One agent over a runtime's sessions and thread store. */
 export class Agent {
 	private readonly options: AgentOptions;
+	/** The bundled extensions and their switches; `undefined` when this build has none. */
+	private readonly packageExtensions: PackageExtensions | undefined;
 
 	constructor(options: AgentOptions) {
 		this.options = options;
+		this.packageExtensions =
+			options.extensions === undefined ? undefined : new PackageExtensions(options.extensions);
+	}
+
+	/**
+	 * `GET /extensions`, package kind: every bundled extension and whether it is
+	 * on. A runtime pairs this with its MCP servers for the unified list.
+	 */
+	async extensionState(): Promise<PackageExtensionInfo[]> {
+		return this.packageExtensions?.state() ?? [];
+	}
+
+	/** `POST /extensions/:name/toggle`: install or uninstall a bundled extension. */
+	async toggleExtension(name: string, enabled: boolean): Promise<PackageExtensionInfo[]> {
+		if (this.packageExtensions === undefined) {
+			throw new Error(`Unknown package extension ${JSON.stringify(name)}. This build bundles none.`);
+		}
+		return this.packageExtensions.toggle(name, enabled);
+	}
+
+	/**
+	 * Install the bundled extensions before the first request is served. A
+	 * runtime calls this once at start-up; it is idempotent.
+	 */
+	async restoreExtensions(): Promise<void> {
+		await this.packageExtensions?.restore();
 	}
 
 	/** `GET /models`: the models this deployment offers, and its default. */

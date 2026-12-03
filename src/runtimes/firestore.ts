@@ -12,25 +12,25 @@
  * 에이전트끼리 섞이지 않는 것은 컬렉션 접두사가 아니라 데이터베이스 자체로 보장한다.
  *
  * 그 데이터베이스의 루트에서 주인이 둘이다. pi 의 것은 모두 `pi_` 접두사를 달고,
- * 이 에이전트 자신의 것(`mcp`, `threads`, `threadStates`)은 접두사 없이 둔다 —
+ * 이 에이전트 자신의 것(`mcp`, `threads`, `threadStates`, `extensions`)은 접두사 없이 둔다 —
  * SQLite 쪽(`agent.sqlite` 의 `pi_*` 테이블과 `agui_threads`·`mcp_servers`)과 같은
  * 자리다. 그래서 한 데이터베이스 어디를 봐도 그 문서의 주인이 이름으로 드러난다.
  *
  * ## 문서 배치 (데이터베이스 루트 기준)
  *
- *   pi_meta/global                        nextId, nextSeq
- *   pi_ids/{id}                           이 id 가 어떤 레코드인지
- *   pi_conversations/{id}                 대화 레코드
- *   pi_entries/{cid}~{id}                 대화별 엔트리 (id 순 정렬)
- *   pi_entryIds/{id}                      엔트리 → 대화
- *   pi_convHeads/{cid}~{id}               head 표시가 있는 엔트리만
- *   pi_tasks/{id}, pi_submissions/{id}    태스크·제출 레코드
- *   pi_submissionRequests/{cid}~{key}     요청 id → 제출 id
- *   pi_documents/{scope}~{kind}~..~{id}   문서 레코드
- *   pi_documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
- *   pi_documentIds/{id}                   문서 id → 배치 문서 id
- *   mcp/{id}, threads/{id}                MCP 서버, AG-UI 스레드
- *   threadStates/{id}                     스레드 상태
+	 *   pi_meta/global                        nextId, nextSeq
+	 *   pi_ids/{id}                           이 id 가 어떤 레코드인지
+	 *   pi_conversations/{id}                 대화 레코드
+	 *   pi_entries/{cid}~{id}                 대화별 엔트리 (id 순 정렬)
+	 *   pi_entryIds/{id}                      엔트리 → 대화
+	 *   pi_convHeads/{cid}~{id}               head 표시가 있는 엔트리만
+	 *   pi_tasks/{id}, pi_submissions/{id}    태스크·제출 레코드
+	 *   pi_submissionRequests/{cid}~{key}     요청 id → 제출 id
+	 *   pi_documents/{scope}~{kind}~..~{id}   문서 레코드
+	 *   pi_documents/{doc}/revisions/{seq}    문서 리비전 (base·delta)
+	 *   pi_documentIds/{id}                   문서 id → 배치 문서 id
+	 *   mcp/{id}, threads/{id}                MCP 서버, AG-UI 스레드, 패키지 확장 스위치(extensions/{name})
+	 *   threadStates/{id}                     스레드 상태
  *
  * id 는 16자리 0 패딩 문자열로 적는다. Firestore 는 문서 id 로 정렬하므로
  * 패딩이 있으면 사전순이 곧 숫자순이고, 한 대화의 엔트리를 id 범위로 잘라
@@ -78,6 +78,7 @@ import type {
 	TaskRecord
 } from "@earendil-works/pi-durable";
 import type { AgentThreads } from "../agent/core.ts";
+import type { ExtensionRow, ExtensionStore } from "../agent/extensions.ts";
 import type { McpRow, McpStore } from "../agent/mcp.ts";
 
 /* ── 이름 ──────────────────────────────────────────────────────────────── */
@@ -1828,6 +1829,67 @@ export class FirestoreMcpStore implements McpStore {
 			enabled: fields.enabled === true ? 1 : 0,
 			tools: typeof tools === "string" ? tools : "[]",
 			error: typeof error === "string" ? error : null,
+			updated_at: typeof updatedAt === "number" ? updatedAt : 0
+		};
+	}
+}
+
+/** The bundled package extensions' switches, one document per extension. */
+export class FirestoreExtensionStore implements ExtensionStore {
+	private readonly client: FirestoreClient;
+
+	constructor(client: FirestoreClient) {
+		this.client = client;
+	}
+
+	async list(): Promise<ExtensionRow[]> {
+		const rows: ExtensionRow[] = [];
+		let lower: string | undefined;
+		for (;;) {
+			const documents = await this.client.query({
+				collection: "extensions",
+				descending: false,
+				...(lower === undefined ? {} : { lower }),
+				limit: 300
+			});
+			for (const document of documents) {
+				const row = this.rowOf(document);
+				if (row !== undefined) rows.push(row);
+			}
+			const last = documents.at(-1);
+			if (documents.length < 300 || last === undefined) break;
+			lower = `extensions/${last.id}\u007f`;
+		}
+		return rows.sort((left, right) => left.name.localeCompare(right.name));
+	}
+
+	async get(name: string): Promise<ExtensionRow | undefined> {
+		const document = await this.client.get(`extensions/${keyOf(name)}`);
+		return document === undefined ? undefined : this.rowOf(document);
+	}
+
+	async put(row: ExtensionRow): Promise<void> {
+		await this.client.commit([
+			this.client.fieldsOf(`extensions/${keyOf(row.name)}`, {
+				name: row.name,
+				enabled: row.enabled === 1,
+				updatedAt: row.updated_at
+			})
+		]);
+	}
+
+	async delete(name: string): Promise<void> {
+		await this.client.commit([this.client.remove(`extensions/${keyOf(name)}`)]);
+	}
+
+	private rowOf(document: FsDocument): ExtensionRow | undefined {
+		const fields = document.fields;
+		const name = fields.name;
+		if (typeof name !== "string") return undefined;
+		const updatedAt = fields.updatedAt;
+		return {
+			name,
+			enabled: fields.enabled === true ? 1 : 0,
 			updated_at: typeof updatedAt === "number" ? updatedAt : 0
 		};
 	}
