@@ -46,6 +46,8 @@ import {
 	type Extension,
 	type Storage
 } from "@earendil-works/pi-durable";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
@@ -64,6 +66,7 @@ import {
 	extensionsState,
 	type ExtensionStore
 } from "../agent/extensions.ts";
+import { nodeBuiltins } from "../agent/builtins.node.ts";
 import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
 import { GEMINI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
@@ -186,7 +189,18 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	const switchable = new Map(options.models.map((entry) => [entry.id, model(entry.id)] as const));
 
 	const registry = createRegistry();
-	const harness = await Harness.open(options.runtime.storage, { models, registry }, BACKGROUND_CONTEXT);
+	const harness = await Harness.open(
+		options.runtime.storage,
+		{
+			models,
+			registry,
+			// The conversation's files and shell, for `coding-tools` (a built-in) and
+			// any `--ext` tool that asks: one environment per working directory, since
+			// every local environment sees the same files anyway.
+			env: (target) => executionEnv(target.cwd)
+		},
+		BACKGROUND_CONTEXT
+	);
 	// Work the last process left — a run cut off by a restart — continues now.
 	harness.resume();
 
@@ -205,6 +219,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 		systemPrompt: options.systemPrompt,
 		extensions: {
 			bundled: options.extensions ?? [],
+			builtins: nodeBuiltins(),
 			store: options.runtime.extensions,
 			registry
 		}
@@ -296,8 +311,22 @@ export function systemPromptText(): string {
 	return process.env.SYSTEM_PROMPT?.trim() ?? "";
 }
 
-/** `PORT`, checked. */
-export function portFrom(value: string | undefined, fallback: number): number {
+/**
+ * The files and shell a conversation's tools reach, for `coding-tools` and any
+ * `--ext` tool that takes an environment. One per working directory: every
+ * local environment sees the same files, so a chat stays in the process's one.
+ */
+const environments = new Map<string, ExecutionEnv>();
+function executionEnv(cwd?: string): ExecutionEnv {
+	const root = cwd ?? process.cwd();
+	const known = environments.get(root);
+	if (known !== undefined) return known;
+	const env = new NodeExecutionEnv({ cwd: root });
+	environments.set(root, env);
+	return env;
+}
+
+/** `PORT`, checked. */export function portFrom(value: string | undefined, fallback: number): number {
 	const port = Number(value ?? String(fallback));
 	if (!Number.isInteger(port) || port < 1 || port > 65535) {
 		throw new Error(`PORT is not a valid port: ${value ?? ""}`);

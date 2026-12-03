@@ -7,6 +7,9 @@
 //  - move 는 새로 만든 대상의 /health 가 답할 때까지 기다린 뒤에 /_import 하고, 그래도 404/503·연결 실패가 오면
 //    잠깐 재시도한다. 끝내 답하지 않으면 /_import 없이 실패하고, 만든 대상은 지울 수 있게 주소·토큰을 남긴다.
 //  - move 는 --url 을 받지 않는다: 주소는 언제나 원본 타깃이 찾고, --token 은 원본 토큰이다.
+//  - move 는 원본이 기록한 --ext 목록을 대상 create 에 넘겨, 확장도 함께 옮긴다 (--no-ext 면 빈 목록).
+//  - ext list/install/remove: 배포가 PACKAGE_EXTENSIONS 로 남긴 목록을 읽어 보여 주고, install/remove 는
+//    그 기록을 고친 뒤 upgrade 경로로 다시 배포한다. 바랄 게 없으면 배포하지 않고, --dry-run 은 계획만 낸다.
 //  - --dry-run 이면 아무것도 부르지 않는다.
 //  - create 는 같은 이름의 에이전트가 이미 있으면 세 타깃 모두 멈추고 upgrade 를 안내한다
 //    (server 는 기존 agent.env 를 그대로 두고, upgrade 는 그대로 진행해 토큰을 지킨다).
@@ -50,7 +53,6 @@ import {
 	capture,
 	cleanStages,
 	ensureBundle,
-	extensionSpecs,
 	modelText,
 	portOf,
 	promptText,
@@ -121,7 +123,7 @@ function fakeTarget(key, calls, timeline, options = {}) {
 			return { url: `https://${key}.test/${ctx.name}`, token, generated };
 		},
 		async upgrade(ctx) {
-			calls.push({ kind: "upgrade", target: key, name: ctx.name, dryRun: ctx.dryRun });
+			calls.push({ kind: "upgrade", target: key, name: ctx.name, dryRun: ctx.dryRun, values: { ...ctx.values } });
 			timeline?.push(`upgrade:${key}`);
 			return { url: `https://${key}.test/${ctx.name}` };
 		},
@@ -662,7 +664,6 @@ function locateCtx(name, values, answerCapture) {
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
 			ensureBundle,
-			extensionSpecs
 		}
 	};
 }
@@ -977,7 +978,6 @@ function cfCtx(name, values, capture = wranglerTells(), dryRun = false) {
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
 			ensureBundle,
-			extensionSpecs
 		}
 	};
 }
@@ -1094,6 +1094,60 @@ check(
 	JSON.stringify({ calls: legacyUpgradeApi.calls.map((entry) => entry.method), runs: legacyUpgrade.runs.map((entry) => entry.args) })
 );
 
+// upgrade: 기록된 PACKAGE_EXTENSIONS 를 --ext 없이도 지킨다. 기록은 cf 의 vars 에 있다.
+const extCreateRun = cfCtx("stagetest", { ext: "./a.ts", "dry-run": true }, wranglerTells(), true);
+const extCreateLogs = await withLogs(() => realCf.deploy(extCreateRun.ctx));
+const extCreateText = extCreateLogs.join("\n");
+check("cf create 가 --ext 를 묶고 PACKAGE_EXTENSIONS 로 남길 계획을 세운다", extCreateText.includes("./a.ts") && extCreateText.includes("PACKAGE_EXTENSIONS"), extCreateText);
+
+const recordBindings = [
+	...existingBindings,
+	{ name: "PACKAGE_EXTENSIONS", type: "plain_text", text: '[\"pkg-a\",\"./b.mjs\"]' }
+];
+const recordRun = cfCtx("stagetest", { "dry-run": true }, wranglerTells(), true);
+const recordApi = cfApi({ bindings: recordBindings });
+globalThis.fetch = recordApi.fetch;
+const recordLogs = await withLogs(() => realCf.upgrade(recordRun.ctx));
+globalThis.fetch = realFetchForCf;
+const recordText = recordLogs.join("\n");
+check("cf upgrade 는 기록된 확장 목록을 계획에 넣는다", recordText.includes("pkg-a") && recordText.includes("./b.mjs"), recordText);
+check("cf upgrade 가 그 목록이 기록에서 왔다고 말한다", recordText.includes("kept from the Worker's PACKAGE_EXTENSIONS var"), recordText);
+
+const clearRun = cfCtx("stagetest", { "no-ext": true }, wranglerTells());
+const clearApi = cfApi({ bindings: recordBindings });
+globalThis.fetch = clearApi.fetch;
+await withLogs(() => realCf.upgrade(clearRun.ctx));
+globalThis.fetch = realFetchForCf;
+const clearDeploy = clearRun.runs.find((entry) => entry.args.includes("deploy"));
+const clearVars = clearDeploy === undefined ? { PACKAGE_EXTENSIONS: "set" } : configOf(clearDeploy).vars ?? {};
+check(
+	"cf upgrade --no-ext 는 PACKAGE_EXTENSIONS 만 지우고 나머지 vars 는 지킨다",
+	clearVars.PACKAGE_EXTENSIONS === undefined && clearVars.AUTH_TOKEN === "kept-token" && clearVars.SYSTEM_PROMPT === "be kind",
+	JSON.stringify(clearVars)
+);
+
+// The record is what `ownagent ext` reads.
+const recordRead = cfCtx("stagetest", {}, wranglerTells());
+const recordReadApi = cfApi({ bindings: recordBindings, subdomain: "gjc" });
+globalThis.fetch = recordReadApi.fetch;
+const recorded = await realCf.installedExtensions(recordRead.ctx);
+const reached = await realCf.reach(recordRead.ctx);
+globalThis.fetch = realFetchForCf;
+check("cf 가 Worker vars 의 PACKAGE_EXTENSIONS 를 읽는다", recorded.specs.join(",") === "pkg-a,./b.mjs" && recorded.error === undefined, JSON.stringify(recorded));
+check("cf reach 가 주소와 AUTH_TOKEN 을 준다", reached.url === "https://stagetest.gjc.workers.dev" && reached.token === "kept-token", JSON.stringify(reached));
+
+const emptyRecord = cfCtx("stagetest", {}, wranglerTells());
+globalThis.fetch = cfApi({ bindings: existingBindings }).fetch;
+const noRecord = await realCf.installedExtensions(emptyRecord.ctx);
+globalThis.fetch = realFetchForCf;
+check("기록이 없는 예전 Worker 는 오류가 아니라 빈 목록이다", noRecord.specs.length === 0 && noRecord.error === undefined, JSON.stringify(noRecord));
+
+const missingRecord = cfCtx("nobot", {}, wranglerTells());
+globalThis.fetch = cfApi({ bindings: null }).fetch;
+const notFoundRecord = await realCf.installedExtensions(missingRecord.ctx);
+globalThis.fetch = realFetchForCf;
+check("없는 Worker 는 이유를 말한다", typeof notFoundRecord.error === "string" && notFoundRecord.error.includes("nobot"), JSON.stringify(notFoundRecord));
+
 // upgrade: 예전 secret Worker + --generate-token → secret 을 먼저 지우고 vars 로 옮긴다.
 const switchRun = cfCtx("stagetest", { "generate-token": true }, wranglerTells());
 const switchApi = cfApi({ bindings: [{ name: "AUTH_TOKEN", type: "secret_text" }] });
@@ -1168,7 +1222,6 @@ function recordingCtx(name, values, answerCapture) {
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
 			ensureBundle,
-			extensionSpecs
 		}
 	};
 }
@@ -1280,7 +1333,6 @@ function upgradeCtx(name, values) {
 		modelText,
 		portOf,
 		textOf,
-		extensionSpecs,
 		stage,
 		ensureBundle
 	};
@@ -2422,7 +2474,6 @@ function gcloudCtx(answerCapture, options = {}) {
 			textOf: (given, key) => (typeof given[key] === "string" ? given[key] : ""),
 			stage,
 			ensureBundle,
-			extensionSpecs
 		}
 	};
 }
@@ -2679,6 +2730,240 @@ await withAnswers([], () =>
 check("projects list 의 경고 줄을 프로젝트 ID 로 읽지 않는다", noisyChosen === "my-project", String(noisyChosen));
 
 for (const dir of [sdkHome, freshHome]) rmSync(dir, { recursive: true, force: true });
+
+// ── ext: 목록 보기·추가·빼기, 그리고 upgrade 의 목록 유지 ───────────────
+// 배포는 자기가 묶은 --ext 목록을 PACKAGE_EXTENSIONS 로 남기고, 적힌 목록을 읽어
+// --ext 없이 도는 upgrade 가 그것을 지킨다. ext install/remove 는 그 기록을 고친 뒤
+// upgrade 경로로 다시 묶어 배포하며, 바랄 게 없으면 아무것도 배포하지 않는다.
+const extCalls = [];
+const extRecord = ["./hello-ext.mjs", "pkg-b"];
+const extLive = {
+	extensions: [
+		{ kind: "package", name: "hello", enabled: true, tools: ["hello_tool"], specifier: "./hello-ext.mjs" },
+		{ kind: "package", name: "bee", enabled: false, tools: [], specifier: "pkg-b" },
+		{ kind: "mcp", name: "wiki", url: "https://mcp.example/mcp", enabled: true, status: "on", tools: ["wiki_tool"] }
+	]
+};
+const extTarget = fakeTarget("cf", extCalls, null);
+extTarget.installedExtensions = async () => ({ specs: [...extRecord], from: "the Worker's vars (PACKAGE_EXTENSIONS)" });
+extTarget.reach = async () => ({ url: "https://cf.test/live", token: "live-token" });
+
+const extFetch = globalThis.fetch;
+let extAskedToken = null;
+globalThis.fetch = async (url, init) => {
+	if (String(url) === "https://cf.test/live/extensions") {
+		extAskedToken = new Headers(init?.headers).get("Authorization");
+		return { ok: true, status: 200, json: async () => extLive };
+	}
+	return { ok: false, status: 404, json: async () => ({}) };
+};
+try {
+	const listed = await withLogs(() => runCli(["ext", "list", "mybot", "--target", "cf"], { targets: [extTarget] }));
+	const listedText = listed.join("\n");
+	check("ext list 가 기록된 목록과 출처를 보여 준다", listedText.includes("PACKAGE_EXTENSIONS") && listedText.includes("2 recorded"), listedText);
+	check("ext list 가 패키지 확장의 스위치·도구·specifier 를 보여 준다", listedText.includes("hello") && listedText.includes("./hello-ext.mjs") && listedText.includes("tools: hello_tool"), listedText);
+	check("ext list 가 MCP 서버도 함께 보여 준다", listedText.includes("wiki") && listedText.includes("https://mcp.example/mcp"), listedText);
+	check("ext list 가 타깃이 읽은 토큰으로 에이전트에 묻는다", extAskedToken === "Bearer live-token", String(extAskedToken));
+
+	// install: the recorded list plus the new spec, then a redeploy through upgrade.
+	extCalls.length = 0;
+	const installedLogs = await withLogs(() => runCli(["ext", "install", "mybot", "./new-ext.ts", "--target", "cf"], { targets: [extTarget] }));
+	const installCall = extCalls.find((entry) => entry.kind === "upgrade");
+	check("ext install 이 upgrade 로 재배포한다", installCall !== undefined, JSON.stringify(extCalls));
+	check(
+		"ext install 이 기존 목록에 새 확장을 더한다 (지우지 않는다)",
+		JSON.stringify(installCall?.values.ext) === JSON.stringify(["./hello-ext.mjs", "pkg-b", "./new-ext.ts"]),
+		JSON.stringify(installCall?.values.ext)
+	);
+	check("ext install 이 바뀐 목록을 보여 준다", installedLogs.join("\n").includes("./new-ext.ts"), installedLogs.join("\n"));
+
+	// The same install again changes nothing, so nothing is deployed.
+	extCalls.length = 0;
+	const duplicateLogs = await withLogs(() => runCli(["ext", "install", "mybot", "pkg-b", "--target", "cf"], { targets: [extTarget] }));
+	check("이미 있는 확장만 주면 배포하지 않는다", extCalls.length === 0 && duplicateLogs.join("\n").includes("Nothing to change"), JSON.stringify(extCalls));
+
+	// remove by package name.
+	extCalls.length = 0;
+	await withLogs(() => runCli(["ext", "remove", "mybot", "pkg-b", "--target", "cf"], { targets: [extTarget] }));
+	const removeCall = extCalls.find((entry) => entry.kind === "upgrade");
+	check(
+		"ext remove 가 패키지명으로 빼고 나머지는 지킨다",
+		JSON.stringify(removeCall?.values.ext) === JSON.stringify(["./hello-ext.mjs"]),
+		JSON.stringify(removeCall?.values.ext)
+	);
+
+	// remove by the extension name the agent reports (hello -> ./hello-ext.mjs).
+	extCalls.length = 0;
+	await withLogs(() => runCli(["ext", "remove", "mybot", "hello", "--target", "cf"], { targets: [extTarget] }));
+	const byName = extCalls.find((entry) => entry.kind === "upgrade");
+	check("ext remove 가 확장 이름으로도 찾아 뺔다", JSON.stringify(byName?.values.ext) === JSON.stringify(["pkg-b"]), JSON.stringify(byName?.values.ext));
+
+	// nothing matches: say so, deploy nothing.
+	extCalls.length = 0;
+	const missingLogs = await withLogs(() => runCli(["ext", "remove", "mybot", "nope", "--target", "cf"], { targets: [extTarget] }));
+	check("설치되지 않은 이름은 배포하지 않고 알려 준다", extCalls.length === 0 && missingLogs.join("\n").includes("not installed"), JSON.stringify(extCalls));
+
+	// --dry-run plans only.
+	extCalls.length = 0;
+	await withLogs(() => runCli(["ext", "install", "mybot", "./x-ext.ts", "--target", "cf", "--dry-run"], { targets: [extTarget] }));
+	const dryCall = extCalls.find((entry) => entry.kind === "upgrade");
+	check("ext install --dry-run 은 계획만 넘긴다", dryCall?.dryRun === true, JSON.stringify(extCalls));
+
+	// The record cannot be read: stop, because a new list built without it drops what is there.
+	const blindTarget = fakeTarget("gcp", extCalls, null);
+	blindTarget.installedExtensions = async () => ({ specs: [], from: "the service's environment", error: "gcloud could not read the service" });
+	let blindExit = null;
+	const realExit = process.exit;
+	process.exit = (code) => {
+		blindExit = code ?? 0;
+		throw new Error("__exit__");
+	};
+	let blindLogs = [];
+	try {
+		blindLogs = await withLogs(() => runCli(["ext", "install", "mybot", "pkg", "--target", "gcp"], { targets: [blindTarget] }));
+	} catch (error) {
+		if (!(error instanceof Error) || error.message !== "__exit__") throw error;
+	} finally {
+		process.exit = realExit;
+	}
+	check("기록을 읽을 수 없으면 배포하지 않고 멈춘다", blindExit === 1, String(blindExit));
+} finally {
+	globalThis.fetch = extFetch;
+}
+
+// move carries the source's extension list to the destination's create.
+{
+	const carryCalls = [];
+	const carryOrigin = sourceTarget("cf", carryCalls);
+	carryOrigin.installedExtensions = async () => ({ specs: ["./hello-ext.mjs"], from: "the Worker's vars (PACKAGE_EXTENSIONS)" });
+	const carryDestination = fakeTarget("gcp", carryCalls, null);
+	await withLogs(() =>
+		runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "src-token", "--yes"], {
+			targets: [carryOrigin, carryDestination],
+			move: moveTransport
+		})
+	);
+	const carriedDeploy = carryCalls.find((entry) => entry.kind === "deploy" && entry.target === "gcp");
+	check(
+		"move 가 원본의 확장 목록을 대상 create 에 넘긴다",
+		JSON.stringify(carriedDeploy?.values.ext) === JSON.stringify(["./hello-ext.mjs"]),
+		JSON.stringify(carriedDeploy?.values.ext)
+	);
+
+	const noExtCalls = [];
+	const noExtOrigin = sourceTarget("cf", noExtCalls);
+	noExtOrigin.installedExtensions = async () => ({ specs: ["./hello-ext.mjs"], from: "x" });
+	await withLogs(() =>
+		runCli(["move", "mybot", "--from", "cf", "--to", "gcp", "--token", "t", "--no-ext", "--yes"], {
+			targets: [noExtOrigin, fakeTarget("gcp", noExtCalls, null)],
+			move: moveTransport
+		})
+	);
+	const noExtDeploy = noExtCalls.find((entry) => entry.kind === "deploy");
+	const noExtValues = noExtDeploy?.values ?? {};
+	check("move --no-ext 는 확장 없이 옮긴다", noExtValues.ext === undefined && noExtValues["no-ext"] === true, JSON.stringify(noExtValues));
+}
+
+// ── server: PACKAGE_EXTENSIONS 를 읽어 upgrade 가 목록을 지킨다 ──────────
+{
+	const extRoot = mkdtempSync(join(tmpdir(), "ownagent-ext-record-"));
+	const extAgent = join(extRoot, "agents", "extbot");
+	mkdirSync(extAgent, { recursive: true });
+	const extEnvPath = join(extAgent, "agent.env");
+	writeFileSync(
+		extEnvPath,
+		[
+			"STORAGE=sqlite",
+			"PORT=9125",
+			"AGENT_NAME=extbot",
+			"DEFAULT_MODEL=gemini-2.5-flash",
+			"GEMINI_API_KEY='k'",
+			"AUTH_TOKEN='t-1234'",
+			`PACKAGE_EXTENSIONS='["./hello-ext.mjs","pkg-b"]'`
+		].join("\n") + "\n"
+	);
+
+	const read = await realServer.installedExtensions(upgradeCtx("extbot", { dir: extRoot }));
+	check("server 가 agent.env 의 PACKAGE_EXTENSIONS 를 읽는다", read.specs.join(",") === "./hello-ext.mjs,pkg-b", JSON.stringify(read));
+
+	const planLogs = await withLogs(() => realServer.upgrade(upgradeCtx("extbot", { dir: extRoot, "dry-run": true })));
+	const plan = planLogs.join("\n");
+	check("server upgrade 는 --ext 없이도 기록된 목록을 계획에 넣는다", plan.includes("./hello-ext.mjs") && plan.includes("pkg-b"), plan);
+	check("그 계획이 기록에서 왔다고 말한다", plan.includes("kept from PACKAGE_EXTENSIONS"), plan);
+
+	const cleared = await withLogs(() => realServer.upgrade(upgradeCtx("extbot", { dir: extRoot, "dry-run": true, "no-ext": true })));
+	const clearedText = cleared.join("\n");
+	check("server upgrade --no-ext 는 목록을 비운다", clearedText.includes("--no-ext") && !clearedText.includes("./hello-ext.mjs"), clearedText);
+
+	const given = await withLogs(() => realServer.upgrade(upgradeCtx("extbot", { dir: extRoot, "dry-run": true, ext: "only-pkg" })));
+	const givenText = given.join("\n");
+	check("server upgrade --ext 는 그 목록으로 바꾼다", givenText.includes("only-pkg") && !givenText.includes("pkg-b"), givenText);
+	rmSync(extRoot, { recursive: true, force: true });
+}
+
+// ── gcp: PACKAGE_EXTENSIONS 를 환경에 남기고, upgrade 가 그것을 읽는다 ──
+{
+	const gcpEnv = '["pkg-a","./b.mjs"]';
+	const serviceJson = JSON.stringify({
+		status: { url: "https://newbot-abc.a.run.app" },
+		spec: {
+			template: {
+				spec: {
+					containers: [
+						{
+							env: [
+								{ name: "AUTH_TOKEN", value: "gcp-token" },
+								{ name: "PACKAGE_EXTENSIONS", value: gcpEnv }
+							]
+						}
+					]
+				}
+			}
+		}
+	});
+	const answer = (_command, args) => {
+		if (args.includes("--version")) return { code: 0, output: "Google Cloud SDK 500.0.0" };
+		if (args[0] === "auth" && args[1] === "list") return { code: 0, output: "me@example.com\n" };
+		if (args[0] === "run" && args[2] === "describe") {
+			return args.some((arg) => arg.startsWith("--format=json"))
+				? { code: 0, output: serviceJson }
+				: { code: 0, output: "https://newbot-abc.a.run.app\n" };
+		}
+		return { code: 0, output: "" };
+	};
+
+	const created = recordingCtx("newbot", { project: "my-project", ext: "./a.ts" }, answer);
+	created.ctx.dryRun = true;
+	const createLogs = await withLogs(() => realGcp.deploy(created.ctx));
+	const createText = createLogs.join("\n");
+	check("gcp create 가 --ext 목록을 환경 파일에 남긴다", createText.includes("PACKAGE_EXTENSIONS") && createText.includes("./a.ts"), createText);
+
+	const upgraded = recordingCtx("newbot", { project: "my-project" }, answer);
+	upgraded.ctx.dryRun = true;
+	const upgradeLogs = await withLogs(() => realGcp.upgrade(upgraded.ctx));
+	const upgradeText = upgradeLogs.join("\n");
+	check("gcp upgrade 는 서비스 환경의 기록을 읽어 목록을 지킨다", upgradeText.includes("pkg-a") && upgradeText.includes("./b.mjs"), upgradeText);
+	check(
+		"gcp upgrade 계획이 확장 목록만 update-env-vars 로 바꾼다고 적는다",
+		upgradeText.includes("--update-env-vars=^;^PACKAGE_EXTENSIONS=") && upgradeText.includes("(the only environment value this run changes)"),
+		upgradeText
+	);
+
+	// A real upgrade with --no-ext: no bundling, and the list is removed from the service environment.
+	const clearedCtx = recordingCtx("newbot", { project: "my-project", "no-ext": true }, answer);
+	const clearedFetch = globalThis.fetch;
+	globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+	try {
+		const clearedLogs = await withLogs(() => realGcp.upgrade(clearedCtx.ctx));
+		const deployRun = clearedCtx.ran.find((entry) => entry.args[0] === "run" && entry.args[1] === "deploy");
+		const deployArgs = deployRun?.args ?? [];
+		check("gcp upgrade --no-ext 는 --remove-env-vars 로 목록을 지운다", deployArgs.includes("--remove-env-vars=PACKAGE_EXTENSIONS"), JSON.stringify(deployArgs));
+		check("그래도 환경 파일은 쓰지 않는다 (토큰·키를 건드리지 않는다)", !deployArgs.includes("--env-vars-file"), JSON.stringify(deployArgs));
+		check("gcp upgrade 결과에 주소를 돌려준다", clearedLogs.join("\n").includes("https://newbot-abc.a.run.app"), clearedLogs.join("\n"));
+	} finally {
+		globalThis.fetch = clearedFetch;
+	}
+}
 
 // ── 도움말 ──────────────────────────────────────────────────────────
 const helped = await runCli(["--help"], { targets: [cf] });

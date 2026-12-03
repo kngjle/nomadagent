@@ -120,6 +120,16 @@ ownagent move mybot --from cf --to gcp
 # New code, same memory
 ownagent upgrade mybot --target cf
 
+# Extensions: see what it bundles, add one, take one out (each re-bundles and redeploys)
+ownagent ext list mybot --target cf
+#   hello   on   ./hello-ext.mjs   tools: hello_tool
+#   wiki    on   https://mcp.example/mcp
+# Package extensions are code, so they are chosen at deploy time; the deployment
+# records them as PACKAGE_EXTENSIONS, and `upgrade` keeps that list unless told otherwise.
+ownagent create mybot --target cf --ext @scope/ext --ext ./my-ext.ts
+ownagent ext install mybot ./another-ext.ts
+ownagent ext remove mybot another-ext
+
 # What is out there now — every target, or one of them
 ownagent list
 ownagent list --target gcp --project my-project
@@ -134,7 +144,9 @@ ownagent delete mybot --target gcp
 ```
 --target cf|gcp|server   Where it runs (asked with descriptions when omitted)
 --model <id>             Default model for this agent (DEFAULT_MODEL)
---ext <pkg|path>         Bundle a pi-durable extension into the agent (repeatable; create, upgrade)
+--ext <pkg|path>         Bundle a pi-durable extension into the agent (repeatable; create, upgrade, ext, move)
+                          create records the list; upgrade keeps it when --ext is omitted; --ext replaces it
+--no-ext                  Bundle none: upgrade drops the recorded list, create starts without one
 --prompt <text>          System prompt (--prompt-file <path> reads it from a file)
 --token <secret>         Use this as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)
 --gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
@@ -158,6 +170,7 @@ The agent reads its settings from the environment; `create` writes them for you
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
 | `DEFAULT_MODEL` | Model a new session starts on |
+| `PACKAGE_EXTENSIONS` | The `--ext` list this deployment was built with, as JSON — written by `create`/`upgrade`, read back so an upgrade keeps it and `ownagent ext` can change it |
 | `PORT` | Listen port (default `8787`) |
 | `HOST` | Listen host (default `127.0.0.1`) |
 
@@ -176,8 +189,8 @@ Do not do that on a public address.
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
-| `GET /extensions` | Package extensions and MCP servers as one list, with the registry's tool names, and a package's settings (a secret only as "saved", never its value) |
-| `POST /extensions/:name/toggle` | Switch one bundled package extension (`{ enabled }`) |
+| `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names and a package's settings (a secret only as "saved", never its value) |
+| `POST /extensions/:name/toggle` | Switch one extension on or off (`{ enabled }`), built-in or bundled |
 | `POST /extensions/:name/config` | Save settings a package extension asked for (`{ config: { key: value } }`; a key left out keeps its value) |
 | `/ext/<name>/*` | A package extension's own routes — see [Extensions](#extensions) |
 | `GET /mcp` · `POST /mcp` | List remote MCP servers, or add one (`{ name?, url, headers? }`) |
@@ -192,12 +205,40 @@ both, each with a switch.
 
 | Kind | Where it comes from | What the UI does |
 |---|---|---|
+| **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
 | **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
 | **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete |
 
+The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
+keeps its choice the same way a package extension's does. `coding-tools` reaches the files and the
+shell of the machine the agent runs on (a Node server, Cloud Run) through pi-durable's
+`ExecutionEnv`. `codemode` runs model-written JavaScript that calls the agent's tools in a QuickJS
+sandbox; the wasm ships inside `dist/node-server.mjs`, since a deployment has no `node_modules`.
+On Cloudflare Workers neither can run (no file system, and the wasm cannot be compiled there), so
+the Worker carries only `tool-search`.
+
 A module given to `--ext` exports its extension as `default` or as `extension`, and its tools are
 named as it declares them. The bundle is built around the deployment's own runtime, so the target
-still needs no install step; a later `upgrade` without `--ext` removes it again.
+still needs no install step.
+
+Package extensions are **code**, so the list is fixed when the deployment is built. That list is
+recorded beside the agent's settings — `PACKAGE_EXTENSIONS` in `wrangler.jsonc` `vars`, the Cloud Run
+environment, or `agent.env` — and read back from there:
+
+| Command | What it does |
+|---|---|
+| `ownagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
+| `ownagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
+| `ownagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
+| `ownagent upgrade mybot` | Keeps the recorded list as it is |
+| `ownagent upgrade mybot --ext ./other.ts` | Replaces the list with what `--ext` names |
+| `ownagent upgrade mybot --no-ext` | Drops every package extension |
+
+`ext` asks which target when `--target` is left out, like `create`, and `--dry-run` plans without
+deploying. `ownagent move` carries the list: the destination is built with the same extensions as
+the source (or with `--ext` / `--no-ext` when you say so). A local path (`./my-ext.ts`) is read on
+the machine that runs `ownagent`, from the directory it is run in; an npm package name is resolved
+from `node_modules` there.
 
 Each switch lives in the agent's database — the Durable Object's SQLite, the server's SQLite file,
 or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it when the agent moves.
@@ -310,7 +351,9 @@ src/
 │   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /extensions · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
-│   ├── extensions.ts     bundled package extensions, their switches and settings, /ext/<name>
+│   ├── extensions.ts     built-in and bundled package extensions, their switches, settings and /ext/<name>
+│   ├── builtins.node.ts  built-in extensions of a Node runtime (coding-tools · tool-search · codemode)
+│   ├── builtins.worker.ts built-in extensions of a Worker (tool-search)
 │   └── ui.ts             the single-page web chat
 ├── runtimes/             where the agent rides
 │   ├── cf-worker.ts      Cloudflare Worker + Durable Object

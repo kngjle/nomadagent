@@ -1,8 +1,13 @@
 /**
- * The package extensions a build carries: each one is a pi-durable
- * `Extension` bundled into the deployment at build or deploy time
- * (`ownagent create --ext <pkg|path>`, repeatable), and each has a switch the
- * web UI turns on or off while the agent runs.
+ * The extensions a build can switch: each one is a pi-durable `Extension`
+ * bundled into the deployment at build or deploy time
+ * (`ownagent create --ext <pkg|path>`, repeatable), or one of the built-ins
+ * `ownagent` carries itself (`coding-tools`, `tool-search`, `codemode`), and each
+ * has a switch the web UI turns on or off while the agent runs.
+ *
+ * A `--ext` extension starts on the first time a build carries it; a built-in
+ * starts off, because its tools reach files, a shell or a sandbox and that is
+ * the user's call.
  *
  * Where the switch lives is the runtime's business — a Durable Object's SQLite,
  * the Node server's SQLite file, a Firestore collection, or a Map for a
@@ -55,9 +60,7 @@ export interface ExtensionRunResult {
 	readonly model?: string;
 }
 
-/**
- * What an extension's `fetch` gets for one request under `/ext/<name>`.
- */
+/** What an extension's `fetch` gets for one request under `/ext/<name>`. */
 export interface ExtensionHttpContext {
 	/** This extension's saved settings, secrets included. */
 	readonly config: Readonly<Record<string, string>>;
@@ -103,6 +106,41 @@ export interface PackageExtensionInfo {
 	readonly config: Readonly<Record<string, string>>;
 	/** The secret settings that hold a value. The value itself stays in the agent. */
 	readonly secrets: readonly string[];
+	/**
+	 * Whether the extension ships with `ownagent` (a pi-durable built-in such as
+	 * `coding-tools`) rather than being named by `--ext`. A built-in starts off:
+	 * its tools touch files, a shell or a sandbox, so they are the user's call.
+	 */
+	readonly builtin?: boolean;
+	/** One line about what a built-in brings, for the drawer. */
+	readonly description?: string;
+	/**
+	 * The `--ext` specifier this extension was bundled from — a package name or
+	 * a path — when the build recorded one. It is what `ownagent ext` names the
+	 * extension by on the command line, so the list the CLI keeps (the
+	 * deployment's `PACKAGE_EXTENSIONS`) and the list the agent reports agree.
+	 */
+	readonly specifier?: string;
+}
+
+/**
+ * An extension `ownagent` carries itself, in the runtime that can host it. Its
+ * switch lives in the same table as a `--ext` extension's; only its first state
+ * differs (off, not on).
+ */
+export interface BuiltinExtension {
+	readonly extension: OwnExtension;
+	/** One line about the tools it brings, shown beside its name in the drawer. */
+	readonly description?: string;
+}
+
+/** One extension this build can switch: a `--ext` one, or a built-in. */
+interface SwitchableExtension {
+	readonly extension: OwnExtension;
+	/** `--ext` extensions only: the specifier the build recorded. */
+	readonly specifier: string;
+	readonly builtin: boolean;
+	readonly description?: string;
 }
 
 /** A bundled extension in the unified list. */
@@ -273,55 +311,87 @@ export class MemoryExtensionStore implements ExtensionStore {
 
 /** The tool names an extension declares, for the UI. */
 function toolNames(extension: Extension): string[] {
-	return (extension.tools ?? []).map((tool) => tool.name);
+	// `pi.*` tools are pi's own machinery (`codemode` calls its model helpers
+	// that way): they are not offered to the model as tools of their own, so the
+	// drawer does not list them.
+	return (extension.tools ?? []).map((tool) => tool.name).filter((name) => !name.startsWith("pi."));
 }
 
 /** The bundled extensions and the switches and settings that belong to them. */
 export class PackageExtensions {
-	private readonly bundled: readonly OwnExtension[];
+	/** Every extension this build offers, `--ext` ones first, each name once. */
+	private readonly entries: readonly SwitchableExtension[];
 	private readonly store: ExtensionStore;
 	private readonly registry: Registry;
 
-	constructor(input: { readonly bundled: readonly OwnExtension[]; readonly store: ExtensionStore; readonly registry: Registry }) {
-		this.bundled = input.bundled;
+	constructor(input: {
+		readonly bundled: readonly OwnExtension[];
+		/** The runtime's own extensions (pi-durable built-ins); a name `--ext` already carries is skipped. */
+		readonly builtins?: readonly BuiltinExtension[];
+		readonly store: ExtensionStore;
+		readonly registry: Registry;
+	}) {
+		const specifiers = bundledExtensionSpecs();
+		const entries: SwitchableExtension[] = input.bundled.map((extension, index) => ({
+			extension,
+			specifier: specifiers[index] ?? "",
+			builtin: false
+		}));
+		for (const item of input.builtins ?? []) {
+			if (entries.some((entry) => entry.extension.name === item.extension.name)) continue;
+			const entry: SwitchableExtension = { extension: item.extension, specifier: "", builtin: true };
+			entries.push(item.description === undefined ? entry : { ...entry, description: item.description });
+		}
+		this.entries = entries;
 		this.store = input.store;
 		this.registry = input.registry;
 	}
 
 	/** The bundled extension with this name, when the build carries one. */
 	find(name: string): OwnExtension | undefined {
-		return this.bundled.find((extension) => extension.name === name);
+		return this.entries.find((entry) => entry.extension.name === name)?.extension;
 	}
 
-	/** Whether one extension's tools are installed right now (a new one starts on). */
+	/** Whether one extension's tools are installed right now (a new one starts on, a built-in off). */
 	async enabled(name: string): Promise<boolean> {
-		return (await this.store.get(name))?.enabled !== 0;
+		const entry = this.entries.find((candidate) => candidate.extension.name === name);
+		if (entry === undefined) return false;
+		const row = await this.store.get(name);
+		return row === undefined ? !entry.builtin : row.enabled !== 0;
 	}
 
 	/**
 	 * Install every extension left on, before the first request is served. A
-	 * bundled extension with no row yet is new in this build, so it starts on
-	 * and gets its row here; one switched off stays off across restarts.
+	 * `--ext` extension with no row yet is new in this build, so it starts on and
+	 * gets its row here; a built-in starts off and keeps a row only once someone
+	 * switches it on. One switched off stays off across restarts.
 	 */
 	async restore(): Promise<void> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
-		for (const extension of this.bundled) {
-			const row = rows.get(extension.name);
+		for (const entry of this.entries) {
+			const name = entry.extension.name;
+			const row = rows.get(name);
 			if (row === undefined) {
-				await this.store.put({ name: extension.name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
-				this.registry.install(extension);
+				if (entry.builtin) {
+					this.registry.uninstall(entry.extension);
+					continue;
+				}
+				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
+				this.registry.install(entry.extension);
 				continue;
 			}
-			if (row.enabled === 1) this.registry.install(extension);
-			else this.registry.uninstall(extension);
+			if (row.enabled === 1) this.registry.install(entry.extension);
+			else this.registry.uninstall(entry.extension);
 		}
 	}
 
 	/** Every bundled extension, whether it is on, and its settings (never a secret's value). */
 	async state(): Promise<PackageExtensionInfo[]> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
-		return this.bundled.map((extension) => {
-			const stored = parseExtensionConfig(rows.get(extension.name)?.config);
+		return this.entries.map((entry) => {
+			const extension = entry.extension;
+			const row = rows.get(extension.name);
+			const stored = parseExtensionConfig(row?.config);
 			const fields = extension.config ?? [];
 			const config: Record<string, string> = {};
 			const secrets: string[] = [];
@@ -333,15 +403,20 @@ export class PackageExtensions {
 				}
 				config[field.key] = value;
 			}
-			return {
+			const info: PackageExtensionInfo = {
 				name: extension.name,
-				// A build that just gained this extension has no row: it is on until switched off.
-				enabled: rows.get(extension.name)?.enabled !== 0,
+				// A `--ext` extension new in this build has no row: it is on until switched off.
+				// A built-in has no row until someone switches it on: it is off.
+				enabled: row === undefined ? !entry.builtin : row.enabled !== 0,
 				tools: toolNames(extension),
 				configFields: fields,
 				config,
 				secrets
 			};
+			const withBuiltin: PackageExtensionInfo = entry.builtin ? { ...info, builtin: true } : info;
+			const withDescription =
+				entry.description === undefined ? withBuiltin : { ...withBuiltin, description: entry.description };
+			return entry.specifier === "" ? withDescription : { ...withDescription, specifier: entry.specifier };
 		});
 	}
 
@@ -483,6 +558,9 @@ export async function extensionResponse(
  */
 const BUNDLED_KEY = "__ownagentExtensions";
 
+/** The entry's second list: the specifier each bundled module was named by, in the same order. */
+const SPECS_KEY = "__ownagentExtensionSpecs";
+
 /** An extension module's namespace, or the extension itself, as a bundle entry writes it. */
 function extensionOf(value: unknown): OwnExtension | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
@@ -517,16 +595,28 @@ export function bundledExtensions(): readonly OwnExtension[] {
 }
 
 /** Hand extensions to `bundledExtensions()`; the generated entry does this, and so does a test. */
-export function setBundledExtensions(extensions: readonly OwnExtension[]): void {
+export function setBundledExtensions(extensions: readonly OwnExtension[], specifiers: readonly string[] = []): void {
 	(globalThis as Record<string, unknown>)[BUNDLED_KEY] = extensions;
+	(globalThis as Record<string, unknown>)[SPECS_KEY] = [...specifiers];
+}
+
+/**
+ * The `--ext` specifier each bundled extension came from, in the order
+ * `bundledExtensions()` returns them. A build without `--ext`, or one that did
+ * not record them, answers `[]`.
+ */
+export function bundledExtensionSpecs(): readonly string[] {
+	const specs = (globalThis as Record<string, unknown>)[SPECS_KEY];
+	if (!Array.isArray(specs)) return [];
+	return specs.map((spec) => (typeof spec === "string" ? spec : ""));
 }
 
 /** The two kinds as one list, which is what `GET /extensions` and the drawer show. */
 export function extensionsState(packages: readonly PackageExtensionInfo[], mcp: McpState): ExtensionsState {
 	return {
 		extensions: [
-			...packages.map(
-				(extension): PackageExtensionEntry => ({
+			...packages.map((extension): PackageExtensionEntry => {
+				const entry: PackageExtensionEntry = {
 					kind: "package",
 					name: extension.name,
 					enabled: extension.enabled,
@@ -534,8 +624,14 @@ export function extensionsState(packages: readonly PackageExtensionInfo[], mcp: 
 					configFields: extension.configFields,
 					config: extension.config,
 					secrets: extension.secrets
-				})
-			),
+				};
+				const withSpecifier =
+					extension.specifier === undefined ? entry : { ...entry, specifier: extension.specifier };
+				const withBuiltin = extension.builtin === true ? { ...withSpecifier, builtin: true } : withSpecifier;
+				return extension.description === undefined
+					? withBuiltin
+					: { ...withBuiltin, description: extension.description };
+			}),
 			...mcp.servers.map((server): McpExtensionEntry => {
 				const entry: McpExtensionEntry = {
 					kind: "mcp",

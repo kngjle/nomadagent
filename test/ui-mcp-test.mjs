@@ -288,7 +288,7 @@ check("모달에 + Add server 버튼이 있다", html.includes(">+ Add server</b
 const formEl = byId.get("ext-form");
 check("추가 폼은 처음에 접혀 있다", !formEl.classList.contains("on"));
 check("추가 폼 버튼은 aria-expanded=false 로 시작한다", /id="ext-add-open"[^>]*aria-expanded="false"/.test(html));
-check("도구 요약 id 는 ext-tools 하나다", !html.includes('id="mcp-tools"') && html.includes('id="ext-tools"'));
+check("도구 요약 줄은 모달 아래에 없다", !html.includes('id="mcp-tools"') && !html.includes('id="ext-tools"'));
 check("인증 방식 선택지가 None / Bearer token / Custom headers 다", html.includes('<option value="none">None</option>') && html.includes('<option value="bearer">Bearer token</option>') && html.includes('<option value="custom">Custom headers</option>'));
 check("Headers JSON 입력은 더 이상 없다", !html.includes('id="ext-headers"') && !html.includes("Headers JSON"));
 check("인증 안내는 헤더로 설명한다", html.includes("sent as request headers when the agent connects"));
@@ -535,7 +535,7 @@ const packageRow = item(0);
 check("패키지 줄에는 MCP 주소·상태·재연결이 없다", part(packageRow, "mcp-url") === undefined && part(packageRow, "mcp-icon") === undefined && all(packageRow, "pill").length === 1);
 check("패키지 줄의 도구도 접혀 있다", part(packageRow, "mcp-tools") !== undefined);
 check("MCP 줄에는 MCP 배지가 붙는다", part(item(1), "badge").textContent === "MCP");
-check("전체 도구 목록은 #ext-tools 에 적는다", byId.get("ext-tools").textContent === "Tools: hello_tool", byId.get("ext-tools").textContent);
+check("전체 도구 목록은 따로 적지 않는다", !html.includes("Tools: ") && [list, message].every((node) => !node.textContent.includes("Tools: ")), list.textContent);
 const packageSwitch = part(packageRow, "switch");
 check("패키지 스위치도 role=switch 이고 켜져 있다", packageSwitch.getAttribute("role") === "switch" && packageSwitch.getAttribute("aria-checked") === "true");
 click(packageSwitch);
@@ -543,6 +543,19 @@ await flush();
 const packageCall = calls.find((call) => call.path === "/extensions/hello/toggle");
 check("패키지 스위치는 POST /extensions/hello/toggle 을 {enabled:false} 로 부른다", packageCall?.method === "POST" && packageCall.body.enabled === false, JSON.stringify(packageCall));
 check("토글 뒤 목록을 다시 읽어 꺼진 상태를 그린다", part(item(0), "switch").getAttribute("aria-checked") === "false");
+packages = [];
+
+/* ── A built-in extension ───────────────────────────────────────────── */
+packages = [{ kind: "package", name: "coding-tools", enabled: false, builtin: true, description: "read, write, edit and bash", tools: ["read", "write", "edit", "bash"] }];
+context.renderExtensions({ extensions: packages, tools: [] });
+const builtinRow = item(0);
+check("내장 확장은 Built-in 배지를 단다", part(builtinRow, "badge").textContent === "Built-in", part(builtinRow, "badge").textContent);
+check(
+	"내장 확장은 설명을 한 줄로 보여 준다",
+	builtinRow.children[1]?.className === "mcp-hint" && builtinRow.children[1].textContent === "read, write, edit and bash",
+	JSON.stringify({ className: builtinRow.children[1]?.className, text: builtinRow.children[1]?.textContent })
+);
+check("내장 확장도 스위치로 켜고 끈다", part(builtinRow, "switch").getAttribute("aria-checked") === "false");
 packages = [];
 
 /* ── 401 retry ───────────────────────────────────────────────────────── */

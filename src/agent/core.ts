@@ -28,6 +28,7 @@ import {
 import {
 	PackageExtensions,
 	extensionResponse,
+	type BuiltinExtension,
 	type ExtensionRunResult,
 	type ExtensionStore,
 	type OwnExtension,
@@ -111,12 +112,14 @@ export interface AgentOptions {
 	/** The agent's instructions; `""` keeps pi's own prompt. */
 	systemPrompt: string;
 	/**
-	 * The package extensions this build bundles (`ownagent create --ext`), the
-	 * registry their tools are installed into, and the store that keeps each
-	 * one's switch and settings. Left out, the agent carries none.
+	 * The extensions this build switches: the ones it bundles (`ownagent create
+	 * --ext`), the built-ins its runtime carries, the registry their tools are
+	 * installed into, and the store that keeps each one's switch and settings.
+	 * Left out, the agent carries none.
 	 */
 	extensions?: {
 		readonly bundled: readonly OwnExtension[];
+		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
 		readonly registry: Registry;
 	};

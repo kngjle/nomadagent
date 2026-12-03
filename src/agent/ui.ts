@@ -414,7 +414,6 @@ details[open]>summary{margin-bottom:8px}
    </form>
    <div id="ext-list" class="mcp-list"></div>
    <p id="ext-msg" class="status"></p>
-   <p id="ext-tools" class="mcp-hint"></p>
    <p class="mcp-hint">Package extensions are bundled when the agent is deployed (<code>ownagent create --ext</code>) and switched on or off here; one that asks for settings shows them under its name. Authentication is stored with the server and sent as request headers when the agent connects.</p>
   </div>
  </div>
@@ -448,7 +447,7 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extHeaderRows=document.getElementById("ext-header-rows"),
     extAddHeaderButton=document.getElementById("ext-add-header"),
     extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
-    extMessage=document.getElementById("ext-msg"),extTools=document.getElementById("ext-tools");
+    extMessage=document.getElementById("ext-msg");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},controller=null,stick=true;
 var TICK=String.fromCharCode(96);
 var wide=window.matchMedia("(min-width: 768px)");
@@ -1255,8 +1254,7 @@ function renderExtensions(data){
   if(!items.length){
     var empty=document.createElement("div");empty.className="mcp-empty";
     var title=document.createElement("strong");title.textContent="No extensions yet";
-    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";
-    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
+    var hint=document.createElement("p");hint.textContent="Bundle one at deploy time (ownagent create --ext) or connect an MCP server below.";    empty.appendChild(title);empty.appendChild(hint);extBox.appendChild(empty);
   }
   items.forEach(function(ext){
     var packaged=ext.kind==="package";
@@ -1265,7 +1263,8 @@ function renderExtensions(data){
     var name=document.createElement("span");name.className="mcp-name";
     name.textContent=ext.name;name.title=ext.name;
     var badge=document.createElement("span");badge.className="badge";
-    badge.textContent=packaged?"Package":"MCP";
+    badge.textContent=ext.builtin===true?"Built-in":packaged?"Package":"MCP";
+    if(ext.builtin===true&&typeof ext.description==="string")badge.title=ext.description;
     top.appendChild(name);top.appendChild(badge);
     if(!packaged){
       var status=document.createElement("span");status.className=extStatusClass(ext.status);
@@ -1276,6 +1275,10 @@ function renderExtensions(data){
     if(packaged){
       var configForm=extConfigForm(ext);
       if(configForm)item.appendChild(configForm);
+    }
+    if(ext.builtin===true&&typeof ext.description==="string"){
+      var about=document.createElement("p");about.className="mcp-hint";
+      about.textContent=ext.description;item.appendChild(about);
     }
     if(!packaged){
       var url=document.createElement("p");url.className="mcp-url";
@@ -1304,7 +1307,6 @@ function renderExtensions(data){
     item.appendChild(foot);
     extBox.appendChild(item);
   });
-  extTools.textContent="Tools: "+(((data&&data.tools)||[]).join(", ")||"none");
 }
 function loadExtensions(){
   extMsg("",false);

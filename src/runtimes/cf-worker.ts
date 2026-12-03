@@ -38,6 +38,7 @@ import {
 	extensionsState,
 	type ExtensionsState
 } from "../agent/extensions.ts";
+import { workerBuiltins } from "../agent/builtins.worker.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { DurableThreads } from "./durable-threads.ts";
 import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
@@ -220,8 +221,14 @@ export class Agent extends DurableObject<Env> {
 		switchable: this.switchable,
 		defaultModel: this.defaultModel,
 		systemPrompt: this.env.SYSTEM_PROMPT ?? "",
-		// What `ownagent create --ext` bundled into this Worker (none otherwise).
-		extensions: { bundled: bundledExtensions(), store: this.extensions, registry: this.registry }
+		// What `ownagent create --ext` bundled into this Worker (none otherwise),
+		// and the one built-in a Worker can host (`tool-search`).
+		extensions: {
+			bundled: bundledExtensions(),
+			builtins: workerBuiltins(),
+			store: this.extensions,
+			registry: this.registry
+		}
 	});
 
 	constructor(ctx: DurableObjectState, env: Env) {
