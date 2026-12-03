@@ -12,7 +12,6 @@ import type {
 	AgentChange,
 	ConversationWatch,
 	EntryRecord,
-	Extension,
 	ModelRef,
 	Registry
 } from "@earendil-works/pi-durable";
@@ -27,8 +26,11 @@ import {
 } from "./agui.ts";
 import {
 	PackageExtensions,
+	extensionResponse,
 	type BuiltinExtension,
+	type ExtensionRunResult,
 	type ExtensionStore,
+	type OwnExtension,
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
@@ -119,11 +121,11 @@ export interface AgentOptions {
 	/**
 	 * The extensions this build switches: the ones it bundles (`ownagent create
 	 * --ext`), the built-ins its runtime carries, the registry their tools are
-	 * installed into, and the store that keeps each one's switch. Left out, the
-	 * agent carries none.
+	 * installed into, and the store that keeps each one's switch and settings.
+	 * Left out, the agent carries none.
 	 */
 	extensions?: {
-		readonly bundled: readonly Extension[];
+		readonly bundled: readonly OwnExtension[];
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
 		readonly registry: Registry;
@@ -174,6 +176,64 @@ export class Agent {
 			throw new Error(`Unknown package extension ${JSON.stringify(name)}. This build bundles none.`);
 		}
 		return this.packageExtensions.toggle(name, enabled);
+	}
+
+	/** `POST /extensions/:name/config`: save the settings an extension asked for. */
+	async setExtensionConfig(name: string, config: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
+		if (this.packageExtensions === undefined) {
+			throw new Error(`Unknown package extension ${JSON.stringify(name)}. This build bundles none.`);
+		}
+		return this.packageExtensions.setConfig(name, config);
+	}
+
+	/**
+	 * `/ext/<name>`: hand one request to a bundled extension's own `fetch`, with
+	 * its settings and this agent behind `ctx.run`.
+	 */
+	async extensionRequest(
+		name: string,
+		request: Request,
+		subpath: string,
+		hooks: { readonly waitUntil: (promise: Promise<unknown>) => void }
+	): Promise<Response> {
+		if (this.packageExtensions === undefined) {
+			return Response.json({ error: `no package extension ${JSON.stringify(name)}` }, { status: 404 });
+		}
+		return extensionResponse(this.packageExtensions, name, request, subpath, {
+			run: (input) => this.runForExtension(input),
+			waitUntil: hooks.waitUntil
+		});
+	}
+
+	/**
+	 * `ctx.run`: put one message on a thread and wait for the answer, exactly as
+	 * `POST /run` does for a client — same thread mapping, same model choice.
+	 */
+	async runForExtension(input: {
+		readonly threadId: string;
+		readonly message: string;
+		readonly model?: string;
+	}): Promise<ExtensionRunResult> {
+		const threadId = typeof input.threadId === "string" ? input.threadId.trim() : "";
+		const message = typeof input.message === "string" ? input.message : "";
+		if (threadId === "") throw new Error("run: threadId must be a non-empty string");
+		if (message.trim() === "") throw new Error("run: message must be a non-empty string");
+
+		const conversation = await this.conversationForThread(threadId);
+		const model = await this.useModel(conversation, input.model);
+		const receipt = await conversation.submit(message);
+		const settled = await conversation.wait(receipt.operationId);
+		if (settled.status === "done") {
+			return { threadId, status: "done", text: settled.text?.trim() ?? "", model };
+		}
+		const entries = await conversation.messages();
+		return {
+			threadId,
+			status: "unanswered",
+			text: "",
+			reason: settled.reason ?? failureDetail(entries) ?? "run_failed",
+			model
+		};
 	}
 
 	/**
@@ -346,6 +406,11 @@ export class Agent {
 			const state = await this.options.threads.state(input.threadId);
 			const merged = input.state === undefined ? state : { ...state, ...input.state };
 			await stream.snapshot(merged);
+
+			// The transcript already holds every earlier turn's tool results. Mark
+			// them before the watch is attached, so neither the watch's first
+			// window nor the transcript read at the end reports them again.
+			stream.seedResults(await conversation.messages());
 
 			watch = await conversation.watch();
 			watch.start(async (call) => {

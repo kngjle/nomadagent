@@ -70,7 +70,7 @@ import { nodeBuiltins } from "../agent/builtins.node.ts";
 import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
 import { GEMINI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type OwnershipApi } from "../agent/routes.ts";
+import { CORS, handle, type AgentApi, type ExtensionHttp, type OwnershipApi } from "../agent/routes.ts";
 import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
 
 /**
@@ -229,6 +229,20 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	await agent.restoreExtensions();
 
 	const api = nodeApi(agent, mcp, options.models, defaultModel.id);
+	// `ctx.waitUntil` on this runtime: background work an extension left behind
+	// is kept until it settles, its failure logged instead of lost, and a
+	// shutdown gives it a moment before the process goes.
+	const background = new Set<Promise<unknown>>();
+	const waitUntil = (promise: Promise<unknown>): void => {
+		const tracked: Promise<unknown> = Promise.resolve(promise)
+			.catch((error: unknown) => {
+				console.error("extension background work failed:", error);
+			})
+			.finally(() => {
+				background.delete(tracked);
+			});
+		background.add(tracked);
+	};
 	const ownership: OwnershipApi = {
 		export: () =>
 			exportSnapshot(options.runtime, {
@@ -248,7 +262,9 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 		...(options.agentName === undefined ? {} : { AGENT_NAME: options.agentName })
 	};
 	const server = createServer((request, response) => {
-		void respond(request, response, api, ownership, env);
+		void respond(request, response, api, ownership, env, {
+			serve: (name, request, subpath) => agent.extensionRequest(name, request, subpath, { waitUntil })
+		});
 	});
 	await listen(server, options.port, options.host);
 
@@ -271,6 +287,13 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 		url: `http://${options.host}:${options.port}`,
 		close: async () => {
 			server.close();
+			// A little time for what an extension left running; then let it go.
+			if (background.size > 0) {
+				await Promise.race([
+					Promise.allSettled([...background]),
+					new Promise((settle) => setTimeout(settle, 5_000))
+				]);
+			}
 			await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
 			await options.runtime.close();
 		}
@@ -333,6 +356,10 @@ function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultMo
 			await agent.toggleExtension(name, enabled);
 			return extensions();
 		},
+		setExtensionConfig: async (name, config) => {
+			await agent.setExtensionConfig(name, config);
+			return extensions();
+		},
 		threadHistory: (id, limit) => agent.threadHistory(id, limit),
 		mcpState: () => mcp.state(),
 		addMcp: (input) => mcp.add(input),
@@ -349,14 +376,15 @@ async function respond(
 	response: ServerResponse,
 	api: AgentApi,
 	ownership: OwnershipApi,
-	env: { AUTH_TOKEN: string; AGENT_NAME?: string }
+	env: { AUTH_TOKEN: string; AGENT_NAME?: string },
+	extensions: ExtensionHttp
 ): Promise<void> {
 	// A client that hangs up aborts the request, which ends an AG-UI stream's watch.
 	const abort = new AbortController();
 	request.once("aborted", () => abort.abort());
 	response.once("close", () => abort.abort());
 	try {
-		const answer = await handle(await toRequest(request, abort.signal), env, api, ownership);
+		const answer = await handle(await toRequest(request, abort.signal), env, api, ownership, extensions);
 		response.statusCode = answer.status;
 		answer.headers.forEach((value, name) => response.setHeader(name, value));
 		// Every answer is readable from a browser origin, as the Worker's are.

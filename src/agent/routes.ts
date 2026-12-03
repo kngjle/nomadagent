@@ -5,9 +5,14 @@
  *
  * AG-UI names the resources, so the routes do too: a conversation is a
  * thread (`GET /threads`), and a turn on it is a run (`POST /run`).
+ *
+ * A bundled package extension may bring its own routes under `/ext/<name>`
+ * (`extensions.ts`); those are answered before the token gate, because the
+ * caller is a webhook that verifies itself, and `handle()` reaches them
+ * through the `ExtensionHttp` its runtime supplies.
  */
 import { isRecord, runAgentInput, type AgentRun, type AgUiMessage } from "./agui.ts";
-import type { ExtensionsState } from "./extensions.ts";
+import { extensionPath, type ExtensionsState } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
 import type { McpState } from "./mcp.ts";
 import { isSnapshot, type ImportResult, type Snapshot } from "./ownership.ts";
@@ -52,6 +57,8 @@ export interface AgentApi {
 	extensionsState(): Promise<ExtensionsState>;
 	/** `POST /extensions/:name/toggle`: switch one bundled package extension. */
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
+	/** `POST /extensions/:name/config`: save one bundled package extension's settings. */
+	setExtensionConfig(name: string, config: Readonly<Record<string, string>>): Promise<ExtensionsState>;
 	/** `GET /threads/:id`: one thread's transcript and state, or nothing when it is not there. */
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
@@ -72,6 +79,17 @@ export interface OwnershipApi {
 	export(): Promise<Snapshot>;
 	/** Write a snapshot back, keeping records the target already holds. */
 	import(snapshot: Snapshot): Promise<ImportResult>;
+}
+
+/**
+ * What `/ext/<name>` needs: one bundled package extension's own `fetch`,
+ * answered with its settings and the agent behind it. A runtime that forwards
+ * those requests itself (the Worker hands the object the request as it came)
+ * leaves this out.
+ */
+export interface ExtensionHttp {
+	/** Answer one request under `/ext/<name>`; `subpath` is the part after the name. */
+	serve(name: string, request: Request, subpath: string): Promise<Response>;
 }
 
 /** The deployment settings the routes read: the token, and the name on the page. */
@@ -129,6 +147,9 @@ async function jsonBody(request: Request): Promise<{ value: Record<string, unkno
 	}
 }
 
+/** A value longer than this is refused: settings are keys and tokens, not documents. */
+const MAX_CONFIG_VALUE = 8192;
+
 /** An error's message, for a 400's `error` field. */
 function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -150,7 +171,8 @@ export async function handle(
 	request: Request,
 	env: RouteEnv,
 	agent: AgentApi,
-	ownership: OwnershipApi
+	ownership: OwnershipApi,
+	extensions?: ExtensionHttp
 ): Promise<Response> {
 	const url = new URL(request.url);
 
@@ -168,8 +190,24 @@ export async function handle(
 		return Response.json({ ok: true });
 	}
 
-	// Past the page, the health check and the preflight, every route is the
-	// owner's: without the token they answer 401 instead of the agent's data.
+	// A package extension's own routes (`/ext/<name>/...`) are answered before
+	// the token gate and are not behind it: a webhook sender — Slack, a form, a
+	// cron pinger — verifies its own signature and cannot carry the owner's
+	// token. The extension judges the caller; the agent only finds it.
+	const extension = extensionPath(url.pathname);
+	if (extension !== undefined) {
+		if (extensions === undefined) {
+			return Response.json(
+				{ error: `no package extension ${JSON.stringify(extension.name)}` },
+				{ status: 404 }
+			);
+		}
+		return extensions.serve(extension.name, request, extension.subpath);
+	}
+
+	// Past the page, the health check, the preflight and the extensions' own
+	// routes, every route is the owner's: without the token they answer 401
+	// instead of the agent's data.
 	const guarded =
 		(url.pathname === "/models" && request.method === "GET") ||
 		(url.pathname === "/threads" && request.method === "GET") ||
@@ -231,6 +269,37 @@ export async function handle(
 		}
 		try {
 			return Response.json(await agent.toggleExtension(name, body.value.enabled));
+		} catch (error) {
+			return Response.json({ error: message(error) }, { status: 400 });
+		}
+	}
+
+	// A package extension's settings, set in the drawer. The body is the fields
+	// to change (`{ config: { key: value } }`); a key it leaves out keeps what
+	// was saved, which is how a secret the drawer never showed stays put.
+	const configRoute = /^\/extensions\/([^/]+)\/config$/.exec(url.pathname);
+	if (configRoute !== null && request.method === "POST") {
+		const name = decodeURIComponent(configRoute[1] ?? "");
+		const body = await jsonBody(request);
+		if ("error" in body) return Response.json({ error: body.error }, { status: 400 });
+		if (!isRecord(body.value.config)) {
+			return Response.json({ error: "config must be an object of strings" }, { status: 400 });
+		}
+		const config: Record<string, string> = {};
+		for (const [key, value] of Object.entries(body.value.config)) {
+			if (typeof value !== "string") {
+				return Response.json({ error: `config.${key} must be a string` }, { status: 400 });
+			}
+			if (value.length > MAX_CONFIG_VALUE) {
+				return Response.json(
+					{ error: `config.${key} is longer than ${MAX_CONFIG_VALUE} characters` },
+					{ status: 400 }
+				);
+			}
+			config[key] = value;
+		}
+		try {
+			return Response.json(await agent.setExtensionConfig(name, config));
 		} catch (error) {
 			return Response.json({ error: message(error) }, { status: 400 });
 		}

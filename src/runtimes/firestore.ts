@@ -68,7 +68,12 @@ import type {
 	TaskRecord
 } from "@earendil-works/pi-durable";
 import type { AgentThreads } from "../agent/core.ts";
-import type { ExtensionRow, ExtensionStore } from "../agent/extensions.ts";
+import {
+	extensionConfigText,
+	parseExtensionConfig,
+	type ExtensionRow,
+	type ExtensionStore
+} from "../agent/extensions.ts";
 import type { McpRow, McpStore } from "../agent/mcp.ts";
 
 /* ── 이름 ──────────────────────────────────────────────────────────────── */
@@ -1890,6 +1895,8 @@ export class FirestoreExtensionStore implements ExtensionStore {
 			this.client.fieldsOf(`extensions/${keyOf(row.name)}`, {
 				name: row.name,
 				enabled: row.enabled === 1,
+				// A map, so the settings read as settings in the console.
+				config: parseExtensionConfig(row.config),
 				updatedAt: row.updated_at
 			})
 		]);
@@ -1904,9 +1911,18 @@ export class FirestoreExtensionStore implements ExtensionStore {
 		const name = fields.name;
 		if (typeof name !== "string") return undefined;
 		const updatedAt = fields.updatedAt;
+		// The settings are a map; a document written by an older build may carry
+		// the JSON text instead, and one written before settings existed carries
+		// neither.
+		const stored = fields.config;
+		const config =
+			typeof stored === "string"
+				? extensionConfigText(parseExtensionConfig(stored))
+				: extensionConfigText(parseExtensionConfig(JSON.stringify(stored ?? {})));
 		return {
 			name,
 			enabled: fields.enabled === true ? 1 : 0,
+			config,
 			updated_at: typeof updatedAt === "number" ? updatedAt : 0
 		};
 	}

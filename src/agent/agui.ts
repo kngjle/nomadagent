@@ -520,6 +520,24 @@ export class AgUiStream {
 	}
 
 	/**
+	 * Take the tool results `entries` already hold as reported, and send nothing.
+	 *
+	 * They belong to earlier turns: a watch's first value is a window over the
+	 * whole transcript, and `settle()` reads `messages()`, which is the
+	 * transcript too, so both carry every earlier turn's tool results. Called
+	 * once before the watch is attached, this leaves only the results this run
+	 * adds to be reported.
+	 */
+	seedResults(entries: readonly EntryRecord[]): void {
+		for (const entry of entries) {
+			for (const message of entry.model ?? []) {
+				if (message.role !== "toolResult") continue;
+				this.reported.add(`${message.toolCallId}@${entry.id}`);
+			}
+		}
+	}
+
+	/**
 	 * The run has settled: read the answer the transcript holds (the watch may
 	 * have missed a thinking or text tail), report tool results, and close every
 	 * span it left open. `text` is pi's final answer for a run that answered.

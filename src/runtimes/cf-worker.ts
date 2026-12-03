@@ -34,6 +34,7 @@ import type { AgentRun } from "../agent/agui.ts";
 import {
 	SqlExtensionStore,
 	bundledExtensions,
+	extensionPath,
 	extensionsState,
 	type ExtensionsState
 } from "../agent/extensions.ts";
@@ -42,7 +43,7 @@ import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { DurableThreads } from "./durable-threads.ts";
 import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
+import { CORS, handle, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -82,6 +83,7 @@ interface AgentRpc {
 	listThreads(): Promise<ThreadInfo[]>;
 	extensionsState(): Promise<ExtensionsState>;
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
+	setExtensionConfig(name: string, config: Record<string, string>): Promise<ExtensionsState>;
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
@@ -98,12 +100,26 @@ function agentFor(env: Env): AgentRpc {
 	return env.AGENT.get(env.AGENT.idFromName(INSTANCE)) as unknown as AgentRpc;
 }
 
+/** `/_export` and `/_import`, which read and write the object's whole state. */
+function ownershipOf(env: Env): OwnershipApi {
+	return {
+		export: async (): Promise<Snapshot> => agentFor(env).exportState(),
+		import: async (snapshot: Snapshot): Promise<ImportResult> => agentFor(env).importState(snapshot)
+	};
+}
+
 export default {
 	async fetch(request, env): Promise<Response> {
-		const response = await handle(request, env, workerApi(env), {
-			export: async (): Promise<Snapshot> => agentFor(env).exportState(),
-			import: async (snapshot: Snapshot): Promise<ImportResult> => agentFor(env).importState(snapshot)
-		});
+		const url = new URL(request.url);
+		// `/ext/<name>` is the extension's own route, in the object: the request
+		// goes to the object as it came (URL, headers, body), so a webhook's
+		// signature is still over the bytes that were sent. Not through
+		// `handle()`: that would answer from the Worker, away from the extension.
+		const extension = extensionPath(url.pathname);
+		const response =
+			extension === undefined
+				? await handle(request, env, workerApi(env), ownershipOf(env))
+				: await agentFor(env).fetch(request);
 		// Every answer, the SSE stream included, is readable from a browser origin.
 		const headers = new Headers(response.headers);
 		for (const [name, value] of Object.entries(CORS)) headers.set(name, value);
@@ -129,6 +145,7 @@ function workerApi(env: Env): AgentApi {
 		listThreads: () => agentFor(env).listThreads(),
 		extensionsState: () => agentFor(env).extensionsState(),
 		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
+		setExtensionConfig: (name, config) => agentFor(env).setExtensionConfig(name, config),
 		threadHistory: (id, limit) => agentFor(env).threadHistory(id, limit),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
@@ -281,6 +298,24 @@ export class Agent extends DurableObject<Env> {
 		return this.extensionsState();
 	}
 
+	/** `POST /extensions/:name/config`: save one bundled package extension's settings. */
+	async setExtensionConfig(name: string, config: Record<string, string>): Promise<ExtensionsState> {
+		await this.agent.setExtensionConfig(name, config);
+		return this.extensionsState();
+	}
+
+	/**
+	 * `ctx.waitUntil` for an extension's `fetch`: the object stays alive until
+	 * the work settles, and a failure is logged rather than thrown into nothing.
+	 */
+	private background(promise: Promise<unknown>): void {
+		this.ctx.waitUntil(
+			Promise.resolve(promise).catch((error: unknown) => {
+				console.error("extension background work failed:", error);
+			})
+		);
+	}
+
 	/** `GET /mcp`: MCP servers and the live tool list. */
 	async mcpState(): Promise<McpState> {
 		return this.mcp.state();
@@ -320,12 +355,20 @@ export class Agent extends DurableObject<Env> {
 	 * AG-UI's `POST /run`, over the object's own `fetch()` so the answer
 	 * streams: RPC returns once, with the whole run. The worker validates the
 	 * input before it gets here, so this reads the normalized `AgentRun`.
+	 * `/ext/<name>` arrives the same way, for the same reason: a request and its
+	 * answer stay streams, and reach the extension untouched.
 	 */
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		if (url.pathname === "/run" && request.method === "POST") {
 			// One AG-UI run as an SSE stream, as both runtimes hand it back.
 			return this.agent.response((await request.json()) as AgentRun, request.signal);
+		}
+		const extension = extensionPath(url.pathname);
+		if (extension !== undefined) {
+			return this.agent.extensionRequest(extension.name, request, extension.subpath, {
+				waitUntil: (promise) => this.background(promise)
+			});
 		}
 		return new Response("Not found", { status: 404 });
 	}

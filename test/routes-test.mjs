@@ -4,6 +4,7 @@
 //  - `runAgentInput` 이 받아들이는 것과 거부하는 것 (threadId·runId·messages·model).
 //  - `AgUiStream` 이 내는 이벤트의 순서 (RUN_STARTED → 추론 → 답 → RUN_FINISHED).
 //  - `/run` 이 `MESSAGES_SNAPSHOT` 없이 상태 스냅샷만 보낸다.
+//  - 두 번째 `/run` 이 이전 턴의 `toolResult` 를 다시 내지 않는다.
 //  - `/run`·`/threads`·`/health` 의 응답 코드.
 import {
 	AgUiStream,
@@ -247,6 +248,145 @@ check(
 	"a stored thread's state still arrives as STATE_SNAPSHOT",
 	runTypes.includes("STATE_SNAPSHOT") && runTypes[0] === "RUN_STARTED",
 	runTypes.join(",")
+);
+
+// ── 이전 턴의 toolResult 재방출 ────────────────────────────────────────
+// pi 의 watch 는 대화 전체의 창을 주고 `messages()` 도 같은 기록을 준다.
+// 새 `/run` 은 새 `AgUiStream` 이라 reported 가 비어 있으므로, 이전 턴의
+// toolResult 를 그대로 두면 TOOL_CALL_START·TOOL_CALL_RESULT 로 다시 나간다.
+// 두 번째 턴은 첫 턴의 호출을 다시 내지 않고, 자기 도구 호출만 낸다.
+const PRIOR_CALL = "call-prior";
+const THIS_CALL = "call-now";
+const callEntry = (id, callId) => ({
+	id,
+	conversationId: 1,
+	kind: "assistant",
+	model: [
+		{
+			role: "assistant",
+			timestamp: id,
+			content: [{ type: "toolCall", id: callId, name: "echo", arguments: { text: `turn ${id}` } }]
+		}
+	]
+});
+const resultEntry = (id, callId, text) => ({
+	id,
+	conversationId: 1,
+	kind: "tool",
+	model: [
+		{ role: "toolResult", toolCallId: callId, toolName: "echo", content: [{ type: "text", text }], timestamp: id }
+	]
+});
+
+/** A session that already holds one tool round and runs a second one on `submit()`. */
+function toolTurnSession(prior) {
+	const entries = [...prior];
+	let listener;
+	const view = (docs = {}) => ({ conversation: { id: 1 }, entries: [...entries], docs });
+	const deliver = () => listener({ kind: "value", value: view(), ops: [], retired: false }, undefined);
+	return {
+		id: "1",
+		exists: async () => true,
+		settings: async () => ({}),
+		configure: async () => undefined,
+		setModel: async () => undefined,
+		messages: async () => [...entries],
+		entries: async () => ({ items: [...entries] }),
+		watch: async () => ({
+			start(callback) {
+				listener = callback;
+			},
+			stop: async () => ({ kind: "stopped" })
+		}),
+		async submit() {
+			// A real watch hands the whole transcript as its first value.
+			await deliver();
+			const generation = {
+				role: "assistant",
+				timestamp: 30,
+				usage: { input: 1, output: 1, totalTokens: 2 },
+				content: [{ type: "toolCall", id: THIS_CALL, name: "echo", arguments: { text: "now" } }]
+			};
+			entries.push({ id: 30, conversationId: 1, kind: "assistant", model: [generation] });
+			await listener(
+				{
+					kind: "value",
+					value: view({ "pi.live": { generation: { message: generation }, tools: [{ callId: THIS_CALL, name: "echo", status: "running" }] } }),
+					ops: [],
+					retired: false
+				},
+				undefined
+			);
+			entries.push(resultEntry(31, THIS_CALL, "now result"));
+			await listener(
+				{ kind: "value", value: view({ "pi.live": { tools: [{ callId: THIS_CALL, name: "echo", status: "done" }] } }), ops: [], retired: false },
+				undefined
+			);
+			const answer = { role: "assistant", timestamp: 32, usage: { input: 2, output: 1, totalTokens: 3 }, content: [{ type: "text", text: "all done" }] };
+			entries.push({ id: 32, conversationId: 1, kind: "assistant", model: [answer] });
+			await listener(
+				{ kind: "value", value: view({ "pi.live": { generation: { message: answer } } }), ops: [], retired: false },
+				undefined
+			);
+			return { operationId: "op" };
+		},
+		wait: async () => ({ status: "done", text: "all done" })
+	};
+}
+
+const secondTurn = toolTurnSession([
+	entry(21, "user", "first"),
+	callEntry(22, PRIOR_CALL),
+	resultEntry(23, PRIOR_CALL, "first result")
+]);
+const replayAgent = new Agent({
+	conversations: { create: async () => secondTurn, get: () => secondTurn, list: async () => [] },
+	threads: {
+		conversation: async (threadId) => (threadId === "thr-t" ? "1" : undefined),
+		link: async () => undefined,
+		list: async () => ["thr-t"],
+		state: async () => ({}),
+		saveState: async () => undefined,
+		titles: async () => new Map(),
+		saveTitle: async () => undefined
+	},
+	models: [],
+	switchable: new Map(),
+	defaultModel: { provider: "fake", id: "fake-model" },
+	systemPrompt: ""
+});
+const secondEvents = [];
+await replayAgent.runAgent(
+	{ threadId: "thr-t", runId: "r2", prompt: "이어서" },
+	async (event) => {
+		secondEvents.push(event);
+	},
+	new AbortController().signal
+);
+const priorEvents = secondEvents.filter((event) => event.toolCallId === PRIOR_CALL);
+check(
+	"두 번째 턴은 첫 턴의 도구 호출을 다시 내지 않는다",
+	priorEvents.length === 0,
+	priorEvents.map((event) => event.type).join(",") || "없음"
+);
+check(
+	"두 번째 턴의 도구 호출은 START·ARGS·END 로 나간다",
+	secondEvents.some((event) => event.type === "TOOL_CALL_START" && event.toolCallId === THIS_CALL && event.toolCallName === "echo") &&
+		secondEvents.some((event) => event.type === "TOOL_CALL_ARGS" && event.toolCallId === THIS_CALL) &&
+		secondEvents.some((event) => event.type === "TOOL_CALL_END" && event.toolCallId === THIS_CALL),
+	secondEvents.map((event) => event.type).join(",")
+);
+const thisResults = secondEvents.filter((event) => event.type === "TOOL_CALL_RESULT" && event.toolCallId === THIS_CALL);
+check(
+	"두 번째 턴의 결과는 한 번만 나간다",
+	thisResults.length === 1 && thisResults[0].content === "now result",
+	JSON.stringify(thisResults)
+);
+check(
+	"두 번째 턴의 답도 그대로 온다",
+	secondEvents.some((event) => event.type === "TEXT_MESSAGE_CONTENT" && event.delta.includes("all done")) &&
+		secondEvents.at(-1)?.type === "RUN_FINISHED",
+	secondEvents.map((event) => event.type).join(",")
 );
 
 // ── 라우트 ──────────────────────────────────────────────────────────────
