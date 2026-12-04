@@ -1196,6 +1196,14 @@ function loadModels(){
       var custom=document.createElement("option");
       custom.value=CUSTOM_MODEL;custom.textContent="Custom model\u2026";
       modelSelect.appendChild(custom);
+      /* Nothing is switched on: there is no model to hold. The id the picker
+         had a moment ago belongs to a provider that is off now, so it must not
+         come back as a custom model — the setup hint is all that is shown. */
+      if(list.length===0){
+        customModel.value="";showCustom(false,false);modelSelect.value="";
+        setupHint.hidden=false;
+        return;
+      }
       var wanted=keep||data.default||"";
       var listed=wanted!==""&&list.some(function(model){return model.id===wanted});
       modelSelect.value=listed?wanted:"";

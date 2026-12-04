@@ -253,6 +253,8 @@ let live = null;
 const connections = [];
 const settingsSaves = [];
 const modelsSaved = [];
+/** When true, `GET /models` answers an agent with no provider switched on. */
+let noModels = false;
 /** The transcript the fake server holds: a run's user message is admitted into it, as pi does. */
 const transcript = [...HISTORY];
 
@@ -260,7 +262,10 @@ function fetch(path, options = {}) {
 	const url = String(path);
 	requests.push(url);
 	const accept = String(options.headers?.accept ?? "");
-	if (url === "/models") return Promise.resolve(json({ default: "m1", models: [{ id: "m1", label: "Model 1" }] }));
+	if (url === "/models") {
+		if (noModels) return Promise.resolve(json({ default: "", models: [] }));
+		return Promise.resolve(json({ default: "m1", models: [{ id: "m1", label: "Model 1" }] }));
+	}
 	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, title: "예전 질문 둘" }] }));
 	if (url.startsWith("/threads/") && accept.includes("text/event-stream")) {
 		const id = decodeURIComponent(url.slice("/threads/".length));
@@ -644,6 +649,23 @@ modelPicker.value = "m1";
 modelPicker.dispatch("change");
 await flush();
 check("고른 모델을 POST /settings/model 로 기억한다", modelsSaved.includes("m1"), JSON.stringify(modelsSaved));
+
+// ── 프로바이더가 모두 꺼진 뒤 ─────────────────────────────────────────────
+// `/models` 가 빈 목록이면 고를 모델이 없다. 방금까지 고른 모델 id 가 커스텀
+// 입력칸으로 되살아나면, 꺼 둔 프로바이더의 모델을 쓰는 것처럼 보인다.
+noModels = true;
+await context.loadModels();
+await flush();
+const customField = element("custom-model");
+check("모델이 하나도 없으면 Custom model 칸을 열지 않는다", !customField.classList.contains("on"), JSON.stringify(customField.className));
+check("모델이 하나도 없으면 이전 모델 id 를 채우지 않는다", customField.value === "", JSON.stringify(customField.value));
+check("모델이 하나도 없으면 고른 모델도 비운다", modelPicker.value === "", JSON.stringify(modelPicker.value));
+check("모델이 하나도 없으면 설정 안내만 보여 준다", element("setup-hint").hidden === false);
+check(
+	"모델이 하나도 없으면 이전 모델 목록도 남기지 않는다 (Custom model 항목만)",
+	modelPicker.children.length === 1,
+	`${modelPicker.children.length}개`
+);
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
