@@ -173,12 +173,13 @@ Settings button in the sidebar):
   (`agent_settings` on SQLite, `settings/providers` on Firestore) and is never sent back to a page;
   the sheet says only `Saved — type to replace`. `Remove` deletes it, and switching a provider off
   keeps its key for later;
-- pick the provider in the header's first select and the model in the second — both list only what
-  is switched on, and the choice is saved as the deployment's default model, so a new chat and any
-  caller without a model of its own (`ctx.run` from an extension, Slack) start on it;
-- a provider's model list ends with `Custom…`: type the model id alone (the provider select supplies
-  the provider) for a model newer than this build, or one outside the short list. The field takes the
-  list's place in the header; its `×` (or Escape) puts the list back on that provider's first model.
+- pick the model with the header's model button: it names the model new chats start on and opens a
+  sheet with the providers that are switched on, each provider's short model list and a field for any
+  other id. A pick applies and is saved as the deployment's default model at once, so a new chat and
+  any caller without a model of its own (`ctx.run` from an extension, Slack) start on it;
+- a model newer than this build, or one outside the short list, goes in the sheet's custom field: type
+  the model id alone (the provider select supplies the provider) and press **Use**. An id that already
+  starts with the provider's prefix is taken as it is.
 
 Keys are not read from the shell. `create` and `upgrade` never ask for one and never pass one, so a
 `GEMINI_API_KEY` exported in a laptop's shell for something else cannot end up in an agent. A `move`

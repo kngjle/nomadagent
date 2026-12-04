@@ -18,13 +18,13 @@
 //  - 기존(idle) 대화를 열면 MESSAGES_SNAPSHOT 뒤에 오는 STATE_SNAPSHOT 이 턴을
 //    열지 않아 빈 패널도, Stop 버튼도 생기지 않는다. 서버에 끝낼 턴이 없어
 //    RUN_FINISHED 가 오지 않아도 Stop 이 Stopping 에 갇히지 않는다.
-//  - 모델 선택은 2단 셀렉트다: `#provider` 는 지금 켜진 프로바이더만, `#model` 은
-//    그 프로바이더의 큐레이션 모델과 마지막 `Custom…` 을 플랫하게 그린다.
-//    프로바이더를 바꾸면 그 대표 모델을 고르고, `Custom…` 은 모델 셀렉트 자리를
-//    입력칸(`#custom-box`)으로 인플레이스 교체한다(셀렉트는 숨고 같은 자리에
-//    입력칸과 작은 `×` 버튼이 선다). `×` 나 `Escape` 는 그 자리에 목록을 되돌리고
-//    대표 모델을 고른다. 보내는 id 와 저장하는 기본 모델은 `provider/id` 이며,
-//    이미 붙은 접두사는 중복하지 않는다.
+//  - 모델 선택은 헤더의 버튼(`#model-btn`) 하나와 시트(`#model-sheet`)다. 버튼은
+//    고른 모델의 라벨(커스텀 id 는 프로바이더 접두사를 뺀 순수 id)을 쓰고, 누르면
+//    시트가 열린다. 시트에는 지금 켜진 프로바이더만, 그 프로바이더의 큐레이션
+//    모델(최대 5개, `custom: true` 제외)이 클릭 가능한 줄로, 그리고 커스텀 입력칸과
+//    `Use` 버튼이 있다. 고르면 곧바로 적용하고 `POST /settings/model` 로 저장하고
+//    시트를 닫는다. 보내는 id 와 저장하는 기본 모델은 `provider/id` 이며, 이미
+//    붙은 접두사는 중복하지 않는다. 시트는 배경·닫기 버튼·Escape 로 닫힌다.
 import vm from "node:vm";
 import { page } from "../src/agent/ui.ts";
 
@@ -180,6 +180,7 @@ function element(id) {
 	return elements.get(id);
 }
 
+const documentListeners = {};
 const document = {
 	body: new El("body"),
 	getElementById: (id) => element(id),
@@ -188,7 +189,13 @@ const document = {
 		created.push(el);
 		return el;
 	},
-	addEventListener() {},
+	addEventListener(type, fn) {
+		(documentListeners[type] ??= []).push(fn);
+	},
+	/** A document-level key the page listens for (Escape closing a sheet). */
+	dispatch(type, event) {
+		for (const fn of documentListeners[type] ?? []) fn(event ?? {});
+	},
 	execCommand() {
 		return true;
 	},
@@ -348,26 +355,44 @@ const html = page("Test Agent");
 const open = html.lastIndexOf("<script>");
 const close = html.lastIndexOf("</script>");
 check("페이지에 인라인 스크립트가 있다", open >= 0 && close > open);
+const headerAt = html.indexOf("<header id=\"topbar\"");
+const headerHtml = html.slice(headerAt, html.indexOf("</header>", headerAt));
 check(
-	"헤더에 프로바이더 셀렉트와 모델 셀렉트가 나란히 있다",
-	/<select id="provider" aria-label="Select provider"><\/select>\s*<select id="model" aria-label="Select model"><\/select>/.test(html),
-	html.slice(html.indexOf("<header id=\"topbar\""), html.indexOf("<header id=\"topbar\"") + 700)
+	"헤더에는 모델 버튼 하나만 있다",
+	/<button id="model-btn" type="button" aria-label="Select model"[^>]*aria-controls="model-sheet"/.test(headerHtml),
+	headerHtml
 );
 check(
-	"모델 셀렉트 바로 뒤에 커스텀 입력칸과 × 버튼이 한 상자로 있다",
-	/<select id="model"[^>]*><\/select>\s*<div id="custom-box">\s*<input id="custom-model"[\s\S]*?<button id="custom-back" type="button" aria-label="Back to model list" title="Back to model list">&#215;<\/button>\s*<\/div>/.test(html),
-	html.slice(html.indexOf("<header id=\"topbar\""), html.indexOf("<header id=\"topbar\"") + 900)
+	"헤더에서 프로바이더·모델 셀렉트와 커스텀 칸을 없애고 시트로 옮긴다",
+	!/<select id="provider"/.test(headerHtml) &&
+		!/<select id="model"/.test(headerHtml) &&
+		!/<div id="custom-box"/.test(headerHtml) &&
+		/<span id="model-label">/.test(headerHtml),
+	headerHtml
 );
 check(
-	"좁은 화면에서 헤더가 한 줄에 들어가도록 미디어 쿼리를 둔다",
-	/@media \(max-width:600px\)\{[\s\S]{0,900}#topbar h1\{display:none\}/.test(html),
-	html.includes("@media (max-width:600px)")
+	"모델 버튼은 이름과 여는 시트를 알린다",
+	/aria-haspopup="dialog"/.test(headerHtml) && html.includes('<div id="model-sheet" class="sheet"'),
+	headerHtml
 );
 check(
-	"좁은 화면에서 커스텀 칸은 모델 셀렉트와 같은 한 줄 자리를 쓴다",
-	/@media \(max-width:600px\)\{[\s\S]*?#provider,#model,#custom-box\.on\{flex:1 1 0;max-width:40vw\}/.test(html) &&
-		!/#custom-model\.on\{/.test(html),
-	"미디어 쿼리에 #custom-box.on 이 없거나 #custom-model.on 이 남아 있다"
+	"모델 시트에 프로바이더 선택·모델 목록·커스텀 입력이 있다",
+	/<select id="provider"[^>]*aria-label="Select provider"><\/select>/.test(html) &&
+		/<div id="model-list"[^>]*role="listbox"/.test(html) &&
+		/<input id="custom-model"[\s\S]{0,200}?<button id="custom-apply" type="button"[^>]*>Use<\/button>/.test(html),
+	html.slice(html.indexOf('<div id="model-sheet"'), html.indexOf('<div id="model-sheet"') + 1200)
+);
+check(
+	"모델 버튼은 좁은 화면에서도 이름과 함께 한 줄에 있고 라벨을 말줄임한다",
+	/#model-btn\{[^}]*min-width:0[^}]*overflow:hidden;text-overflow:ellipsis;\s*white-space:nowrap\}/.test(html) &&
+		/@media \(max-width:600px\)\{[\s\S]*?#topbar h1\{display:block/.test(html) &&
+		!/@media \(max-width:600px\)\{[\s\S]{0,900}#topbar h1\{display:none\}/.test(html),
+	"#model-btn 규칙 또는 좁은 화면의 #topbar h1 규칙이 다르다"
+);
+check(
+	"좁은 화면의 헤더는 줄바꿈 없이 한 줄이다",
+	/@media \(max-width:600px\)\{[\s\S]*?#topbar\{flex-wrap:nowrap/.test(html),
+	html.slice(html.indexOf("@media (max-width:600px)"), html.indexOf("@media (max-width:600px)") + 400)
 );
 const script = html.slice(open + "<script>".length, close);
 
@@ -687,29 +712,28 @@ if (googleRow !== undefined) {
 const workersRow = rows.find((row) => row.dataset.id === "cloudflare-workers-ai");
 check("키가 필요 없는 프로바이더에는 키 입력이 없다", workersRow !== undefined && workersRow.children.length === 2, String(workersRow?.children.length));
 
-const modelPicker = element("model");
-modelPicker.value = "m1";
-modelPicker.dispatch("change");
-await flush();
-check("고른 모델을 POST /settings/model 로 기억한다", modelsSaved.includes("m1"), JSON.stringify(modelsSaved));
-
-// ── 2단 셀렉트: 프로바이더 → 모델 ──────────────────────────────────────
-// `#provider` 에는 지금 켜져 있는 프로바이더(=`/models` 가 모델을 실어 보낸
-// 프로바이더)만 서고, `#model` 에는 고른 프로바이더의 큐레이션 모델이 optgroup
-// 없이 플랫하게, 그 마지막에 `Custom…`(`__custom__`)이 온다. 커스텀 id 에는
-// 고른 프로바이더가 붙고, 이미 붙은 접두사는 중복되지 않는다.
-const customField = element("custom-model");
-const customBox = element("custom-box");
-const customBack = element("custom-back");
+const modelBtn = element("model-btn");
+const modelLabel = element("model-label");
+const modelSheet = element("model-sheet");
 const providerPicker = element("provider");
-/** True while the custom field stands in the model select's slot. */
-const customOpen = () => customBox.classList.contains("on") && modelPicker.hidden === true;
+const modelList = element("model-list");
+const customField = element("custom-model");
+const customApply = element("custom-apply");
+const sheetOpen = () => modelSheet.classList.contains("on");
+const optionValues = (select) => select.children.map((child) => child.value);
+const optionLabels = (select) => select.children.map((child) => child.textContent);
+/** The model rows the sheet lists, by id, in order. */
+const modelRows = () => modelList.children.map((row) => row.dataset.id);
+const rowOf = (id) => modelList.children.find((row) => row.dataset.id === id);
 await context.loadModels();
 await flush();
 
-const optionValues = (select) => select.children.map((child) => child.value);
-const optionLabels = (select) => select.children.map((child) => child.textContent);
-
+// ── 헤더의 모델 버튼과 모델 시트 ────────────────────────────────────────
+// `#model-btn` 은 고른 모델의 라벨(커스텀 id 는 프로바이더 접두사를 뺀 순수
+// id)을 쓰고, 누르면 `#model-sheet` 를 연다. 시트에는 지금 켜져 있는
+// 프로바이더(= `/models` 가 모델을 실어 보낸 프로바이더)만 서고, 고른
+// 프로바이더의 큐레이션 모델이 클릭 가능한 줄로, 그 아래 커스텀 입력칸과
+// `Use` 버튼이 있다. 고르면 곧바로 적용·저장하고 시트를 닫는다.
 check(
 	"프로바이더 드롭다운은 켜진 프로바이더만 그린다",
 	providerPicker.children.every((child) => child.tagName === "OPTION") &&
@@ -722,128 +746,185 @@ check(
 	optionLabels(providerPicker).join(",")
 );
 check(
-	"처음에는 기본 모델의 프로바이더와 모델을 고른다",
-	providerPicker.value === "google" && modelPicker.value === "m1",
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value })
+	"처음에는 기본 모델의 프로바이더를 고르고 그 모델을 버튼에 쓴다",
+	providerPicker.value === "google" && context.selectedModel() === "m1" && modelLabel.textContent === "Model 1",
+	JSON.stringify({ provider: providerPicker.value, model: context.selectedModel(), label: modelLabel.textContent })
+);
+check("모델 버튼은 모델이 있으면 열려 있다", modelBtn.disabled === false);
+check(
+	"시트는 그 프로바이더의 큐레이션 모델을 클릭 가능한 줄로 그린다",
+	modelRows().join(",") === "m1,m2" && modelList.children.every((row) => row.tagName === "BUTTON"),
+	modelRows().join(",")
 );
 check(
-	"모델 드롭다운은 그 프로바이더의 모델을 플랫하게 그린다 (optgroup 없음)",
-	modelPicker.children.every((child) => child.tagName === "OPTION") &&
-		optionValues(modelPicker).join(",") === "m1,m2,__custom__",
-	`${optionValues(modelPicker).join(",")} / ${modelPicker.children.map((child) => child.tagName).join(",")}`
+	"지금 고른 모델을 시트에서 표시한다",
+	rowOf("m1")?.classList.contains("on") === true && rowOf("m1")?.getAttribute("aria-selected") === "true" &&
+		rowOf("m2")?.classList.contains("on") === false,
+	JSON.stringify(modelList.children.map((row) => row.className))
 );
 check(
-	"모델 드롭다운의 마지막은 Custom… 이다",
-	modelPicker.children.at(-1)?.value === "__custom__" && modelPicker.children.at(-1)?.textContent === "Custom…",
-	JSON.stringify({ value: modelPicker.children.at(-1)?.value, text: modelPicker.children.at(-1)?.textContent })
+	"시트에는 다른 프로바이더의 모델이 섞이지 않는다",
+	!modelRows().includes("w1") && !modelRows().includes("o1"),
+	modelRows().join(",")
 );
-check(
-	"모델 드롭다운에는 다른 프로바이더의 모델이 섞이지 않는다",
-	!optionValues(modelPicker).includes("w1") && !optionValues(modelPicker).includes("o1"),
-	optionValues(modelPicker).join(",")
-);
-check(
-	"이름이 id 와 같은 카탈로그 모델(o4-mini)도 그 프로바이더에서 그린다",
-	(() => {
-		providerPicker.value = "openai";
-		providerPicker.dispatch("change");
-		return optionValues(modelPicker).join(",") === "o1,o4-mini,__custom__";
-	})(),
-	optionValues(modelPicker).join(",")
-);
-await flush();
 
-// ── 프로바이더를 바꾸면 그 모델들로 다시 채우고 대표 모델을 고른다 ─────────
-check("프로바이더를 바꾸면 첫 모델(대표)을 고른다", modelPicker.value === "o1", JSON.stringify(modelPicker.value));
+// ── 열기 · 닫기: 버튼, 배경, 닫기 버튼, Escape ───────────────────────────
+check("열기 전에는 시트가 닫혀 있다", !sheetOpen());
+modelBtn.dispatch("click");
+await flush();
+check("모델 버튼을 누르면 시트가 열린다", sheetOpen(), modelSheet.className);
+element("model-close").dispatch("click");
+await flush();
+check("닫기 버튼으로 시트를 닫는다", !sheetOpen(), modelSheet.className);
+modelBtn.dispatch("click");
+await flush();
+modelSheet.dispatch("click", { target: modelSheet });
+await flush();
+check("시트 배경을 누르면 닫힌다", !sheetOpen(), modelSheet.className);
+modelBtn.dispatch("click");
+await flush();
+modelSheet.dispatch("click", { target: modelList });
+await flush();
+check("시트 안을 눌러서는 닫히지 않는다", sheetOpen(), modelSheet.className);
+document.dispatch("keydown", { key: "a", preventDefault() {} });
+check("다른 키는 시트를 닫지 않는다", sheetOpen());
+customField.value = "쓰다-만-id";
+const escaped = [];
+document.dispatch("keydown", { key: "Escape", preventDefault: () => escaped.push("prevented") });
+await flush();
+check("Escape 로 시트를 닫는다", !sheetOpen(), modelSheet.className);
+check("적용하지 않은 커스텀 입력은 시트를 닫으면 버린다", customField.value === "", JSON.stringify(customField.value));
+
+// ── 목록에서 고르면 곧바로 적용·저장하고 닫는다 ──────────────────────────
+modelBtn.dispatch("click");
+await flush();
+const savedBefore = modelsSaved.length;
+rowOf("m2").dispatch("click");
+await flush();
+check("목록의 모델을 누르면 그 모델을 쓴다", context.selectedModel() === "m2", context.selectedModel());
+check("목록의 모델을 누르면 버튼 라벨이 그 모델의 라벨이 된다", modelLabel.textContent === "Model 2", modelLabel.textContent);
+check(
+	"목록의 모델을 누르면 기본 모델로 저장한다",
+	modelsSaved.length === savedBefore + 1 && modelsSaved.at(-1) === "m2",
+	JSON.stringify(modelsSaved)
+);
+check("목록에서 고르면 시트가 닫힌다", !sheetOpen(), modelSheet.className);
+check("목록에서 고른 모델은 커스텀 칸에 남지 않는다", customField.value === "", JSON.stringify(customField.value));
+
+// ── 프로바이더를 바꾸면 그 모델들로 다시 채우고 대표 모델을 고른다 ───────
+modelBtn.dispatch("click");
+await flush();
+providerPicker.value = "openai";
+providerPicker.dispatch("change");
+await flush();
+check(
+	"프로바이더를 바꾸면 그 프로바이더의 모델로 목록을 다시 채운다",
+	modelRows().join(",") === "o1,o4-mini",
+	modelRows().join(",")
+);
+check(
+	"프로바이더를 바꾸면 그 대표 모델을 고르고 버튼에 쓴다",
+	context.selectedModel() === "o1" && modelLabel.textContent === "GPT",
+	JSON.stringify({ model: context.selectedModel(), label: modelLabel.textContent })
+);
 check(
 	"프로바이더를 바꾸면 그 대표 모델을 기본 모델로 기억한다",
 	modelsSaved.at(-1) === "o1",
 	JSON.stringify(modelsSaved)
 );
-check("프로바이더를 바꾸면 Custom 칸은 비고 숨는다", customField.value === "" && !customOpen(), JSON.stringify(customField.value));
-
-// ── 모델에서 Custom… 을 고르면 그 자리를 입력칸으로 바꾼다 ────────────────
-const focusesBefore = customField.focusCount ?? 0;
-modelPicker.value = "__custom__";
-modelPicker.dispatch("change");
-await flush();
-check("Custom… 을 고르면 모델 셀렉트를 숨기고 입력칸을 그 자리에 보여 준다", customOpen());
-check("Custom… 을 고를 때 모델 셀렉트에는 hidden 이 붙는다", modelPicker.hidden === true);
-check("Custom… 을 고르면 입력칸에 포커스를 준다", (customField.focusCount ?? 0) > focusesBefore, String(customField.focusCount));
-check("placeholder 는 그 프로바이더의 모델 id 를 안내한다", customField.placeholder === "model-id", customField.placeholder);
+check("프로바이더를 바꾸면 커스텀 입력은 비고 placeholder 가 바뀐다", customField.value === "" && customField.placeholder === "model-id", JSON.stringify({ value: customField.value, placeholder: customField.placeholder }));
 check(
-	"Custom… 만 고르고 입력이 비면 모델을 저장하지 않는다",
-	modelsSaved.at(-1) === "o1",
-	JSON.stringify(modelsSaved)
+	"바꾼 프로바이더에서 고른 모델이 표시된다",
+	rowOf("o1")?.classList.contains("on") === true && rowOf("o4-mini")?.classList.contains("on") === false
 );
+
+// ── 커스텀 모델: provider/ 접두사를 붙여 적용하고 닫는다 ────────────────
 customField.value = "gpt-6-luna";
-customField.dispatch("change");
+customApply.dispatch("click");
 await flush();
 check(
-	"접두사 없이 입력하면 그 프로바이더를 붙여 기억한다",
+	"커스텀 id 에는 그 프로바이더를 붙여 쓴다",
+	context.selectedModel() === "openai/gpt-6-luna",
+	context.selectedModel()
+);
+check("커스텀 모델의 버튼 라벨은 접두사를 뺀 순수 id 다", modelLabel.textContent === "gpt-6-luna", modelLabel.textContent);
+check(
+	"커스텀 모델도 기본 모델로 저장한다",
 	modelsSaved.at(-1) === "openai/gpt-6-luna",
 	JSON.stringify(modelsSaved)
 );
+check("커스텀 모델을 적용하면 시트가 닫힌다", !sheetOpen(), modelSheet.className);
+check("커스텀 id 는 칸에 접두사 없이 남는다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
+check("커스텀 모델을 쓰면 목록의 어떤 줄도 선택으로 남지 않는다", modelList.children.every((row) => !row.classList.contains("on")));
+modelBtn.dispatch("click");
+await flush();
 customField.value = "openai/gpt-6-luna";
-customField.dispatch("change");
+customApply.dispatch("click");
 await flush();
 check(
 	"이미 붙은 접두사는 중복되지 않는다",
-	modelsSaved.at(-1) === "openai/gpt-6-luna" && !modelsSaved.includes("openai/openai/gpt-6-luna"),
-	JSON.stringify(modelsSaved)
+	context.selectedModel() === "openai/gpt-6-luna" && !modelsSaved.includes("openai/openai/gpt-6-luna"),
+	JSON.stringify(modelsSaved.slice(-3))
 );
-
-// ── × 버튼: 목록으로 돌아가 대표 모델을 고르고 기억한다 ─────────────────
-customBack.dispatch("click");
+modelBtn.dispatch("click");
 await flush();
-check("× 를 누르면 커스텀 입력을 비운다", customField.value === "", JSON.stringify(customField.value));
-check("× 를 누르면 모델 셀렉트를 같은 자리에 되돌린다", !customOpen() && modelPicker.hidden === false);
-check("× 를 누르면 그 프로바이더의 대표 모델을 고른다", modelPicker.value === "o1", JSON.stringify(modelPicker.value));
-check("× 로 고른 대표 모델을 기본 모델로 기억한다", modelsSaved.at(-1) === "o1", JSON.stringify(modelsSaved));
-
-// ── Escape: 같은 자리에서 목록으로 돌아간다 ─────────────────────────────
-modelPicker.value = "__custom__";
-modelPicker.dispatch("change");
+customField.value = "gpt-6-luna-v2";
+const enterPrevented = [];
+customField.dispatch("keydown", { key: "Enter", preventDefault: () => enterPrevented.push("prevented") });
 await flush();
-check("다시 Custom… 을 고르면 입력칸이 그 자리에 다시 선다", customOpen());
-customField.value = "gpt-6-luna";
-customField.dispatch("change");
-await flush();
-customField.dispatch("keydown", { key: "a", preventDefault() {} });
-check("다른 키는 목록으로 돌아가지 않는다", customOpen());
-const prevented = [];
-customField.dispatch("keydown", { key: "Escape", preventDefault: () => prevented.push("prevented") });
-await flush();
-check("Escape 로 목록으로 돌아간다", !customOpen() && modelPicker.hidden === false, JSON.stringify({ custom: customOpen(), hidden: modelPicker.hidden }));
-check("Escape 는 기본 동작을 막는다", prevented.length === 1, JSON.stringify(prevented));
-check("Escape 로 돌아가면 대표 모델을 고르고 기억한다", modelPicker.value === "o1" && modelsSaved.at(-1) === "o1", JSON.stringify({ model: modelPicker.value, saved: modelsSaved.at(-1) }));
-check("Escape 로 돌아가면 커스텀 입력도 비운다", customField.value === "", JSON.stringify(customField.value));
-modelPicker.value = "__custom__";
-modelPicker.dispatch("change");
+check(
+	"커스텀 칸에서 Enter 로도 적용한다",
+	context.selectedModel() === "openai/gpt-6-luna-v2" && modelsSaved.at(-1) === "openai/gpt-6-luna-v2",
+	JSON.stringify({ model: context.selectedModel(), saved: modelsSaved.at(-1) })
+);
+check("Enter 로 적용할 때 기본 동작을 막는다", enterPrevented.length === 1, JSON.stringify(enterPrevented));
+check("Enter 로 적용하면 시트가 닫힌다", !sheetOpen(), modelSheet.className);
+modelBtn.dispatch("click");
 await flush();
 customField.value = "";
-customField.dispatch("keydown", { key: "Escape", preventDefault() {} });
+customApply.dispatch("click");
 await flush();
-check("빈 입력칸에서도 Escape 는 바로 목록으로 돌아간다", !customOpen() && modelPicker.value === "o1", JSON.stringify({ custom: customOpen(), model: modelPicker.value }));
+check(
+	"빈 커스텀 칸으로는 아무것도 바꾸지 않는다",
+	context.selectedModel() === "openai/gpt-6-luna-v2" && sheetOpen(),
+	JSON.stringify({ model: context.selectedModel(), open: sheetOpen() })
+);
+element("model-close").dispatch("click");
+await flush();
 
-// 커스텀을 연 채 프로바이더를 바꾸면 그 입력은 남지 않는다.
+// ── 프로바이더마다 다른 placeholder ─────────────────────────────────────
+modelBtn.dispatch("click");
+await flush();
 providerPicker.value = "cloudflare-workers-ai";
 providerPicker.dispatch("change");
 await flush();
-check(
-	"프로바이더를 바꾸면 이전 프로바이더의 커스텀 입력은 남지 않는다",
-	customField.value === "" && !customOpen(),
-	JSON.stringify(customField.value)
-);
-check("프로바이더를 바꾸면 모델 셀렉트가 다시 그 자리에 선다", modelPicker.hidden === false);
-check("바꾼 프로바이더의 모델 목록으로 채운다", optionValues(modelPicker).join(",") === "w1,__custom__", optionValues(modelPicker).join(","));
-modelPicker.value = "__custom__";
-modelPicker.dispatch("change");
-await flush();
 check("Workers AI 의 placeholder 는 @cf/...", customField.placeholder === "@cf/...", customField.placeholder);
-customField.value = "@cf/meta/llama-9";
-customField.dispatch("change");
+check("Workers AI 의 목록은 자기 모델만", modelRows().join(",") === "w1", modelRows().join(","));
+providerPicker.value = "openrouter";
+providerPicker.dispatch("change");
 await flush();
+check("OpenRouter 의 placeholder 는 vendor/model-id", customField.placeholder === "vendor/model-id", customField.placeholder);
+customField.value = "anthropic/claude-sonnet-5.5";
+customApply.dispatch("click");
+await flush();
+check(
+	"OpenRouter 의 vendor/model id 에도 openrouter/ 를 붙인다",
+	modelsSaved.at(-1) === "openrouter/anthropic/claude-sonnet-5.5" && modelLabel.textContent === "anthropic/claude-sonnet-5.5",
+	JSON.stringify({ saved: modelsSaved.at(-1), label: modelLabel.textContent })
+);
+modelBtn.dispatch("click");
+await flush();
+providerPicker.value = "cloudflare-workers-ai";
+providerPicker.dispatch("change");
+await flush();
+customField.value = "@cf/meta/llama-9";
+customApply.dispatch("click");
+await flush();
+check(
+	"@cf/ id 는 접두사를 중복하지 않고 그대로 쓴다",
+	context.selectedModel() === "cloudflare-workers-ai/@cf/meta/llama-9" && modelLabel.textContent === "@cf/meta/llama-9",
+	JSON.stringify({ model: context.selectedModel(), label: modelLabel.textContent })
+);
 await send("커스텀 모델로");
 check(
 	"보낼 때 그 프로바이더를 붙인 커스텀 id 를 forwardedProps 로 싣는다",
@@ -851,129 +932,121 @@ check(
 	JSON.stringify(runs.at(-1)?.forwardedProps)
 );
 
-providerPicker.value = "openrouter";
-providerPicker.dispatch("change");
-await flush();
-check("OpenRouter 의 모델 목록", optionValues(modelPicker).join(",") === "or1,__custom__", optionValues(modelPicker).join(","));
-modelPicker.value = "__custom__";
-modelPicker.dispatch("change");
-await flush();
-check("OpenRouter 의 placeholder 는 vendor/model-id", customField.placeholder === "vendor/model-id", customField.placeholder);
-customField.value = "anthropic/claude-sonnet-5.5";
-customField.dispatch("change");
+// ── 목록은 최대 5개, custom: true 는 목록이 아니라 커스텀 칸으로 ─────────
+modelsReply = {
+	default: "g1",
+	models: [
+		{ id: "g1", label: "G1", provider: "google" },
+		{ id: "g2", label: "G2", provider: "google" },
+		{ id: "g3", label: "G3", provider: "google" },
+		{ id: "g4", label: "G4", provider: "google" },
+		{ id: "g5", label: "G5", provider: "google" },
+		{ id: "g6", label: "G6", provider: "google" },
+		{ id: "g7", label: "G7", provider: "google" },
+		{ id: "x1", label: "X1", provider: "openai", custom: true }
+	]
+};
+context.currentModel = "";
+await context.loadModels();
 await flush();
 check(
-	"OpenRouter 의 vendor/model id 에도 openrouter/ 를 붙인다",
-	modelsSaved.at(-1) === "openrouter/anthropic/claude-sonnet-5.5",
-	JSON.stringify(modelsSaved)
+	"모델 목록은 최대 5개만 그린다",
+	modelRows().join(",") === "g1,g2,g3,g4,g5",
+	modelRows().join(",")
 );
+check(
+	"custom: true 항목은 목록에 넣지 않는다",
+	!modelRows().includes("x1"),
+	modelRows().join(",")
+);
+check("custom: true 만 있는 프로바이더는 목록에 나오지 않는다", optionValues(providerPicker).join(",") === "google", optionValues(providerPicker).join(","));
 
-// ── 복원: 목록에 없는 커스텀 기본 모델은 그 프로바이더의 Custom… 으로 ──────
-// 새로 연 페이지처럼 프로바이더·모델 선택을 비운 뒤 `/models` 의 기본 모델만
-// 주어진 상태를 본다.
-function freshLoad(reply) {
-	modelsReply = reply;
-	providerPicker.value = "";
-	modelPicker.value = "";
-	customField.value = "";
-	customBox.classList.remove("on");
-	modelPicker.hidden = false;
-}
-
-const focusesBeforeRestore = customField.focusCount ?? 0;
-freshLoad({
+// ── 복원: 목록에 없는 커스텀 기본 모델은 그 프로바이더와 커스텀 칸으로 ───
+// 새로 연 페이지처럼 직전 선택을 비우고 `/models` 의 기본 모델만 준다.
+modelsReply = {
 	default: "openai/gpt-6-luna",
 	models: [
 		{ id: "m1", label: "Model 1", provider: "google" },
 		{ id: "o1", label: "GPT", provider: "openai" }
 	]
-});
+};
+context.currentModel = "";
 await context.loadModels();
 await flush();
 check(
-	"목록에 없는 기본 모델은 그 프로바이더와 Custom… 으로 복원한다",
-	providerPicker.value === "openai" && modelPicker.value === "__custom__",
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value })
+	"목록에 없는 기본 모델은 그 프로바이더의 커스텀으로 복원한다",
+	providerPicker.value === "openai" && context.selectedModel() === "openai/gpt-6-luna",
+	JSON.stringify({ provider: providerPicker.value, model: context.selectedModel() })
 );
-check("복원한 커스텀 id 는 provider/ 접두사를 뗀 순수 id 다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
-check("복원한 Custom 칸도 같은 자리에 열려 있다", customOpen());
-check("복원할 때는 입력칸에 포커스를 주지 않는다", (customField.focusCount ?? 0) === focusesBeforeRestore, String(customField.focusCount));
-check("복원한 프로바이더의 모델만 그 목록에 있다", optionValues(modelPicker).join(",") === "o1,__custom__", optionValues(modelPicker).join(","));
+check("복원한 커스텀 id 는 접두사를 뺀 순수 id 로 칸에 있다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
+check("복원한 커스텀 모델도 버튼 라벨에 순수 id 로 쓰인다", modelLabel.textContent === "gpt-6-luna", modelLabel.textContent);
+check("복원한 프로바이더의 큐레이션 모델만 목록에 있다", modelRows().join(",") === "o1", modelRows().join(","));
+check("복원은 저장을 일으키지 않는다", modelsSaved.at(-1) === "cloudflare-workers-ai/@cf/meta/llama-9", JSON.stringify(modelsSaved.slice(-2)));
 
-// 서버는 저장한 커스텀 기본 모델을 자기 id 를 라벨로 단 custom 항목으로
-// `/models` 에 넣는다. 그 항목도 목록의 모델이 아니라 Custom… 으로 복원한다.
-freshLoad({
+// 서버는 저장한 커스텀 기본 모델을 custom: true 항목으로 `/models` 에 넣는다.
+modelsReply = {
 	default: "gpt-6-luna",
 	models: [
 		{ id: "m1", label: "Model 1", provider: "google" },
 		{ id: "o1", label: "GPT", provider: "openai" },
 		{ id: "gpt-6-luna", label: "gpt-6-luna", provider: "openai", custom: true }
 	]
-});
+};
+context.currentModel = "";
 await context.loadModels();
 await flush();
 check(
-	"저장한 커스텀 기본 모델(custom: true)도 그 프로바이더의 Custom… 으로 복원한다",
-	providerPicker.value === "openai" && modelPicker.value === "__custom__",
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value })
+	"저장한 커스텀 기본 모델(custom: true)도 커스텀 칸으로 복원한다",
+	providerPicker.value === "openai" && customField.value === "gpt-6-luna" && modelLabel.textContent === "gpt-6-luna",
+	JSON.stringify({ provider: providerPicker.value, custom: customField.value, label: modelLabel.textContent })
 );
-check(
-	"커스텀 기본 모델은 모델 목록에 별도 항목으로 또 그리지 않는다",
-	optionValues(modelPicker).join(",") === "o1,__custom__",
-	optionValues(modelPicker).join(",")
-);
-check("복원한 순수 id 도 그대로다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
+check("커스텀 기본 모델은 목록에 별도 항목으로 또 그리지 않는다", modelRows().join(",") === "o1", modelRows().join(","));
 
-// 큐레이션 목록에 있는 기본 모델은 그 프로바이더의 모델로 복원한다.
-freshLoad({
+// 큐레이션 목록에 있는 기본 모델은 그 모델로 복원한다.
+modelsReply = {
 	default: "w1",
 	models: [
 		{ id: "m1", label: "Model 1", provider: "google" },
 		{ id: "w1", label: "Llama", provider: "cloudflare-workers-ai" }
 	]
-});
+};
+context.currentModel = "";
 await context.loadModels();
 await flush();
 check(
 	"목록에 있는 기본 모델은 그 프로바이더의 모델로 복원한다",
-	providerPicker.value === "cloudflare-workers-ai" && modelPicker.value === "w1" && !customOpen(),
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value })
+	providerPicker.value === "cloudflare-workers-ai" && context.selectedModel() === "w1" && modelLabel.textContent === "Llama",
+	JSON.stringify({ provider: providerPicker.value, model: context.selectedModel(), label: modelLabel.textContent })
 );
+check("목록의 모델을 복원하면 커스텀 칸은 빈다", customField.value === "", JSON.stringify(customField.value));
 
-// setModel(id): 대화 모델·기본 모델·직전 선택이 모두 이 한 곳으로 들어온다.
+// ── setModel(id): 대화 모델·기본 모델·직전 선택이 모두 이 한 곳으로 ──────
 // `vendor/model` 모양은 OpenRouter 의 커스텀 id 로, `@cf/` 는 Workers AI 의
 // 커스텀 id 로 되살아나고, 칸에는 접두사를 떼어 넣는다.
-freshLoad({
+modelsReply = {
 	default: "m1",
 	models: [
 		{ id: "m1", label: "Model 1", provider: "google" },
 		{ id: "w1", label: "Llama", provider: "cloudflare-workers-ai" },
 		{ id: "or1", label: "Claude", provider: "openrouter" }
 	]
-});
+};
+context.currentModel = "";
 await context.loadModels();
 await flush();
 context.setModel("@cf/meta/llama-9");
 await flush();
 check(
-	"setModel(@cf/…) 은 Workers AI 의 Custom… 으로 복원한다",
-	providerPicker.value === "cloudflare-workers-ai" && modelPicker.value === "__custom__" && customField.value === "@cf/meta/llama-9",
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value, custom: customField.value })
-);
-check(
-	"@cf/ id 는 그대로 보내고 접두사를 중복하지 않는다",
-	(() => {
-		customField.dispatch("change");
-		return modelsSaved.at(-1) === "cloudflare-workers-ai/@cf/meta/llama-9";
-	})(),
-	JSON.stringify(modelsSaved)
+	"setModel(@cf/…) 은 Workers AI 의 커스텀으로 복원한다",
+	providerPicker.value === "cloudflare-workers-ai" && customField.value === "@cf/meta/llama-9" && modelLabel.textContent === "@cf/meta/llama-9",
+	JSON.stringify({ provider: providerPicker.value, custom: customField.value, label: modelLabel.textContent })
 );
 context.setModel("x-ai/grok-4.7");
 await flush();
 check(
 	"provider 접두사가 없는 vendor/model id 는 OpenRouter 의 커스텀으로 복원한다",
-	providerPicker.value === "openrouter" && modelPicker.value === "__custom__" && customField.value === "x-ai/grok-4.7",
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value, custom: customField.value })
+	providerPicker.value === "openrouter" && customField.value === "x-ai/grok-4.7" && modelLabel.textContent === "x-ai/grok-4.7",
+	JSON.stringify({ provider: providerPicker.value, custom: customField.value })
 );
 context.setModel("openrouter/x-ai/grok-4.7");
 await flush();
@@ -982,12 +1055,16 @@ check(
 	providerPicker.value === "openrouter" && customField.value === "x-ai/grok-4.7",
 	JSON.stringify(customField.value)
 );
+await send("벤더 모델로");
+check(
+	"복원한 커스텀 id 도 실행에 그대로 실린다",
+	runs.at(-1)?.forwardedProps?.model === "openrouter/x-ai/grok-4.7",
+	JSON.stringify(runs.at(-1)?.forwardedProps)
+);
 
 // 프로바이더가 꺼져 있으면 그 커스텀 id 는 칸에 남지 않는다 (다른 프로바이더의
 // 모델로 읽히게 두지 않는다).
-providerPicker.value = "openai";
-modelPicker.value = "__custom__";
-customField.value = "gpt-6-luna";
+context.setModel("openai/gpt-6-luna");
 modelsReply = {
 	default: "m1",
 	models: [{ id: "m1", label: "Model 1", provider: "google" }]
@@ -995,14 +1072,14 @@ modelsReply = {
 await context.loadModels();
 await flush();
 check(
-	"꺼진 프로바이더의 커스텀 id 는 Custom 칸에 남지 않는다",
-	customField.value === "" && !customOpen(),
+	"꺼진 프로바이더의 커스텀 id 는 커스텀 칸에 남지 않는다",
+	customField.value === "",
 	JSON.stringify(customField.value)
 );
 check(
 	"그때는 켜져 있는 첫 프로바이더의 기본 모델로 정리한다",
-	providerPicker.value === "google" && modelPicker.value === "m1",
-	JSON.stringify({ provider: providerPicker.value, model: modelPicker.value })
+	providerPicker.value === "google" && context.selectedModel() === "m1" && modelLabel.textContent === "Model 1",
+	JSON.stringify({ provider: providerPicker.value, model: context.selectedModel() })
 );
 
 // ── 프로바이더가 모두 꺼진 뒤 ─────────────────────────────────────────────
@@ -1012,17 +1089,24 @@ check(
 noModels = true;
 await context.loadModels();
 await flush();
+check("모델이 하나도 없으면 버튼이 No model 이라고 한다", modelLabel.textContent === "No model", modelLabel.textContent);
+check("모델이 하나도 없으면 버튼을 잠근다", modelBtn.disabled === true);
 check("모델이 하나도 없으면 프로바이더 선택을 비운다", providerPicker.value === "" && providerPicker.children.length === 0, JSON.stringify(providerPicker.value));
 check("모델이 하나도 없으면 프로바이더 선택을 잠근다", providerPicker.disabled === true);
-check("모델이 하나도 없으면 Custom model 칸을 열지 않는다", !customOpen(), JSON.stringify(customBox.className));
-check("모델이 하나도 없으면 이전 모델 id 를 채우지 않는다", customField.value === "", JSON.stringify(customField.value));
-check("모델이 하나도 없으면 고른 모델도 비운다", modelPicker.value === "" && modelPicker.disabled === true, JSON.stringify(modelPicker.value));
+check("모델이 하나도 없으면 모델 목록을 비운다", modelList.children.length === 0 && modelList.hidden === true, `${modelList.children.length}개`);
+check("모델이 하나도 없으면 커스텀 칸도 비운다", customField.value === "", JSON.stringify(customField.value));
+check("모델이 하나도 없으면 시트에 그 사실을 적는다", element("model-empty").hidden === false);
 check("모델이 하나도 없으면 설정 안내만 보여 준다", element("setup-hint").hidden === false);
+check("모델이 하나도 없으면 보낼 모델이 없다", context.selectedModel() === "", JSON.stringify(context.selectedModel()));
+await send("모델 없이");
 check(
-	"모델이 하나도 없으면 모델 드롭다운에 항목도 남기지 않는다",
-	modelPicker.children.length === 0,
-	`${modelPicker.children.length}개`
+	"모델이 하나도 없으면 실행에 forwardedProps 를 싣지 않는다",
+	runs.at(-1) && runs.at(-1).forwardedProps === undefined,
+	JSON.stringify(runs.at(-1) && runs.at(-1).forwardedProps)
 );
+modelBtn.dispatch("click");
+await flush();
+check("모델이 하나도 없으면 버튼을 눌러도 시트가 열리지 않는다", !sheetOpen(), modelSheet.className);
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
