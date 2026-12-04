@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 프로바이더·모델 카탈로그 시험:
 //   node test/models-test.mjs
-//  - 프로바이더별 모델 목록: pi-ai 카탈로그에서 오고, provider 를 달고, picker 순서가 고정된다.
+//  - 프로바이더별 모델 목록: 프로바이더마다 4~6개만 큐레이션하고(카탈로그 전체가 아니라),
+//    id 는 pi-ai 카탈로그에서 오고, provider 를 달고, picker 순서가 고정된다.
 //  - 설정된 프로바이더만 목록에 들어간다 (키가 있는 것 + 타깃이 기본으로 가진 것).
 //  - 모델 id 해석: 목록의 id, `<provider>/<id>`, OpenRouter 의 `vendor/model`,
 //    그 밖의 커스텀 id — 모두 같은 레지스트리에서 실제 Model 로 풀린다 (pi-durable 이 찾을 수 있게).
@@ -51,21 +52,42 @@ check(
 	PROVIDERS.every((provider) => provider.models[0]?.id === provider.representative),
 	PROVIDERS.map((provider) => `${provider.id}:${provider.models[0]?.id}`).join(",")
 );
+check(
+	"프로바이더마다 4~6개만 노출한다 (카탈로그 전체가 아니다)",
+	PROVIDERS.every((provider) => provider.models.length >= 4 && provider.models.length <= 6),
+	PROVIDERS.map((provider) => `${provider.id}:${provider.models.length}`).join(",")
+);
 
 const google = modelsFor(["google"]);
-check("Google 목록은 pi-ai 카탈로그에서 온다 (flash·pro 전체)", google.length >= 15, String(google.length));
+check("Google 목록은 큐레이션 다섯 개다", google.length === 5, String(google.length));
 check(
 	"Google 의 대표 모델 gemini-3.5-flash-lite 가 맨 위에 있다",
 	google[0].id === "gemini-3.5-flash-lite" && google[0].label === "Gemini 3.5 Flash Lite",
 	JSON.stringify(google[0])
 );
 check(
-	"나머지는 최신 버전이 먼저고 preview 는 안정 모델 뒤에 온다",
-	google.findIndex((model) => model.id === "gemini-3.8-flash") <
-		google.findIndex((model) => model.id === "gemini-2.5-pro") &&
-		google.findIndex((model) => model.id === "gemini-3-flash-preview") >
-			google.findIndex((model) => model.id === "gemini-3.8-flash"),
+	"Google 목록은 확정한 순서 그대로다",
+	JSON.stringify(google.map((model) => model.id)) ===
+		JSON.stringify([
+			"gemini-3.5-flash-lite",
+			"gemini-3.5-flash",
+			"gemini-2.5-flash",
+			"gemini-2.5-flash-lite",
+			"gemini-2.5-pro"
+		]),
 	google.map((model) => model.id).join(",")
+);
+check(
+	"다른 프로바이더도 확정한 대표 모델로 시작한다",
+	["anthropic", "openai", "cloudflare-workers-ai", "openrouter"].every(
+		(id) => modelsFor([id])[0]?.id === PROVIDERS.find((provider) => provider.id === id)?.representative
+	)
+);
+check(
+	"큐레이션한 모델은 pi-ai 이름을 라벨로 쓴다",
+	google.every((model) => model.label !== "" && model.label !== model.id) &&
+		modelsFor(["openrouter"]).every((model) => model.label !== ""),
+	google.map((model) => `${model.id}=${model.label}`).join(",")
 );
 check(
 	"모델마다 provider 가 있다",
@@ -125,11 +147,18 @@ const listed = catalog.resolve("gemini-2.5-pro");
 check("목록의 id 가 그 모델로 풀린다", listed?.provider === "google" && listed?.id === "gemini-2.5-pro", JSON.stringify(listed?.id));
 check("레지스트리도 같은 모델을 찾는다", catalog.registry.getModel("google", "gemini-2.5-pro")?.id === "gemini-2.5-pro");
 
-// 목록에 있는 id 가 먼저다: openrouter 의 큐레이션 목록에 `openai/gpt-5.4-mini` 가
-// 있으므로, 그 id 는 OpenRouter 의 것이다. OpenAI 의 것은 id 그대로 고른다.
+// 목록에 있는 id 가 먼저다. `openai/gpt-5.4-mini` 는 OpenRouter 목록에는 없지만
+// OpenRouter 카탈로그에는 있으므로, 그 id 는 OpenRouter 것으로 풀린다 (큐레이션 밖
+// 모델도 커스텀 id 로 쓸 수 있다는 뜻이다). OpenAI 의 것은 id 그대로 고른다.
 check(
-	"목록에 있는 id 는 목록의 프로바이더로 풀린다",
+	"OpenRouter 카탈로그의 vendor/model id 는 OpenRouter 로 풀린다",
 	catalog.resolve("openai/gpt-5.4-mini")?.provider === "openrouter"
+);
+const outside = catalog.resolve("gemini-3.8-flash");
+check(
+	"큐레이션 밖 모델도 그 프로바이더의 모델로 풀린다 (Google 카탈로그에 있다)",
+	outside?.provider === "google" && outside?.id === "gemini-3.8-flash",
+	JSON.stringify(outside?.id)
 );
 const prefixed = catalog.resolve("anthropic/claude-sonnet-5-5");
 check(

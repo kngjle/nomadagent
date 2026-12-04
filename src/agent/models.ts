@@ -1,18 +1,15 @@
 /**
- * What a deployment can run: exactly the five providers this build offers, the
- * models each one lists from `@earendil-works/pi-ai`'s own catalog, and how a
- * requested model id — a listed one, or a custom one — names its provider and
- * model.
+ * What a deployment can run: exactly the five providers this build offers, a
+ * short curated list of chat models for each, and how a requested model id —
+ * a listed one, or a custom one — names its provider and model.
  *
- * The model lists are pi-ai's, not a hand-written copy, so a pi-ai upgrade
- * brings new models along: Google, Anthropic, OpenAI and OpenRouter from their
- * provider catalogs, and Workers AI from the catalog its binding runs. Nothing
- * here calls a provider API — the picker is built from what is installed.
+ * The picker offers five models per provider, each an id from
+ * `@earendil-works/pi-ai`'s own catalog, so its label and metadata are pi-ai's
+ * and nothing here calls a provider API. A model outside the lists still runs
+ * when an owner types its id in the web UI's custom model field.
  *
  * Each provider names one representative model: it leads the picker and is what
  * a new conversation starts on when the owner first switches that provider on.
- * The rest follow newest first, with a preview or an old dated snapshot below
- * the stable models of its family.
  *
  * Nothing here imports a provider factory: the factories (and their HTTP
  * clients) belong to the runtime. Only the ids live in `./provider-ids.ts`, so
@@ -84,76 +81,55 @@ export function providerOf(value: string): { provider: ProviderId; id: string } 
 	return undefined;
 }
 
-/** An id that marks a model as not finished, or as one an owner should not lead with. */
-const UNSTABLE = /preview|experimental|deprecated|legacy|alpha|beta|rc\d|snapshot/i;
+/**
+ * The models each provider offers in the picker, representative first. Five
+ * chat models an owner actually reaches for are enough: pi-ai's full catalog
+ * (OpenRouter alone lists 417) buries them and makes `/models` heavy. The ids
+ * are pi-ai's own, so every one can run with that provider's metadata; a model
+ * outside these lists is still reachable as a custom model id in the web UI.
+ *
+ * Adding a model here is a curation choice, so re-check the lists on a pi-ai
+ * upgrade: `curatedModels` leaves out an id the new catalog no longer holds.
+ */
+const CURATED: Record<ProviderId, readonly string[]> = {
+	"cloudflare-workers-ai": [
+		"@cf/google/gemma-4-26b-a4b-it",
+		"@cf/meta/llama-4-scout-17b-16e-instruct",
+		"@cf/openai/gpt-oss-120b",
+		"@cf/qwen/qwen3.8-27b",
+		"@cf/zai-org/glm-5.3-flash"
+	],
+	google: ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+	openai: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-4.1", "o4-mini"],
+	anthropic: ["claude-sonnet-4-6", "claude-sonnet-5-5", "claude-opus-4-6", "claude-haiku-4-5", "claude-sonnet-4-5"],
+	openrouter: [
+		"anthropic/claude-sonnet-5.5",
+		"openai/gpt-5.4",
+		"google/gemini-3.5-flash",
+		"deepseek/deepseek-v4.1-flash",
+		"x-ai/grok-4.7"
+	]
+};
 
 /**
- * The version numbers an id names, biggest first: `gpt-5.4` is `[5, 4]`,
- * `claude-sonnet-4-6` is `[4, 6]`, `gemini-3.1-flash-lite` is `[3, 1]`. A
- * four-digit date suffix (`…-0731`, `…-20250929`) is a snapshot stamp, not a
- * version, and is left out so it cannot outrank a real number.
+ * One provider's picker list: the curated ids this build's pi-ai catalog holds,
+ * in the order above, each labelled with pi-ai's own name. An id pi-ai drops is
+ * left out rather than offered as a model the provider cannot run.
  */
-function versionOf(id: string): number[] {
-	const numbers: number[] = [];
-	for (const match of id.matchAll(/\d+(?:\.\d+)?/g)) {
-		const value = Number(match[0]);
-		if (Number.isFinite(value) && value < 1000) numbers.push(value);
-	}
-	return numbers;
-}
-
-/** Newer version first: the first place the two differ decides. */
-function compareVersion(left: readonly number[], right: readonly number[]): number {
-	for (let index = 0; index < Math.max(left.length, right.length); index++) {
-		const a = left[index] ?? -1;
-		const b = right[index] ?? -1;
-		if (a !== b) return b - a;
-	}
-	return 0;
-}
-
-/**
- * Pick order for one provider: its representative first, then stable models
- * newest first, and a preview or old snapshot after the stable ones. Ties keep
- * the catalog's own order, so the list is the same on every build of pi-ai.
- */
-function pickerOrder(models: ModelInfo[], representative: string): ModelInfo[] {
-	const at = (model: ModelInfo): number => models.indexOf(model);
-	return [...models].sort((left, right) => {
-		if (left.id === representative) return -1;
-		if (right.id === representative) return 1;
-		const unstable = Number(UNSTABLE.test(left.id)) - Number(UNSTABLE.test(right.id));
-		if (unstable !== 0) return unstable;
-		const version = compareVersion(versionOf(left.id), versionOf(right.id));
-		if (version !== 0) return version;
-		return at(left) - at(right);
-	});
-}
-
-/**
- * One provider's catalog as the picker shows it: every chat model pi-ai lists
- * for it, with its name as the label. OpenRouter's `~…-latest` entries are
- * pi-ai's own aliases rather than model ids an owner can call, so they stay out
- * of the picker (a custom id can still ask for one).
- */
-function catalogModels(
-	provider: ProviderId,
-	catalog: object,
-	representative: string,
-	filter?: (id: string) => boolean
-): ModelInfo[] {
-	const models: ModelInfo[] = [];
+function curatedModels(provider: ProviderId, catalog: object): ModelInfo[] {
+	const named = new Map<string, string>();
 	for (const entry of Object.values(catalog)) {
 		if (typeof entry !== "object" || entry === null) continue;
 		const { id, name } = entry as { id?: unknown; name?: unknown };
 		if (typeof id !== "string" || id === "") continue;
-		if (filter !== undefined && !filter(id)) continue;
-		models.push({ id, label: typeof name === "string" && name !== "" ? name : id, provider });
+		named.set(id, typeof name === "string" && name !== "" ? name : id);
 	}
-	const ordered = pickerOrder(models, representative);
-	// A representative this build's pi-ai no longer lists falls back to the first
-	// model the catalog does list, so the provider still leads with something real.
-	return ordered;
+	const models: ModelInfo[] = [];
+	for (const id of CURATED[provider]) {
+		const label = named.get(id);
+		if (label !== undefined) models.push({ id, label, provider });
+	}
+	return models;
 }
 
 /**
@@ -171,29 +147,19 @@ const REPRESENTATIVE: Record<ProviderId, string> = {
 };
 
 /** Workers AI: the chat models its binding runs, not the binding's image/classifier ids. */
-export const WORKERS_AI_MODELS: readonly ModelInfo[] = catalogModels(
-	"cloudflare-workers-ai",
-	CLOUDFLARE_WORKERS_AI_MODELS,
-	REPRESENTATIVE["cloudflare-workers-ai"],
-	(id) => id.startsWith("@cf/")
-);
+export const WORKERS_AI_MODELS: readonly ModelInfo[] = curatedModels("cloudflare-workers-ai", CLOUDFLARE_WORKERS_AI_MODELS);
 
 /** Google's Gemini chat models, from pi-ai's catalog. */
-export const GEMINI_MODELS: readonly ModelInfo[] = catalogModels("google", GOOGLE_MODELS, REPRESENTATIVE.google);
+export const GEMINI_MODELS: readonly ModelInfo[] = curatedModels("google", GOOGLE_MODELS);
 
 /** OpenAI's chat models, from pi-ai's catalog. */
-export const AI_OPENAI_MODELS: readonly ModelInfo[] = catalogModels("openai", OPENAI_MODELS, REPRESENTATIVE.openai);
+export const AI_OPENAI_MODELS: readonly ModelInfo[] = curatedModels("openai", OPENAI_MODELS);
 
 /** Anthropic's Claude chat models, from pi-ai's catalog. */
-export const CLAUDE_MODELS: readonly ModelInfo[] = catalogModels("anthropic", ANTHROPIC_MODELS, REPRESENTATIVE.anthropic, (id) => !/-20\d{6}$/.test(id));
+export const CLAUDE_MODELS: readonly ModelInfo[] = curatedModels("anthropic", ANTHROPIC_MODELS);
 
-/** OpenRouter's catalog, minus its alias entries (`~vendor/model-latest`). */
-export const OPENROUTER_MODELS: readonly ModelInfo[] = catalogModels(
-	"openrouter",
-	PI_OPENROUTER_MODELS,
-	REPRESENTATIVE.openrouter,
-	(id) => !id.startsWith("~")
-);
+/** OpenRouter's chat models, from pi-ai's catalog. */
+export const OPENROUTER_MODELS: readonly ModelInfo[] = curatedModels("openrouter", PI_OPENROUTER_MODELS);
 
 /** Every provider this build knows, in the order the picker groups them. */
 export const PROVIDERS: readonly ProviderInfo[] = [

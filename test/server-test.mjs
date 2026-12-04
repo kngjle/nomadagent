@@ -348,7 +348,7 @@ try {
 	const openaiOnly = await (await fetch(`${e.url}/models`, { headers: auth })).json();
 	check(
 		"키가 설정된 프로바이더의 모델만 목록에 있다",
-		openaiOnly.models.length > 5 && openaiOnly.models.every((model) => model.provider === "openai"),
+		openaiOnly.models.length === 5 && openaiOnly.models.every((model) => model.provider === "openai"),
 		JSON.stringify(openaiOnly.models.slice(0, 3))
 	);
 	check("키가 없으면 기본 모델도 그 프로바이더에서 고른다", openaiOnly.default.startsWith("gpt-"), openaiOnly.default);
