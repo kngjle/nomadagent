@@ -10,7 +10,7 @@
  * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
  * insets of a notched phone. Light and dark follow the system. Picking a
  * conversation loads its whole transcript from `GET /threads/:id` and continues
- * that session on the next run.
+ * that conversation on the next run.
  *
  * Answers are rendered as escaped markdown — headings, emphasis, inline and
  * fenced code (with a copy button per block), lists, quotes, tables and
@@ -1000,11 +1000,12 @@ function renderThreads(){
     var item=document.createElement("button");item.type="button";item.className="thread-item";
     if(info.id===threadId)item.classList.add("active");
     var label=document.createElement("span");label.className="t-label";
-    var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
+    var title=(info.title||"").replace(/\\s+/g," ").trim();
     label.textContent=title||"New conversation";
     item.appendChild(label);
-    /* The sidebar names a conversation by its last answer, never by its id. The
-       only second line it ever shows is that the run is still going. */
+    /* The sidebar names a conversation by its first prompt, and one from before
+       titles were saved has none to show, never by its id. The only second line
+       it ever shows is that the run is still going. */
     if(info.busy){
       var meta=document.createElement("span");meta.className="t-meta";
       meta.textContent="running";
@@ -1032,7 +1033,8 @@ function loadThreads(){
    threadId so the next run continues it, and the state it carries is the one
    the next run merges into. A reply for a thread the page has left (another
    was picked, or New chat) is dropped, so a slow fetch cannot draw into the
-   wrong conversation. */
+   wrong conversation. The sidebar names a conversation by its first prompt,
+   and one from before titles were saved has none to show. */
 function loadHistory(id){
   return fetch("/threads/"+encodeURIComponent(id),{headers:headers()}).then(function(r){
     if(r.status===401){
@@ -1394,7 +1396,7 @@ extForm.addEventListener("submit",function(e){
 
 /* ── One run ─────────────────────────────────────────────────────────── */
 /* AG-UI has no model field, so the picker rides in forwardedProps: the server
-   switches this thread's session to it before the turn, keeping the context.
+   switches this thread's conversation to it before the turn, keeping the context.
 
    Only the message just submitted rides along: the conversation itself lives
    in the agent's pi-durable storage, so the page never sends the transcript

@@ -191,7 +191,7 @@ function fetch(path, options = {}) {
 	const url = String(path);
 	requests.push(url);
 	if (url === "/models") return Promise.resolve(json({ default: "m1", models: [{ id: "m1", label: "Model 1" }] }));
-	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, lastAnswer: "예전 답 둘" }] }));
+	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, title: "예전 질문 둘" }] }));
 	if (url === "/threads/7") return Promise.resolve(json({ id: "7", messages: HISTORY, state: { count: 2 } }));
 	if (url === "/run") {
 		runs.push(JSON.parse(options.body));

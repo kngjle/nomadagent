@@ -1,14 +1,13 @@
 /**
  * The agent's own logic, wherever it runs: conversations, the model a turn
- * uses, the agent's instructions, the session list, and one AG-UI run as a
+ * uses, the agent's instructions, the conversation list, and one AG-UI run as a
  * stream of events.
  *
  * What is left to the runtime is storage and transport: the Worker fills
- * `AgentSessions` and `AgentThreads` with a Durable Object, the Node server
+ * `AgentConversations` and `AgentThreads` with a Durable Object, the Node server
  * with SQLite files, and `response()` is the SSE answer either of them sends.
  */
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { contentText } from "@earendil-works/pi-ai/utils/text";
 import type {
 	AgentChange,
 	ConversationWatch,
@@ -19,7 +18,7 @@ import type {
 import {
 	AgUiStream,
 	agUiMessages,
-	SESSION_ID,
+	CONVERSATION_ID,
 	stateDelta,
 	usageOf,
 	type AgentRun,
@@ -37,15 +36,15 @@ import {
 import type { ModelInfo } from "./models.ts";
 import { SSE_HEADERS, type ThreadHistory, type ThreadInfo } from "./routes.ts";
 
-/** The agent choices a session holds, as pi's `pi.agent` stores them. */
-export interface SessionSettings {
+/** The agent choices a conversation holds, as pi's `pi.agent` stores them. */
+export interface ConversationSettings {
 	readonly model?: ModelRef;
 	readonly instructions?: string | null;
 	readonly thinkingLevel?: ModelThinkingLevel;
 }
 
-/** How a run on a session ended, as pi reports it. */
-export interface SessionSettled {
+/** How a run on a conversation ended, as pi reports it. */
+export interface ConversationSettled {
 	readonly status: "done" | "unanswered";
 	/** pi's reason for an unanswered run, such as `model_error`. */
 	readonly reason?: string;
@@ -54,12 +53,12 @@ export interface SessionSettled {
 }
 
 /** One conversation, with the operations a request needs. */
-export interface AgentSession {
+export interface AgentConversation {
 	/** pi's numeric conversation id, as a string. */
 	readonly id: string;
 	/** Whether pi has a conversation by this id. */
 	exists(): Promise<boolean>;
-	settings(): Promise<SessionSettings>;
+	settings(): Promise<ConversationSettings>;
 	configure(change: AgentChange): Promise<void>;
 	setModel(model: Model<Api>): Promise<void>;
 	/** The active transcript, since the newest reset. */
@@ -70,44 +69,52 @@ export interface AgentSession {
 	/** Durably admit a prompt; resolves before the model runs. */
 	submit(input: string): Promise<{ operationId: string }>;
 	/** The operation's result once pi settles it; `signal` stops only the wait. */
-	wait(operationId: string, signal?: AbortSignal): Promise<SessionSettled>;
+	wait(operationId: string, signal?: AbortSignal): Promise<ConversationSettled>;
 }
 
-/** A conversation as the session list shows it. */
-export interface SessionSummary {
+/** A conversation as the conversation list shows it. */
+export interface ConversationSummary {
 	id: string;
 	parent?: string;
 	busy: boolean;
 }
 
 /** Every conversation of one deployment. */
-export interface AgentSessions {
+export interface AgentConversations {
 	/** A new conversation, on the deployment's default model. */
-	create(): Promise<AgentSession>;
+	create(): Promise<AgentConversation>;
 	/** A handle on `id`, which may name no conversation yet. */
-	get(id: string): AgentSession;
-	list(): Promise<SessionSummary[]>;
+	get(id: string): AgentConversation;
+	list(): Promise<ConversationSummary[]>;
 }
 
-/** What an AG-UI thread keeps between runs: its session, and its state document. */
+/** What an AG-UI thread keeps between runs: the conversation it continues, and its state document. */
 export interface AgentThreads {
-	/** The session `threadId` was mapped to, if it was. */
-	session(threadId: string): Promise<string | undefined>;
-	link(threadId: string, sessionId: string): Promise<void>;
+	/** The conversation `threadId` was mapped to, if it was. */
+	conversation(threadId: string): Promise<string | undefined>;
+	link(threadId: string, conversationId: string): Promise<void>;
 	/** Every thread this agent remembers, so a snapshot can carry them. */
 	list(): Promise<string[]>;
 	state(threadId: string): Promise<Record<string, unknown>>;
 	saveState(threadId: string, state: Record<string, unknown>): Promise<void>;
+	/**
+	 * The titles of the conversations whose thread id is in `threadIds`, where one
+	 * was saved: a conversation's title is the first prompt it was given. A thread
+	 * id is the row's own name, so the title lives on the thread it was saved on.
+	 */
+	titles(threadIds: readonly string[]): Promise<Map<string, string>>;
+	/** Save `title` for the thread `threadId` names, unless it already has one. */
+	saveTitle(threadId: string, title: string): Promise<void>;
 }
 
 export interface AgentOptions {
-	sessions: AgentSessions;
+	conversations: AgentConversations;
 	threads: AgentThreads;
 	/** The models `GET /models` offers, in picker order. */
 	models: readonly ModelInfo[];
 	/** The resolved model each offered id names, for `setModel()`. */
 	switchable: ReadonlyMap<string, Model<Api>>;
-	/** The model a new session starts on. */
+	/** The model a new conversation starts on. */
 	defaultModel: Model<Api>;
 	/** The agent's instructions; `""` keeps pi's own prompt. */
 	systemPrompt: string;
@@ -126,7 +133,7 @@ export interface AgentOptions {
 }
 
 /**
- * The pi thinking level a reasoning model runs on. pi leaves a session at its
+ * The pi thinking level a reasoning model runs on. pi leaves a conversation at its
  * default `"off"`, which asks the provider for no reasoning at all, so the
  * reasoning models are raised to `"low"`: enough to stream a visible thought
  * process, and a level the models list in their `thinkingLevelMap`. A model
@@ -135,15 +142,15 @@ export interface AgentOptions {
  */
 const REASONING_LEVEL: ModelThinkingLevel = "low";
 
-const SESSION_LIMIT = 10;
-const ANSWER_SCAN = 20;
-const ANSWER_PREVIEW = 120;
+const CONVERSATION_LIMIT = 10;
+/** How much of a conversation's first prompt its saved title keeps. */
+const TITLE_LIMIT = 120;
 /** Entries `GET /threads/:id` returns when the request names no limit. */
 const HISTORY_LIMIT = 50;
 /** The most entries one history read returns, whatever `?limit=` asks for. */
 const HISTORY_MAX = 500;
 
-/** One agent over a runtime's sessions and thread store. */
+/** One agent over a runtime's conversations and thread store. */
 export class Agent {
 	private readonly options: AgentOptions;
 	/** The bundled extensions and their switches; `undefined` when this build has none. */
@@ -200,7 +207,8 @@ export class Agent {
 
 	/**
 	 * `ctx.run`: put one message on a thread and wait for the answer, exactly as
-	 * `POST /run` does for a client — same thread mapping, same model choice.
+	 * `POST /run` does for a client — same thread mapping, same model choice, and
+	 * the same first prompt saved as the conversation's title.
 	 */
 	async runForExtension(input: {
 		readonly threadId: string;
@@ -212,20 +220,23 @@ export class Agent {
 		if (threadId === "") throw new Error("run: threadId must be a non-empty string");
 		if (message.trim() === "") throw new Error("run: message must be a non-empty string");
 
-		const session = await this.sessionForThread(threadId);
-		const model = await this.useModel(session, input.model);
-		const receipt = await session.submit(message);
-		const settled = await session.wait(receipt.operationId);
+		const turn = await this.beginTurn({
+			threadId,
+			title: message,
+			prompt: message,
+			model: input.model
+		});
+		const settled = await turn.conversation.wait(turn.operationId);
 		if (settled.status === "done") {
-			return { threadId, status: "done", text: settled.text?.trim() ?? "", model };
+			return { threadId, status: "done", text: settled.text?.trim() ?? "", model: turn.model };
 		}
-		const entries = await session.messages();
+		const entries = await turn.conversation.messages();
 		return {
 			threadId,
 			status: "unanswered",
 			text: "",
 			reason: settled.reason ?? failureDetail(entries) ?? "run_failed",
-			model
+			model: turn.model
 		};
 	}
 
@@ -244,80 +255,82 @@ export class Agent {
 
 	/**
 	 * `GET /threads`: the newest conversations, oldest first. A thread is one
-	 * pi session, so the list is pi's, with the last answer each one carries.
+	 * pi conversation, so the list is pi's, named by the first prompt it was given.
 	 *
 	 * Each one is named by the thread id a run was made on, not by pi's own
-	 * session id: `POST /run` is handed that thread id, and it is the only id a
-	 * client can name again. A session no thread names (one restored without
-	 * its threads, say) falls back to its session id, which `POST /run` takes as
-	 * a thread id too.
+	 * conversation id: `POST /run` is handed that thread id, and it is the only id a
+	 * client can name again. A conversation no thread names (one restored without
+	 * its threads, say) falls back to its conversation id, which `POST /run` takes as
+	 * a thread id too. A fork is named the same way.
+	 *
+	 * The titles are one read for the whole list, and nothing here reads a
+	 * transcript: it is the conversation list and the thread store, and for a
+	 * conversation from before titles were saved the title is `""`.
 	 */
 	async listThreads(): Promise<ThreadInfo[]> {
-		const [sessions, threadIds] = await Promise.all([
-			this.options.sessions.list(),
+		const [conversations, threadIds] = await Promise.all([
+			this.options.conversations.list(),
 			this.options.threads.list()
 		]);
-		const threadBySession = await this.threadIdsBySession(threadIds);
-		const recent = sessions
+		const threadByConversation = await this.threadIdsByConversation(threadIds);
+		const recent = conversations
 			.sort((a, b) => Number(b.id) - Number(a.id))
-			.slice(0, SESSION_LIMIT)
+			.slice(0, CONVERSATION_LIMIT)
 			.reverse();
-		return Promise.all(
-			recent.map(async (session) => {
-				const page = await this.options.sessions
-					.get(session.id)
-					.entries({ order: "descending" }, ANSWER_SCAN);
-				const info: ThreadInfo = {
-					id: threadBySession.get(session.id) ?? session.id,
-					busy: session.busy
-				};
-				// A fork is named the same way, so a client can follow either side.
-				if (session.parent !== undefined) {
-					info.parent = threadBySession.get(session.parent) ?? session.parent;
-				}
-				const answer = lastAnswer(page.items);
-				if (answer !== undefined) info.lastAnswer = answer;
-				return info;
-			})
-		);
+		// A conversation is titled under the thread id, which is what a client knows
+		// it by; a conversation no thread names is titled under its conversation id.
+		const nameOf = (conversationId: string): string => threadByConversation.get(conversationId) ?? conversationId;
+		const titles = await this.options.threads.titles(recent.map((conversation) => nameOf(conversation.id)));
+		return recent.map((conversation) => {
+			const info: ThreadInfo = {
+				id: nameOf(conversation.id),
+				busy: conversation.busy,
+				title: titles.get(nameOf(conversation.id)) ?? ""
+			};
+			// A fork is named the same way, so a client can follow either side.
+			if (conversation.parent !== undefined) {
+				info.parent = threadByConversation.get(conversation.parent) ?? conversation.parent;
+			}
+			return info;
+		});
 	}
 
 	/**
-	 * The thread id that names each session — `threadId -> session` read the
+	 * The thread id that names each conversation — `threadId -> conversation` read the
 	 * other way, so the list can hand a client the id it knows.
 	 *
-	 * A numeric thread id is a pi session id (`sessionForThread` reads it that
+	 * A numeric thread id is a pi conversation id (`conversationForThread` reads it that
 	 * way unless a thread claims it), so it is left out: handed back as a
-	 * conversation's name, it would send the client to whichever session has
-	 * that number. Two threads on one session keep the first, so the name a
+	 * conversation's name, it would send the client to whichever conversation has
+	 * that number. Two threads on one conversation keep the first, so the name a
 	 * client sees is stable from one listing to the next.
 	 */
-	private async threadIdsBySession(threadIds: readonly string[]): Promise<Map<string, string>> {
+	private async threadIdsByConversation(threadIds: readonly string[]): Promise<Map<string, string>> {
 		const named = await Promise.all(
 			threadIds
-				.filter((threadId) => !SESSION_ID.test(threadId))
-				.map(async (threadId) => ({ threadId, sessionId: await this.options.threads.session(threadId) }))
+				.filter((threadId) => !CONVERSATION_ID.test(threadId))
+				.map(async (threadId) => ({ threadId, conversationId: await this.options.threads.conversation(threadId) }))
 		);
-		const bySession = new Map<string, string>();
-		for (const { threadId, sessionId } of named) {
-			if (sessionId === undefined || bySession.has(sessionId)) continue;
-			bySession.set(sessionId, threadId);
+		const byConversation = new Map<string, string>();
+		for (const { threadId, conversationId } of named) {
+			if (conversationId === undefined || byConversation.has(conversationId)) continue;
+			byConversation.set(conversationId, threadId);
 		}
-		return bySession;
+		return byConversation;
 	}
 
 	/**
 	 * `GET /threads/:id`: one conversation's transcript and state, read without
-	 * touching it. `id` is a session id from `GET /threads` or a thread id a run
+	 * touching it. `id` is a conversation id from `GET /threads` or a thread id a run
 	 * was made on; anything else is not found. A missing conversation is never
 	 * created here, so a read leaves no trace.
 	 */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
-		const session = await this.existingSession(id);
-		if (session === undefined) return undefined;
+		const conversation = await this.existingConversation(id);
+		if (conversation === undefined) return undefined;
 
 		const count = limit === undefined ? HISTORY_LIMIT : Math.min(Math.max(1, Math.trunc(limit)), HISTORY_MAX);
-		const history = await session.messages();
+		const history = await conversation.messages();
 		return {
 			id,
 			messages: agUiMessages(history.slice(-count)),
@@ -326,18 +339,18 @@ export class Agent {
 	}
 
 	/**
-	 * The conversation `id` names, when there is one: a pi session id as
+	 * The conversation `id` names, when there is one: a pi conversation id as
 	 * `GET /threads` lists it, or a thread id an earlier run was mapped to.
 	 */
-	private async existingSession(id: string): Promise<AgentSession | undefined> {
-		if (SESSION_ID.test(id)) {
-			const session = this.options.sessions.get(id);
-			if (await session.exists()) return session;
+	private async existingConversation(id: string): Promise<AgentConversation | undefined> {
+		if (CONVERSATION_ID.test(id)) {
+			const conversation = this.options.conversations.get(id);
+			if (await conversation.exists()) return conversation;
 		}
-		const mapped = await this.options.threads.session(id);
+		const mapped = await this.options.threads.conversation(id);
 		if (mapped === undefined) return undefined;
-		const session = this.options.sessions.get(mapped);
-		return (await session.exists()) ? session : undefined;
+		const conversation = this.options.conversations.get(mapped);
+		return (await conversation.exists()) ? conversation : undefined;
 	}
 
 	/**
@@ -380,37 +393,45 @@ export class Agent {
 	): Promise<void> {
 		const stream = new AgUiStream(send);
 		let watch: ConversationWatch | undefined;
-		let session: AgentSession | undefined;
+		let merged: Record<string, unknown> = {};
 		let model = this.options.defaultModel.id;
 		try {
 			await stream.start(input);
 
-			session = await this.sessionForThread(input.threadId);
-			model = await this.useModel(session, input.model);
+			// The turn's conversation, model and title are settled before the stream
+			// is drawn, and the prompt is admitted after it — the watch has to be
+			// listening before pi runs anything the client is to see.
+			const turn = await this.beginTurn({
+				threadId: input.threadId,
+				title: input.userText,
+				prompt: input.prompt,
+				model: input.model,
+				beforeSubmit: async ({ conversation }) => {
+					const state = await this.options.threads.state(input.threadId);
+					merged = input.state === undefined ? state : { ...state, ...input.state };
+					await stream.snapshot(merged);
 
-			const state = await this.options.threads.state(input.threadId);
-			const merged = input.state === undefined ? state : { ...state, ...input.state };
-			await stream.snapshot(merged);
+					// The transcript already holds every earlier turn's tool results. Mark
+					// them before the watch is attached, so neither the watch's first
+					// window nor the transcript read at the end reports them again.
+					stream.seedResults(await conversation.messages());
 
-			// The transcript already holds every earlier turn's tool results. Mark
-			// them before the watch is attached, so neither the watch's first
-			// window nor the transcript read at the end reports them again.
-			stream.seedResults(await session.messages());
+					watch = await conversation.watch();
+					watch.start(async (call) => {
+						if (call.kind !== "value") return;
+						await stream.sync(call.value);
+					});
 
-			watch = await session.watch();
-			watch.start(async (call) => {
-				if (call.kind !== "value") return;
-				await stream.sync(call.value);
+					await stream.openGeneration();
+				}
 			});
-
-			await stream.openGeneration();
-			const receipt = await session.submit(input.prompt);
+			model = turn.model;
 			// The client hanging up ends only the wait: pi keeps the run going.
-			const settled = await session.wait(receipt.operationId, signal);
-			await watch.stop();
+			const settled = await turn.conversation.wait(turn.operationId, signal);
+			await watch?.stop();
 			watch = undefined;
 
-			const entries = await session.messages();
+			const entries = await turn.conversation.messages();
 			if (settled.status === "done") {
 				await stream.settle(entries, settled.text ?? "");
 			}
@@ -454,41 +475,87 @@ export class Agent {
 	}
 
 	/**
-	 * The session an AG-UI `threadId` names. A numeric thread id is a pi
-	 * session id, and is used as it is when that session exists. Every other
-	 * thread id (a UUID, `thr-1`, …) is remembered, so the client's next run
-	 * continues the session it started with.
+	 * The front every run shares: the conversation its thread id names, the model
+	 * this turn runs on, the turn's prompt saved as the conversation's title, and
+	 * the prompt admitted to pi.
+	 *
+	 * `beforeSubmit` runs once the conversation and its model are settled and
+	 * before the prompt is admitted; `POST /run` attaches its watch and opens the
+	 * generation there, so nothing the client is to see can happen first. The
+	 * title is saved even earlier — the thread list names the conversation while
+	 * the answer is still coming — and the store keeps the first title, so a later
+	 * turn's prompt cannot rename a conversation. `ctx.run` (`runForExtension`)
+	 * goes through the same front, so an extension's conversation is titled too.
 	 */
-	private async sessionForThread(threadId: string): Promise<AgentSession> {
-		const mapped = await this.options.threads.session(threadId);
-		if (mapped !== undefined) return this.options.sessions.get(mapped);
-
-		if (SESSION_ID.test(threadId)) {
-			const session = this.options.sessions.get(threadId);
-			if (await session.exists()) return session;
-		}
-
-		const session = await this.options.sessions.create();
-		await this.options.threads.link(threadId, session.id);
-		// Two runs on one new thread may create at once; both read back the row that won.
-		return this.options.sessions.get((await this.options.threads.session(threadId)) ?? session.id);
+	private async beginTurn(input: {
+		readonly threadId: string;
+		/** The user's own words, the first of which becomes the title. */
+		readonly title: string | undefined;
+		/** What pi is given; AG-UI folds its context into this, not into the title. */
+		readonly prompt: string;
+		readonly model?: string;
+		readonly beforeSubmit?: (turn: {
+			readonly conversation: AgentConversation;
+			readonly model: string;
+		}) => Promise<void>;
+	}): Promise<{ conversation: AgentConversation; model: string; operationId: string }> {
+		const conversation = await this.conversationForThread(input.threadId);
+		const model = await this.useModel(conversation, input.model);
+		await this.rememberTitle(input.threadId, input.title);
+		await input.beforeSubmit?.({ conversation, model });
+		const receipt = await conversation.submit(input.prompt);
+		return { conversation, model, operationId: receipt.operationId };
 	}
 
 	/**
-	 * Point `session` at the model `requested` names, and return the id this
+	 * Save `text` as the title of the conversation `threadId` names, keeping a
+	 * title it already has. The title is the thread's own, so it is saved on the
+	 * row the run writes its state to. A title only names the conversation in the
+	 * thread list, so a run whose title cannot be saved still answers, and the
+	 * list falls back to reading the transcript.
+	 */
+	private async rememberTitle(threadId: string, text: string | undefined): Promise<void> {
+		const title = titleOf(text);
+		if (title === undefined) return;
+		await this.options.threads.saveTitle(threadId, title).catch(() => undefined);
+	}
+
+	/**
+	 * The conversation an AG-UI `threadId` names. A numeric thread id is a pi
+	 * conversation id, and is used as it is when that conversation exists. Every other
+	 * thread id (a UUID, `thr-1`, …) is remembered, so the client's next run
+	 * continues the conversation it started with.
+	 */
+	private async conversationForThread(threadId: string): Promise<AgentConversation> {
+		const mapped = await this.options.threads.conversation(threadId);
+		if (mapped !== undefined) return this.options.conversations.get(mapped);
+
+		if (CONVERSATION_ID.test(threadId)) {
+			const conversation = this.options.conversations.get(threadId);
+			if (await conversation.exists()) return conversation;
+		}
+
+		const conversation = await this.options.conversations.create();
+		await this.options.threads.link(threadId, conversation.id);
+		// Two runs on one new thread may create at once; both read back the row that won.
+		return this.options.conversations.get((await this.options.threads.conversation(threadId)) ?? conversation.id);
+	}
+
+	/**
+	 * Point `conversation` at the model `requested` names, and return the id this
 	 * turn runs on.
 	 *
-	 * A request that names no model leaves the session on the model it holds:
+	 * A request that names no model leaves the conversation on the model it holds:
 	 * the default applies only at creation, and that is what keeps a
 	 * conversation on the model it was switched to. The exception is a stored
-	 * model this build no longer offers — an older deploy left sessions on a
+	 * model this build no longer offers — an older deploy left conversations on a
 	 * model a free plan cannot call — which goes back to the default.
 	 *
 	 * Read the stored settings and write only when they differ: `configure` is
 	 * a commit, and doing it on every turn would grow pi's log for nothing.
 	 */
-	private async useModel(session: AgentSession, requested?: string): Promise<string> {
-		const current = (await session.settings()).model;
+	private async useModel(conversation: AgentConversation, requested?: string): Promise<string> {
+		const current = (await conversation.settings()).model;
 		const offered =
 			current !== undefined && this.options.models.some((model) => model.id === current.modelId);
 		const target =
@@ -502,11 +569,11 @@ export class Agent {
 			target !== undefined &&
 			!(current?.provider === target.provider && current.modelId === target.id)
 		) {
-			await session.setModel(target);
+			await conversation.setModel(target);
 			id = target.id;
 		}
-		await this.useThinking(session, id);
-		await this.useInstructions(session);
+		await this.useThinking(conversation, id);
+		await this.useInstructions(conversation);
 		return id;
 	}
 
@@ -516,38 +583,36 @@ export class Agent {
 	 * the text, or a turn that already has it, writes nothing and keeps pi's
 	 * own prompt.
 	 */
-	private async useInstructions(session: AgentSession): Promise<void> {
+	private async useInstructions(conversation: AgentConversation): Promise<void> {
 		const prompt = this.options.systemPrompt.trim();
 		if (prompt === "") return;
-		const agent = await session.settings();
+		const agent = await conversation.settings();
 		if (agent.instructions === prompt) return;
-		await session.configure({ instructions: prompt });
+		await conversation.configure({ instructions: prompt });
 	}
 
 	/**
-	 * Give the session the thinking level its model takes: `"low"` for a model
+	 * Give the conversation the thinking level its model takes: `"low"` for a model
 	 * whose metadata says `reasoning: true`, `"off"` for one that does not, so a
 	 * provider that cannot reason is never sent a reasoning option.
 	 */
-	private async useThinking(session: AgentSession, modelId: string): Promise<void> {
+	private async useThinking(conversation: AgentConversation, modelId: string): Promise<void> {
 		const reasoning = (this.options.switchable.get(modelId) ?? this.options.defaultModel).reasoning;
 		const wanted: ModelThinkingLevel = reasoning ? REASONING_LEVEL : "off";
-		const agent = await session.settings();
+		const agent = await conversation.settings();
 		if (agent.thinkingLevel === wanted) return;
-		await session.configure({ thinkingLevel: wanted });
+		await conversation.configure({ thinkingLevel: wanted });
 	}
 }
 
-/** The newest assistant text of a transcript page, shortened for a session list. */
-function lastAnswer(entries: readonly EntryRecord[]): string | undefined {
-	for (const entry of entries) {
-		for (const message of entry.model ?? []) {
-			if (message.role !== "assistant") continue;
-			const text = contentText(message.content, " ").trim().replace(/\s+/g, " ");
-			if (text !== "") return text.slice(0, ANSWER_PREVIEW);
-		}
-	}
-	return undefined;
+/**
+ * `text` as a saved title: whitespace collapsed to single spaces, and cut to
+ * `TITLE_LIMIT` characters. `undefined` for text with nothing in it.
+ */
+function titleOf(text: string | undefined): string | undefined {
+	const flat = (text ?? "").replace(/\s+/g, " ").trim();
+	if (flat === "") return undefined;
+	return flat.length > TITLE_LIMIT ? flat.slice(0, TITLE_LIMIT) : flat;
 }
 
 /** The last error pi recorded in the transcript, for an unanswered run. */

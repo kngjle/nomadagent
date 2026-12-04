@@ -14,7 +14,7 @@
  *
  * One database per agent wherever it runs. On SQLite that is one file
  * (`data/agent.sqlite`) and one connection, with pi's tables under the `pi_`
- * prefix beside this server's own (`agui_threads`, `agui_state`, `mcp_servers`);
+ * prefix beside this server's own (`agui_threads`, `mcp_servers`);
  * on Firestore it is pi's root collections under the same `pi_` prefix in the
  * agent's own database (`agent-<name>`); in the Worker it is the Durable Object's
  * SQLite, where pi's store already prefixes its tables with `pi_`.
@@ -52,12 +52,12 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
 	Agent,
-	type AgentSession,
-	type AgentSessions,
+	type AgentConversation,
+	type AgentConversations,
 	type AgentThreads,
-	type SessionSettled,
-	type SessionSettings,
-	type SessionSummary
+	type ConversationSettled,
+	type ConversationSettings,
+	type ConversationSummary
 } from "../agent/core.ts";
 import {
 	MemoryExtensionStore,
@@ -103,7 +103,7 @@ export function openMemoryRuntime(): Runtime {
  * The disk runtime: one SQLite file and one connection under `dataDir`
  * (`agent.sqlite`). pi's conversations, tasks and documents are the tables pi's
  * own schema creates under the `pi_` prefix, so they sit beside this server's
- * tables (`agui_threads`, `agui_state`, `mcp_servers`) in the same file and the
+ * tables (`agui_threads`, `mcp_servers`) in the same file and the
  * same connection: a backup, a move or a delete is one file, and nothing of one
  * layer can be left behind on its own.
  */
@@ -148,7 +148,7 @@ export interface AgentServerOptions {
 	provider: Provider;
 	/** The models this deployment offers, in picker order. */
 	models: readonly ModelInfo[];
-	/** `DEFAULT_MODEL`: the model a new session starts on. Unknown keeps `models[0]`. */
+	/** `DEFAULT_MODEL`: the model a new conversation starts on. Unknown keeps `models[0]`. */
 	defaultModel?: string;
 	/** The agent's own instructions; `""` keeps pi's prompt. */
 	systemPrompt: string;
@@ -209,7 +209,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	void mcp.refreshAll().catch(() => undefined);
 
 	const agent = new Agent({
-		sessions: new NodeSessions(harness, options.runtime.storage, {
+		conversations: new NodeConversations(harness, options.runtime.storage, {
 			model: { provider: defaultModel.provider, modelId: defaultModel.id }
 		}),
 		threads: options.runtime.threads,
@@ -441,7 +441,7 @@ async function toRequest(request: IncomingMessage, signal: AbortSignal): Promise
 }
 
 /** This server's conversations: pi's own, over the one `Harness`. */
-class NodeSessions implements AgentSessions {
+class NodeConversations implements AgentConversations {
 	private readonly harness: Harness;
 	private readonly storage: Storage;
 	private readonly defaults: AgentChange;
@@ -452,37 +452,37 @@ class NodeSessions implements AgentSessions {
 		this.defaults = defaults;
 	}
 
-	get(id: string): AgentSession {
-		return new NodeSession(this.harness, this.storage, id);
+	get(id: string): AgentConversation {
+		return new NodeConversation(this.harness, this.storage, id);
 	}
 
-	async create(): Promise<AgentSession> {
+	async create(): Promise<AgentConversation> {
 		const conversation = await this.harness.createConversation(
 			{ ownership: { kind: "ownerless" }, agent: this.defaults },
 			BACKGROUND_CONTEXT
 		);
-		return new NodeSession(this.harness, this.storage, String(conversation.id));
+		return new NodeConversation(this.harness, this.storage, String(conversation.id));
 	}
 
-	async list(): Promise<SessionSummary[]> {
-		const sessions: SessionSummary[] = [];
+	async list(): Promise<ConversationSummary[]> {
+		const conversations: ConversationSummary[] = [];
 		let cursor: Cursor | undefined;
 		for (;;) {
 			const page = await this.storage.scanConversations({}, 100, cursor, BACKGROUND_CONTEXT);
 			for (const record of page.items) {
 				const live = await this.harness.snapshot(LiveDoc, record.id, BACKGROUND_CONTEXT);
-				const session: SessionSummary = { id: String(record.id), busy: live?.run !== undefined };
-				if (record.parent !== undefined) session.parent = String(record.parent.conversationId);
-				sessions.push(session);
+				const conversation: ConversationSummary = { id: String(record.id), busy: live?.run !== undefined };
+				if (record.parent !== undefined) conversation.parent = String(record.parent.conversationId);
+				conversations.push(conversation);
 			}
-			if (page.next === undefined) return sessions;
+			if (page.next === undefined) return conversations;
 			cursor = page.next;
 		}
 	}
 }
 
 /** One pi conversation in this process, as `Agent` uses it. */
-class NodeSession implements AgentSession {
+class NodeConversation implements AgentConversation {
 	readonly id: string;
 	private readonly harness: Harness;
 	private readonly storage: Storage;
@@ -502,9 +502,9 @@ class NodeSession implements AgentSession {
 		return (await this.conversation()) !== undefined;
 	}
 
-	async settings(): Promise<SessionSettings> {
+	async settings(): Promise<ConversationSettings> {
 		const conversation = await this.conversation();
-		if (conversation === undefined) throw new Error(`Unknown pi session ${this.id}`);
+		if (conversation === undefined) throw new Error(`Unknown pi conversation ${this.id}`);
 		const agent = await conversation.agent(BACKGROUND_CONTEXT);
 		return { model: agent.model, instructions: agent.instructions, thinkingLevel: agent.thinkingLevel };
 	}
@@ -542,7 +542,7 @@ class NodeSession implements AgentSession {
 	 * Wait for the operation `submit()` admitted, then read the answer's text
 	 * from the transcript. `signal` stops only this wait, not the run.
 	 */
-	async wait(operationId: string, signal?: AbortSignal): Promise<SessionSettled> {
+	async wait(operationId: string, signal?: AbortSignal): Promise<ConversationSettled> {
 		const context = signal === undefined ? BACKGROUND_CONTEXT : withAbortSignal(signal, BACKGROUND_CONTEXT);
 		const record = await this.storage.submissionByRequest(conversationId(this.id), operationId, context);
 		if (record === undefined) return { status: "unanswered", reason: "not_found" };
@@ -559,10 +559,10 @@ class NodeSession implements AgentSession {
 		return { status: "done", text: assistantText(page.items[0]) };
 	}
 
-	/** The conversation, or the error pi's own session handle would throw. */
+	/** The conversation, or the error pi's own conversation handle would throw. */
 	private async required(): Promise<Conversation> {
 		const conversation = await this.conversation();
-		if (conversation === undefined) throw new Error(`Unknown pi session ${this.id}`);
+		if (conversation === undefined) throw new Error(`Unknown pi conversation ${this.id}`);
 		return conversation;
 	}
 }
@@ -574,43 +574,93 @@ function assistantText(entry: EntryRecord | undefined): string {
 	return contentText(message.content, "");
 }
 
-/** A pi session's id, as pi's numeric conversation id. */
-function conversationId(session: string): ConversationId {
-	return Number(session) as ConversationId;
+/** A pi conversation's id, as pi's numeric conversation id. */
+function conversationId(conversation: string): ConversationId {
+	return Number(conversation) as ConversationId;
 }
 
-/** This server's own tables in `agent.sqlite`: MCP servers, AG-UI threads and state (pi's are `pi_*`). */
+/** How many conversation ids one title query asks for, so a big agent stays under SQL's variable limit. */
+const TITLE_PAGE = 100;
+
+/**
+ * How to give an older `agui_threads` table the state and title columns (and a
+ * nullable conversation): nothing to run when the table already has them. The
+ * rows it already holds are thread → conversation links, kept as they are —
+ * and an older table's link column, `session_id` before pi-durable named it a
+ * conversation, is carried into `conversation_id`.
+ */
+function upgradeStatements(db: DatabaseSync): string[] {
+	const columns = db
+		.prepare("SELECT name, \"notnull\" FROM pragma_table_info('agui_threads')")
+		.all() as { name: string; notnull: number }[];
+	const byName = new Map(columns.map((column) => [String(column.name), Number(column.notnull)]));
+	const current = byName.has("state") && byName.has("title") && byName.get("conversation_id") === 0;
+	if (current) return [];
+	// The link column an older table kept its links in: `conversation_id` when
+	// only the rest of the table is behind, `session_id` before that rename.
+	const link = byName.has("conversation_id") ? "conversation_id" : "session_id";
+	const state = byName.has("state") ? ", state" : "";
+	const title = byName.has("title") ? ", title" : "";
+	return [
+		"DROP TABLE IF EXISTS agui_threads_old",
+		"ALTER TABLE agui_threads RENAME TO agui_threads_old",
+		"CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, conversation_id TEXT, state TEXT NOT NULL DEFAULT '{}', title TEXT)",
+		`INSERT INTO agui_threads (thread_id, conversation_id${state}${title}) SELECT thread_id, ${link}${state}${title} FROM agui_threads_old`,
+		"DROP TABLE agui_threads_old"
+	];
+}
+
+/**
+ * This server's own tables in `agent.sqlite`: MCP servers and AG-UI threads
+ * (pi's are `pi_*`). A thread is one `agui_threads` row — the conversation it
+ * continues, its state, and the title its conversation is listed by — the same
+ * table the Worker's Durable Object keeps (`./durable-threads.ts`).
+ */
 class NodeThreads implements AgentThreads {
 	private readonly db: DatabaseSync;
 
 	constructor(db: DatabaseSync) {
 		this.db = db;
+		// `conversation_id` is nullable: `POST /_import` saves a state first, and a run
+		// on a conversation-id thread saves a title, before either has a link.
 		db.exec(
-			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);" +
-				"CREATE TABLE IF NOT EXISTS agui_state (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL);"
+			"CREATE TABLE IF NOT EXISTS agui_threads (thread_id TEXT PRIMARY KEY, conversation_id TEXT, state TEXT NOT NULL DEFAULT '{}', title TEXT)"
 		);
+		// A file from before this table had three columns still holds
+		// `agui_threads (thread_id, session_id NOT NULL)`: a state or a title has
+		// nowhere to go, and a row without a conversation cannot be written at all.
+		// Rebuild the table around the links it already has; the old state and
+		// title tables are not carried over.
+		for (const statement of upgradeStatements(db)) db.exec(statement);
 	}
 
-	async session(threadId: string): Promise<string | undefined> {
-		const row = this.db.prepare("SELECT session_id FROM agui_threads WHERE thread_id = ?").get(threadId);
-		return row === undefined ? undefined : String(row.session_id);
+	async conversation(threadId: string): Promise<string | undefined> {
+		const row = this.db.prepare("SELECT conversation_id FROM agui_threads WHERE thread_id = ?").get(threadId);
+		return row === undefined || row.conversation_id === null ? undefined : String(row.conversation_id);
 	}
 
-	async link(threadId: string, sessionId: string): Promise<void> {
+	async link(threadId: string, conversationId: string): Promise<void> {
+		// The first link wins, and a row that already has a state or a title keeps
+		// them: only an empty `conversation_id` is filled.
 		this.db
-			.prepare("INSERT OR IGNORE INTO agui_threads (thread_id, session_id) VALUES (?, ?)")
-			.run(threadId, sessionId);
+			.prepare(
+				"INSERT INTO agui_threads (thread_id, conversation_id) VALUES (?, ?) " +
+					"ON CONFLICT(thread_id) DO UPDATE SET conversation_id = COALESCE(agui_threads.conversation_id, excluded.conversation_id)"
+			)
+			.run(threadId, conversationId);
 	}
 
 	async list(): Promise<string[]> {
+		// Only linked threads: a row left by a title or a state alone is not a
+		// thread a client can open.
 		return this.db
-			.prepare("SELECT thread_id FROM agui_threads ORDER BY thread_id")
+			.prepare("SELECT thread_id FROM agui_threads WHERE conversation_id IS NOT NULL ORDER BY thread_id")
 			.all()
 			.map((row) => String(row.thread_id));
 	}
 
 	async state(threadId: string): Promise<Record<string, unknown>> {
-		const row = this.db.prepare("SELECT state FROM agui_state WHERE thread_id = ?").get(threadId);
+		const row = this.db.prepare("SELECT state FROM agui_threads WHERE thread_id = ?").get(threadId);
 		if (row === undefined) return {};
 		try {
 			const parsed: unknown = JSON.parse(String(row.state));
@@ -623,35 +673,91 @@ class NodeThreads implements AgentThreads {
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
+		// Only `state`: the conversation and the title of the row stay as they are.
 		this.db
-			.prepare("INSERT OR REPLACE INTO agui_state (thread_id, state) VALUES (?, ?)")
+			.prepare(
+				"INSERT INTO agui_threads (thread_id, state) VALUES (?, ?) " +
+					"ON CONFLICT(thread_id) DO UPDATE SET state = excluded.state"
+			)
 			.run(threadId, JSON.stringify(state));
+	}
+
+	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
+		const titles = new Map<string, string>();
+		for (let start = 0; start < threadIds.length; start += TITLE_PAGE) {
+			const chunk = threadIds.slice(start, start + TITLE_PAGE);
+			const marks = chunk.map(() => "?").join(", ");
+			const rows = this.db
+				.prepare(`SELECT thread_id, title FROM agui_threads WHERE thread_id IN (${marks}) AND title IS NOT NULL`)
+				.all(...chunk);
+			for (const row of rows) titles.set(String(row.thread_id), String(row.title));
+		}
+		return titles;
+	}
+
+	async saveTitle(threadId: string, title: string): Promise<void> {
+		// The first prompt wins: a later turn never renames the conversation.
+		this.db
+			.prepare(
+				"INSERT INTO agui_threads (thread_id, title) VALUES (?, ?) " +
+					"ON CONFLICT(thread_id) DO UPDATE SET title = COALESCE(agui_threads.title, excluded.title)"
+			)
+			.run(threadId, title);
 	}
 }
 
-/** The memory runtime's AG-UI threads: a map, gone with the process. */
-class MemoryThreads implements AgentThreads {
-	private readonly sessions = new Map<string, string>();
-	private readonly states = new Map<string, Record<string, unknown>>();
+/** One `agui_threads` row, in memory. */
+interface MemoryThreadRow {
+	conversationId?: string;
+	state?: Record<string, unknown>;
+	title?: string;
+}
 
-	async session(threadId: string): Promise<string | undefined> {
-		return this.sessions.get(threadId);
+/** The memory runtime's AG-UI threads: the same one row per thread, gone with the process. */
+class MemoryThreads implements AgentThreads {
+	private readonly rows = new Map<string, MemoryThreadRow>();
+
+	async conversation(threadId: string): Promise<string | undefined> {
+		return this.rows.get(threadId)?.conversationId;
 	}
 
-	async link(threadId: string, sessionId: string): Promise<void> {
-		if (!this.sessions.has(threadId)) this.sessions.set(threadId, sessionId);
+	async link(threadId: string, conversationId: string): Promise<void> {
+		// The first link wins; a row's state and title stay as they are.
+		const row = this.rows.get(threadId) ?? {};
+		if (row.conversationId === undefined) this.rows.set(threadId, { ...row, conversationId });
 	}
 
 	async list(): Promise<string[]> {
-		return [...this.sessions.keys()];
+		// Only linked threads: a row left by a title or a state alone is not a
+		// thread a client can open.
+		return [...this.rows]
+			.filter(([, row]) => row.conversationId !== undefined)
+			.map(([threadId]) => threadId)
+			.sort();
 	}
 
 	async state(threadId: string): Promise<Record<string, unknown>> {
-		return this.states.get(threadId) ?? {};
+		return this.rows.get(threadId)?.state ?? {};
 	}
 
 	async saveState(threadId: string, state: Record<string, unknown>): Promise<void> {
-		this.states.set(threadId, state);
+		const row = this.rows.get(threadId) ?? {};
+		this.rows.set(threadId, { ...row, state });
+	}
+
+	async titles(threadIds: readonly string[]): Promise<Map<string, string>> {
+		const titles = new Map<string, string>();
+		for (const threadId of threadIds) {
+			const title = this.rows.get(threadId)?.title;
+			if (title !== undefined) titles.set(threadId, title);
+		}
+		return titles;
+	}
+
+	async saveTitle(threadId: string, title: string): Promise<void> {
+		// The first prompt wins: a later turn never renames the conversation.
+		const row = this.rows.get(threadId) ?? {};
+		if (row.title === undefined) this.rows.set(threadId, { ...row, title });
 	}
 }
 

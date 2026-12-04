@@ -169,7 +169,7 @@ The agent reads its settings from the environment; `create` writes them for you
 | `GEMINI_API_KEY` | Gemini API key (GCP and server targets) |
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
-| `DEFAULT_MODEL` | Model a new session starts on |
+| `DEFAULT_MODEL` | Model a new conversation starts on |
 | `PACKAGE_EXTENSIONS` | The `--ext` list this deployment was built with, as JSON — written by `create`/`upgrade`, read back so an upgrade keeps it and `ownagent ext` can change it |
 | `PORT` | Listen port (default `8787`) |
 | `HOST` | Listen host (default `127.0.0.1`) |
@@ -185,7 +185,8 @@ Do not do that on a public address.
 | `GET /health` | Liveness — no token needed |
 | `GET /models` | Models this deployment can use, with its default |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
-| `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and with its last answer |
+| `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and named by its first prompt — read from the thread store, never from a transcript |
+
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
@@ -317,9 +318,11 @@ One database per agent, in every target, and each layer's part of it is named fo
 `pi-durable`'s conversations, entries, tasks, submissions and documents are the `pi_` tables (a
 SQLite file or the Durable Object's database) or the `pi_` collections (Firestore), while the
 agent's own tables — the AG-UI threads, the MCP servers and the package extension switches — keep
-their names (`agui_threads`, `agui_state`, `mcp_servers`, `package_extensions`; `mcp`, `threads`,
-`threadStates`, `extensions`). A backup, a move or a delete is therefore one file or one database,
-and nothing of one layer can be left behind on its own.
+their names (`agui_threads`, `mcp_servers`, `package_extensions`; `aguiThreads`, `mcpServers`,
+`extensions`). A thread is one row, or one `aguiThreads` document: the conversation it continues,
+the state it keeps between runs, and the title its conversation is listed by. A backup, a move or
+a delete is therefore one file or one database, and nothing of one layer can be left behind on its
+own.
 
 Cloud Run runs with `--max-instances=1` for correctness, not for cost: `pi-durable` assumes one
 process writes a store. Requests get a 3600 s timeout and 512 MiB.

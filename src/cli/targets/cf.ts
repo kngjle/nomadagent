@@ -318,7 +318,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		`  - Kept vars: ${"bindings" in read ? Object.keys(kept).length === 0 ? "none yet" : Object.keys(kept).join(" · ") : "unknown (not readable)"}`
 	);
 	console.log(
-		`  - Default model: ${model ?? (kept.DEFAULT_MODEL === undefined ? "unchanged (new sessions use the runtime default)" : `unchanged (${kept.DEFAULT_MODEL})`)}`
+		`  - Default model: ${model ?? (kept.DEFAULT_MODEL === undefined ? "unchanged (new conversations use the runtime default)" : `unchanged (${kept.DEFAULT_MODEL})`)}`
 	);
 	console.log(`  - System prompt: ${prompt !== "" ? "replaced" : kept.SYSTEM_PROMPT === undefined ? "unchanged (none set)" : "unchanged"}`);
 	console.log(

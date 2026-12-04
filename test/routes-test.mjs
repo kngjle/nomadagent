@@ -11,7 +11,7 @@ import {
 	agUiMessages,
 	runAgentInput,
 	stateDelta,
-	SESSION_ID
+	CONVERSATION_ID
 } from "../src/agent/agui.ts";
 import { Agent } from "../src/agent/core.ts";
 import { handle } from "../src/agent/routes.ts";
@@ -119,12 +119,12 @@ const messages = agUiMessages([
 	}
 ]);
 check("기록은 AG-UI 메시지가 된다", messages.length === 1 && messages[0].role === "user" && messages[0].content === "안녕", JSON.stringify(messages));
-check("세션 id 규칙은 숫자만", SESSION_ID.test("12") && !SESSION_ID.test("abc") && !SESSION_ID.test("0"));
+check("대화 id 규칙은 숫자만", CONVERSATION_ID.test("12") && !CONVERSATION_ID.test("abc") && !CONVERSATION_ID.test("0"));
 
 // ── Dialogue history (`GET /threads/:id`) ───────────────────────────────
 // A fake deployment over stored transcripts: the read finds a conversation by
-// session id and by mapped thread id, slices the newest `limit` entries,
-// carries the thread's state, and opens no session for an id it cannot find.
+// conversation id and by mapped thread id, slices the newest `limit` entries,
+// carries the thread's state, and opens no conversation for an id it cannot find.
 function entry(id, role, text) {
 	return {
 		id,
@@ -134,7 +134,7 @@ function entry(id, role, text) {
 	};
 }
 
-function fakeSession(id, entries) {
+function fakeConversation(id, entries) {
 	return {
 		id,
 		exists: async () => entries !== undefined,
@@ -149,20 +149,20 @@ function fakeSession(id, entries) {
 	};
 }
 
-function fakeAgent(entriesBySession, mapped, states) {
-	const sessions = new Map(Object.entries(entriesBySession));
+function fakeAgent(entriesByConversation, mapped, states) {
+	const conversations = new Map(Object.entries(entriesByConversation));
 	let created = 0;
 	const agent = new Agent({
-		sessions: {
+		conversations: {
 			create: async () => {
 				created += 1;
-				throw new Error("a read must not create a session");
+				throw new Error("a read must not create a conversation");
 			},
-			get: (id) => fakeSession(id, sessions.get(id)),
+			get: (id) => fakeConversation(id, conversations.get(id)),
 			list: async () => []
 		},
 		threads: {
-			session: async (threadId) => mapped[threadId],
+			conversation: async (threadId) => mapped[threadId],
 			link: async () => undefined,
 			list: async () => Object.keys(mapped),
 			state: async (threadId) => states[threadId] ?? {},
@@ -179,19 +179,19 @@ function fakeAgent(entriesBySession, mapped, states) {
 const stored = [entry(11, "user", "first"), entry(12, "assistant", "second"), entry(13, "user", "third")];
 const deployment = fakeAgent({ "1": stored }, { "thr-a": "1" }, { "1": { count: 3 } });
 
-const bySession = await deployment.agent.threadHistory("1");
+const byId = await deployment.agent.threadHistory("1");
 check(
-	"history: a session id reads its transcript",
-	bySession !== undefined && bySession.id === "1" && bySession.messages.length === 3,
-	JSON.stringify(bySession)
+	"history: a conversation id reads its transcript",
+	byId !== undefined && byId.id === "1" && byId.messages.length === 3,
+	JSON.stringify(byId)
 );
 check(
 	"history: roles and text survive",
-	bySession.messages.map((message) => `${message.role}:${message.content}`).join("|") ===
+	byId.messages.map((message) => `${message.role}:${message.content}`).join("|") ===
 		"user:first|assistant:second|user:third",
-	JSON.stringify(bySession.messages)
+	JSON.stringify(byId.messages)
 );
-check("history: the thread's state comes along", bySession.state.count === 3, JSON.stringify(bySession.state));
+check("history: the thread's state comes along", byId.state.count === 3, JSON.stringify(byId.state));
 
 const byThread = await deployment.agent.threadHistory("thr-a");
 check(
@@ -209,7 +209,7 @@ check(
 
 const missing = await deployment.agent.threadHistory("99");
 check("history: an unknown id is not found", missing === undefined, JSON.stringify(missing));
-check("history: a miss creates no session", deployment.created() === 0, String(deployment.created()));
+check("history: a miss creates no conversation", deployment.created() === 0, String(deployment.created()));
 
 const many = fakeAgent(
 	{ "2": Array.from({ length: 600 }, (_, index) => entry(100 + index, "user", `m${index}`)) },
@@ -340,13 +340,15 @@ const secondTurn = toolTurnSession([
 	resultEntry(23, PRIOR_CALL, "first result")
 ]);
 const replayAgent = new Agent({
-	sessions: { create: async () => secondTurn, get: () => secondTurn, list: async () => [] },
+	conversations: { create: async () => secondTurn, get: () => secondTurn, list: async () => [] },
 	threads: {
-		session: async (threadId) => (threadId === "thr-t" ? "1" : undefined),
+		conversation: async (threadId) => (threadId === "thr-t" ? "1" : undefined),
 		link: async () => undefined,
 		list: async () => ["thr-t"],
 		state: async () => ({}),
-		saveState: async () => undefined
+		saveState: async () => undefined,
+		titles: async () => new Map(),
+		saveTitle: async () => undefined
 	},
 	models: [],
 	switchable: new Map(),
