@@ -35,7 +35,14 @@ import {
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
-import { SSE_HEADERS, type ThreadHistory, type ThreadInfo } from "./routes.ts";
+import { LiveThreads } from "./live.ts";
+import {
+	SSE_HEADERS,
+	SUBSCRIBE_HEADERS,
+	type AcceptedRun,
+	type ThreadHistory,
+	type ThreadInfo
+} from "./routes.ts";
 
 /** The agent choices a session holds, as pi's `pi.agent` stores them. */
 export interface SessionSettings {
@@ -53,6 +60,21 @@ export interface SessionSettled {
 	readonly text?: string;
 }
 
+/** What one prompt may do to a conversation that is already running, in pi's words. */
+export type WhenBusy = "steer" | "followUp" | "reject";
+
+/** What `submit()` takes besides the prompt itself. */
+export interface SubmitOptions {
+	/**
+	 * The id pi admits the prompt under. A caller that answers before the run
+	 * ends — `POST /run`'s `202` — gives one, so the answer can name the
+	 * operation the client will see settle.
+	 */
+	readonly operationId?: string;
+	/** What the prompt does when the conversation is running; pi's own default is `followUp`. */
+	readonly whenBusy?: WhenBusy;
+}
+
 /** One conversation, with the operations a request needs. */
 export interface AgentSession {
 	/** pi's numeric conversation id, as a string. */
@@ -68,7 +90,7 @@ export interface AgentSession {
 	entries(query: { order?: "ascending" | "descending" }, limit: number): Promise<{ items: readonly EntryRecord[] }>;
 	watch(): Promise<ConversationWatch>;
 	/** Durably admit a prompt; resolves before the model runs. */
-	submit(input: string): Promise<{ operationId: string }>;
+	submit(input: string, options?: SubmitOptions): Promise<{ operationId: string }>;
 	/** The operation's result once pi settles it; `signal` stops only the wait. */
 	wait(operationId: string, signal?: AbortSignal): Promise<SessionSettled>;
 }
@@ -142,12 +164,21 @@ const ANSWER_PREVIEW = 120;
 const HISTORY_LIMIT = 50;
 /** The most entries one history read returns, whatever `?limit=` asks for. */
 const HISTORY_MAX = 500;
+/**
+ * How long a `GET /threads/:id` subscription may sit quiet before a comment line
+ * goes out. Nothing is waiting on it but the client's connection: a phone on a
+ * mobile network or a proxy in between drops a stream that says nothing, and a
+ * turn can be quiet for a while (a long tool call) before its next event.
+ */
+const HEARTBEAT_MS = 15_000;
 
 /** One agent over a runtime's sessions and thread store. */
 export class Agent {
 	private readonly options: AgentOptions;
 	/** The bundled extensions and their switches; `undefined` when this build has none. */
 	private readonly packageExtensions: PackageExtensions | undefined;
+	/** The turns running in this process, and the streams following them. */
+	private readonly live = new LiveThreads();
 
 	constructor(options: AgentOptions) {
 		this.options = options;
@@ -369,6 +400,104 @@ export class Agent {
 	}
 
 	/**
+	 * `POST /run` answered as JSON: admit the run, hand back `202`'s body at
+	 * once, and let the turn finish on its own.
+	 *
+	 * `waitUntil` is the runtime's promise keeper — the Durable Object's
+	 * `ctx.waitUntil`, the Node server's background set — so the platform keeps
+	 * the process alive while the turn runs even though nothing is waiting on a
+	 * response. That is what makes the answer outlive the client: the model is
+	 * called, the generation is committed to pi and the thread's state is saved
+	 * whether or not anyone is still connected. A client that is connected reads
+	 * it from the thread's `text/event-stream`; one that left finds it in the
+	 * transcript.
+	 */
+	acceptedRun(input: AgentRun, waitUntil: (work: Promise<unknown>) => void): AcceptedRun {
+		const operationId = input.operationId ?? crypto.randomUUID();
+		const run: AgentRun = { ...input, operationId };
+		// The log opens before the run's first event: a client that subscribes
+		// right after this answer replays the turn from its `RUN_STARTED`.
+		this.live.begin(run.threadId, run.runId);
+		waitUntil(
+			this.runAgent(run, async (event) => this.live.publish(run.threadId, run.runId, event), new AbortController().signal)
+				.catch((error: unknown) => {
+					console.error("background run failed:", error);
+				})
+				.finally(() => this.live.end(run.threadId, run.runId))
+		);
+		return { threadId: run.threadId, runId: run.runId, operationId };
+	}
+
+	/**
+	 * `GET /threads/:id` with `Accept: text/event-stream`: the stored transcript
+	 * and state, the turn in flight as far as it has got, then every event of a
+	 * run on the thread until `signal` aborts.
+	 *
+	 * A thread that is not there opens empty instead of failing: a client starts
+	 * following a conversation it is about to run, and the run's events arrive on
+	 * the stream it already holds. A turn's events, and the replay that carries
+	 * a client joining mid-answer, come from `LiveThreads`.
+	 */
+	async subscribe(threadId: string, signal: AbortSignal): Promise<Response> {
+		// Joining the stream and taking what it must replay is one step, so an
+		// event published now is either in the replay or queued, never both.
+		const subscription = this.live.attach(threadId);
+		let history: ThreadHistory | undefined;
+		try {
+			history = await this.threadHistory(threadId);
+		} catch (error) {
+			// Nothing is answered, so nothing will close the subscription but this.
+			subscription.close();
+			throw error;
+		}
+
+		const encoder = new TextEncoder();
+		const body = new TransformStream<Uint8Array, Uint8Array>();
+		const writer = body.writable.getWriter();
+		let open = true;
+		const write = async (chunk: string): Promise<void> => {
+			if (!open) return;
+			await writer.write(encoder.encode(chunk));
+		};
+		const send = async (event: unknown): Promise<void> => {
+			await write(`data: ${JSON.stringify(event)}\n\n`);
+		};
+		const finish = async (): Promise<void> => {
+			if (!open) return;
+			open = false;
+			subscription.close();
+			await writer.close().catch(() => undefined);
+		};
+
+		void (async () => {
+			if (signal.aborted) {
+				await finish();
+				return;
+			}
+			signal.addEventListener("abort", () => void finish(), { once: true });
+			try {
+				await send({ type: "MESSAGES_SNAPSHOT", messages: history?.messages ?? [] });
+				await send({ type: "STATE_SNAPSHOT", snapshot: history?.state ?? {} });
+				for (const event of subscription.replay) await send(event);
+				for (;;) {
+					const next = await subscription.next(HEARTBEAT_MS);
+					if (next.kind === "closed") break;
+					if (next.kind === "timeout") {
+						await write(": keep-alive\n\n");
+						continue;
+					}
+					await send(next.event);
+				}
+			} catch {
+				// A client that hung up rejects the write; the subscription ends with it.
+			}
+			await finish();
+		})();
+
+		return new Response(body.readable, { headers: SUBSCRIBE_HEADERS });
+	}
+
+	/**
 	 * Emit the events of one AG-UI run, in protocol order, through `send`.
 	 * `send` fails quietly once the client is gone; `signal` aborted means the
 	 * client hung up, which ends the wait but not the run.
@@ -404,7 +533,10 @@ export class Agent {
 			});
 
 			await stream.openGeneration();
-			const receipt = await session.submit(input.prompt);
+			const receipt = await session.submit(input.prompt, {
+				...(input.operationId === undefined ? {} : { operationId: input.operationId }),
+				...(input.whenBusy === undefined ? {} : { whenBusy: input.whenBusy })
+			});
 			// The client hanging up ends only the wait: pi keeps the run going.
 			const settled = await session.wait(receipt.operationId, signal);
 			await watch.stop();

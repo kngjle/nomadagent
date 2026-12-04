@@ -43,6 +43,19 @@ export interface ThreadHistory {
 	state: Record<string, unknown>;
 }
 
+/**
+ * What `POST /run` answers at once when the client takes its answer as JSON:
+ * the run it accepted, which `GET /threads/:id` then streams.
+ */
+export interface AcceptedRun {
+	/** The thread the run was made on. */
+	threadId: string;
+	/** The run's id, as every event of it carries it. */
+	runId: string;
+	/** pi's id for the admitted prompt. */
+	operationId: string;
+}
+
 /** What the routes need from the runtime: the agent, as an HTTP caller sees it. */
 export interface AgentApi {
 	/** The models `GET /models` lists, with this deployment's default. */
@@ -57,6 +70,14 @@ export interface AgentApi {
 	setExtensionConfig(name: string, config: Readonly<Record<string, string>>): Promise<ExtensionsState>;
 	/** `GET /threads/:id`: one thread's transcript and state, or nothing when it is not there. */
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
+	/**
+	 * `GET /threads/:id` with `Accept: text/event-stream`: the thread's stored
+	 * transcript and state as a `MESSAGES_SNAPSHOT` and a `STATE_SNAPSHOT`, then
+	 * every event of a run on it as it happens, until `signal` aborts. A thread
+	 * that does not exist yet opens empty rather than 404s, so a client can
+	 * follow a conversation it is about to start.
+	 */
+	subscribeThread(id: string, signal: AbortSignal): Promise<Response>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -64,6 +85,13 @@ export interface AgentApi {
 	removeMcp(id: string): Promise<McpState>;
 	/** `POST /run`: one AG-UI run, streaming as the model writes. */
 	runResponse(run: AgentRun, signal: AbortSignal): Promise<Response>;
+	/**
+	 * `POST /run` answered as JSON: admit the run, finish it in the background,
+	 * and answer `202` with what it was given. Its events reach the thread's
+	 * `text/event-stream` subscribers, and its transcript is committed whether
+	 * or not anyone is still listening.
+	 */
+	startRun(run: AgentRun): Promise<AcceptedRun>;
 }
 
 /**
@@ -162,6 +190,45 @@ export const SSE_HEADERS = {
 	"Connection": "keep-alive",
 	...CORS
 };
+
+/**
+ * The headers of `GET /threads/:id`'s subscription stream: the same events, but
+ * a snapshot that must not be cached and an answer that depends on `Accept`.
+ */
+export const SUBSCRIBE_HEADERS = {
+	"Content-Type": "text/event-stream; charset=utf-8",
+	"Cache-Control": "no-store",
+	"Vary": "Accept",
+	"Connection": "keep-alive",
+	...CORS
+};
+
+/**
+ * Whether a request asks for the live event stream rather than the JSON answer.
+ * Both `GET /threads/:id` and `POST /run` read it; the EventSource-style client
+ * and the chat page send it.
+ */
+function wantsStream(request: Request): boolean {
+	return (request.headers.get("Accept") ?? "").toLowerCase().includes("text/event-stream");
+}
+
+/**
+ * Whether a request asks to be answered at once, with the run continuing in the
+ * background: `Accept: application/json`. A request that names no `Accept` keeps
+ * the streaming answer, so an AG-UI client written before this existed reads
+ * what it always did.
+ */
+function wantsAccepted(request: Request): boolean {
+	const accept = (request.headers.get("Accept") ?? "").toLowerCase();
+	return accept.includes("application/json") && !accept.includes("text/event-stream");
+}
+
+/** A JSON answer that varies on `Accept`, as every route that negotiates it does. */
+function negotiatedJson(body: unknown, init?: ResponseInit): Response {
+	const response = Response.json(body, init);
+	response.headers.set("Vary", "Accept");
+	return response;
+}
 
 export async function handle(
 	request: Request,
@@ -361,7 +428,10 @@ export async function handle(
 	}
 
 	// One conversation's transcript, for a client that opens it: the newest
-	// entries (50 by default, `?limit=` asks for another count up to 500).
+	// entries (50 by default, `?limit=` asks for another count up to 500). With
+	// `Accept: text/event-stream` it is the same transcript and state as the
+	// stream's first two events, followed by the thread's live events until the
+	// client goes away — a thread nothing has run on yet opens empty.
 	const threadRoute = /^\/threads\/([^/]+)$/.exec(url.pathname);
 	if (threadRoute !== null && request.method === "GET") {
 		let id: string;
@@ -369,6 +439,9 @@ export async function handle(
 			id = decodeURIComponent(threadRoute[1] ?? "");
 		} catch {
 			return new Response("Not found", { status: 404 });
+		}
+		if (wantsStream(request)) {
+			return agent.subscribeThread(id, request.signal);
 		}
 		const raw = url.searchParams.get("limit");
 		let limit: number | undefined;
@@ -380,9 +453,9 @@ export async function handle(
 		}
 		const history = await agent.threadHistory(id, limit);
 		if (history === undefined) {
-			return Response.json({ error: "thread not found" }, { status: 404 });
+			return negotiatedJson({ error: "thread not found" }, { status: 404 });
 		}
-		return Response.json(history);
+		return negotiatedJson(history);
 	}
 
 	if (url.pathname === "/run" && request.method === "POST") {
@@ -397,6 +470,21 @@ export async function handle(
 		if ("error" in run) {
 			// Nothing ran, so the refusal is a plain 400 instead of a RUN_ERROR on a stream.
 			return Response.json({ error: run.error }, { status: 400 });
+		}
+
+		// `Accept: application/json` asks for the turn to run on its own: the
+		// answer is the run that was admitted, and its events go to the thread's
+		// subscribers until it ends (the client hangs up, the turn does not).
+		if (wantsAccepted(request)) {
+			try {
+				const accepted = await agent.startRun(run);
+				return negotiatedJson(accepted, {
+					status: 202,
+					headers: { Location: `/threads/${encodeURIComponent(accepted.threadId)}` }
+				});
+			} catch (error) {
+				return negotiatedJson({ error: message(error) }, { status: 503 });
+			}
 		}
 
 		// The run streams as the model writes; the client hanging up aborts

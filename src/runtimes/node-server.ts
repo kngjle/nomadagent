@@ -57,7 +57,8 @@ import {
 	type AgentThreads,
 	type SessionSettled,
 	type SessionSettings,
-	type SessionSummary
+	type SessionSummary,
+	type SubmitOptions
 } from "../agent/core.ts";
 import {
 	MemoryExtensionStore,
@@ -228,21 +229,25 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	// before the first request: a restart must not bring their tools back on.
 	await agent.restoreExtensions();
 
-	const api = nodeApi(agent, mcp, options.models, defaultModel.id);
-	// `ctx.waitUntil` on this runtime: background work an extension left behind
-	// is kept until it settles, its failure logged instead of lost, and a
-	// shutdown gives it a moment before the process goes.
+	// `ctx.waitUntil` on this runtime: background work an extension left behind,
+	// or a `POST /run` answered as JSON, is kept until it settles, its failure
+	// logged instead of lost, and a shutdown gives it a moment before the process
+	// goes. On Cloud Run this is the one promise the platform throttles CPU for
+	// once the response is sent (request-based billing): a long turn can stall
+	// between events unless the service runs with CPU always allocated
+	// (`--no-cpu-throttling` or instance-based billing).
 	const background = new Set<Promise<unknown>>();
 	const waitUntil = (promise: Promise<unknown>): void => {
 		const tracked: Promise<unknown> = Promise.resolve(promise)
 			.catch((error: unknown) => {
-				console.error("extension background work failed:", error);
+				console.error("background work failed:", error);
 			})
 			.finally(() => {
 				background.delete(tracked);
 			});
 		background.add(tracked);
 	};
+	const api = nodeApi(agent, mcp, options.models, defaultModel.id, waitUntil);
 	const ownership: OwnershipApi = {
 		export: () =>
 			exportSnapshot(options.runtime, {
@@ -346,7 +351,13 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 }
 
 /** The routes' view of the agent, over one `Agent` in this process. */
-function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultModel: string): AgentApi {
+function nodeApi(
+	agent: Agent,
+	mcp: Mcp,
+	models: readonly ModelInfo[],
+	defaultModel: string,
+	waitUntil: (work: Promise<unknown>) => void
+): AgentApi {
 	const extensions = async () => extensionsState(await agent.extensionState(), await mcp.state());
 	return {
 		modelList: () => ({ default: defaultModel, models }),
@@ -361,12 +372,16 @@ function nodeApi(agent: Agent, mcp: Mcp, models: readonly ModelInfo[], defaultMo
 			return extensions();
 		},
 		threadHistory: (id, limit) => agent.threadHistory(id, limit),
+		subscribeThread: (id, signal) => agent.subscribe(id, signal),
 		mcpState: () => mcp.state(),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),
 		refreshMcp: (id) => mcp.refresh(id),
 		removeMcp: (id) => mcp.remove(id),
-		runResponse: async (run, signal) => agent.response(run, signal)
+		runResponse: async (run, signal) => agent.response(run, signal),
+		// The run outlives the request: it is tracked above so a shutdown gives it
+		// a moment, and its answer has been sent long before the model is done.
+		startRun: async (run) => agent.acceptedRun(run, waitUntil)
 	};
 }
 
@@ -532,9 +547,12 @@ class NodeSession implements AgentSession {
 		return (await this.required()).watch(BACKGROUND_CONTEXT);
 	}
 
-	async submit(input: string): Promise<{ operationId: string }> {
-		const operationId = crypto.randomUUID();
-		await (await this.required()).submit({ type: "input", content: input, requestId: operationId }, BACKGROUND_CONTEXT);
+	async submit(input: string, options?: SubmitOptions): Promise<{ operationId: string }> {
+		const operationId = options?.operationId ?? crypto.randomUUID();
+		await (await this.required()).submit(
+			{ type: "input", content: input, requestId: operationId, ...(options?.whenBusy === undefined ? {} : { whenBusy: options.whenBusy }) },
+			BACKGROUND_CONTEXT
+		);
 		return { operationId };
 	}
 

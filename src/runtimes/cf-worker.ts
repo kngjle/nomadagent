@@ -28,7 +28,8 @@ import {
 	type AgentSessions,
 	type SessionSettled,
 	type SessionSettings,
-	type SessionSummary
+	type SessionSummary,
+	type SubmitOptions
 } from "../agent/core.ts";
 import type { AgentRun } from "../agent/agui.ts";
 import {
@@ -43,7 +44,7 @@ import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { DurableThreads } from "./durable-threads.ts";
 import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
+import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -92,6 +93,7 @@ interface AgentRpc {
 	removeMcp(id: string): Promise<McpState>;
 	exportState(): Promise<Snapshot>;
 	importState(snapshot: Snapshot): Promise<ImportResult>;
+	startRun(run: AgentRun): Promise<AcceptedRun>;
 	fetch(request: Request): Promise<Response>;
 }
 
@@ -152,6 +154,18 @@ function workerApi(env: Env): AgentApi {
 		toggleMcp: (id, enabled) => agentFor(env).toggleMcp(id, enabled),
 		refreshMcp: (id) => agentFor(env).refreshMcp(id),
 		removeMcp: (id) => agentFor(env).removeMcp(id),
+		// The run itself stays in the object: its `ctx.waitUntil` is what keeps it
+		// going once the Worker has answered, so this is RPC that returns at once.
+		startRun: (run) => agentFor(env).startRun(run),
+		// A subscription is a stream, so it goes through the object's `fetch()`
+		// like a run's answer does; the request's abort signal follows the client.
+		subscribeThread: (id, signal) =>
+			agentFor(env).fetch(
+				new Request(`https://agent/subscribe?threadId=${encodeURIComponent(id)}`, {
+					headers: { accept: "text/event-stream" },
+					signal
+				})
+			),
 		runResponse: (run, signal) =>
 			agentFor(env).fetch(
 				new Request("https://agent/run", {
@@ -352,17 +366,39 @@ export class Agent extends DurableObject<Env> {
 	}
 
 	/**
+	 * `POST /run` answered as JSON: the turn runs inside this object, kept alive
+	 * by `ctx.waitUntil`, so the worker's answer has been sent long before the
+	 * model is done and the transcript is still written.
+	 */
+	async startRun(run: AgentRun): Promise<AcceptedRun> {
+		return this.agent.acceptedRun(run, (work) => {
+			this.ctx.waitUntil(
+				Promise.resolve(work).catch((error: unknown) => {
+					console.error("background run failed:", error);
+				})
+			);
+		});
+	}
+
+	/**
 	 * AG-UI's `POST /run`, over the object's own `fetch()` so the answer
 	 * streams: RPC returns once, with the whole run. The worker validates the
 	 * input before it gets here, so this reads the normalized `AgentRun`.
-	 * `/ext/<name>` arrives the same way, for the same reason: a request and its
-	 * answer stay streams, and reach the extension untouched.
+	 * `/subscribe` arrives the same way, and `GET /threads/:id`'s
+	 * `text/event-stream` answer is its stream. `/ext/<name>` arrives the same
+	 * way, for the same reason: a request and its answer stay streams, and reach
+	 * the extension untouched.
 	 */
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		if (url.pathname === "/run" && request.method === "POST") {
 			// One AG-UI run as an SSE stream, as both runtimes hand it back.
 			return this.agent.response((await request.json()) as AgentRun, request.signal);
+		}
+		if (url.pathname === "/subscribe" && request.method === "GET") {
+			const threadId = url.searchParams.get("threadId") ?? "";
+			if (threadId === "") return Response.json({ error: "threadId is required" }, { status: 400 });
+			return this.agent.subscribe(threadId, request.signal);
 		}
 		const extension = extensionPath(url.pathname);
 		if (extension !== undefined) {
@@ -452,8 +488,11 @@ class HarnessSession implements AgentSession {
 		return this.session().watch();
 	}
 
-	async submit(input: string): Promise<{ operationId: string }> {
-		const receipt = await this.session().submit(input);
+	async submit(input: string, options?: SubmitOptions): Promise<{ operationId: string }> {
+		const receipt = await this.session().submit(input, {
+			...(options?.operationId === undefined ? {} : { operationId: options.operationId }),
+			...(options?.whenBusy === undefined ? {} : { whenBusy: options.whenBusy })
+		});
 		return { operationId: receipt.operationId };
 	}
 
