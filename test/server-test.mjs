@@ -63,7 +63,9 @@ function snapshot() {
 		threads: [],
 		// 대화의 제목: 첫 질문(첫 사용자 기록과 같은 글).
 		titles: [{ conversationId: "2", title: "안녕, 내 에이전트" }],
-		mcp: []
+		mcp: [],
+		// 주인이 웹 UI 에서 저장한 프로바이더 설정: 키도 스냅샷과 함께 옮긴다.
+		settings: { providers: { google: { enabled: true, apiKey: "test-key" } }, defaultModel: "" }
 	};
 }
 
@@ -98,12 +100,11 @@ function start(dir, storage, extra = {}) {
 	const port = nextPort++;
 	const child = spawn(process.execPath, [ENTRY], {
 		cwd: dir,
-		env: {
+			env: {
 			...process.env,
 			STORAGE: storage,
 			PORT: String(port),
 			HOST: "127.0.0.1",
-			GEMINI_API_KEY: "test-key",
 			AUTH_TOKEN: TOKEN,
 			AGENT_NAME: "mybot",
 			...extra
@@ -165,13 +166,21 @@ try {
 	const html = await page.text();
 	check("GET / 는 채팅 화면", page.ok && /<title>mybot<\/title>/.test(html), String(page.status));
 	check("토큰 없이는 /models 가 401", (await fetch(`${a.url}/models`)).status === 401);
-	const models = await (await fetch(`${a.url}/models`, { headers: auth })).json();
-	check("기본 모델은 gemini-3.5-flash-lite", models.default === "gemini-3.5-flash-lite", JSON.stringify(models));
 	check("/threads 는 빈 목록", (await (await fetch(`${a.url}/threads`, { headers: auth })).json()).threads.length === 0);
 
 	const imported = await fetch(`${a.url}/_import`, { method: "POST", headers: json, body: JSON.stringify(snapshot()) });
 	const importedBody = await imported.json();
 	check("/_import 가 대화를 복원한다", imported.ok && importedBody.conversations === 1, JSON.stringify(importedBody));
+	check("/_import 가 프로바이더 설정도 복원한다", importedBody.settings === 1, JSON.stringify(importedBody));
+	const models = await (await fetch(`${a.url}/models`, { headers: auth })).json();
+	check("기본 모델은 Google 의 대표 모델 gemini-2.5-flash", models.default === "gemini-2.5-flash", JSON.stringify(models));
+	const settingsAfterImport = await (await fetch(`${a.url}/settings`, { headers: auth })).json();
+	check(
+		"복원한 키는 저장되었다고만 나온다",
+		settingsAfterImport.providers.find((provider) => provider.id === "google")?.hasKey === true &&
+			!JSON.stringify(settingsAfterImport).includes("test-key"),
+		JSON.stringify(settingsAfterImport.providers)
+	);
 	const threads = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
 	check("복원한 대화가 /threads 에 보인다", threads.threads.length === 1 && threads.threads[0].id === "2", JSON.stringify(threads));
 	check(
@@ -207,6 +216,7 @@ try {
 	const exported = await (await fetch(`${a.url}/_export`, { headers: auth })).json();
 	check("/_export 가 복원한 기록을 그대로 준다", exported.entries.length === 1 && exported.conversations.length === 1, JSON.stringify(exported.conversations));
 	check("/_export 가 대화 제목을 담는다", exported.titles?.length === 1 && exported.titles[0].title === "안녕, 내 에이전트", JSON.stringify(exported.titles));
+	check("/_export 가 프로바이더 설정을 담는다", exported.settings?.providers?.google?.apiKey === "test-key", JSON.stringify(exported.settings));
 
 	const removedAsk = await fetch(`${a.url}/ask`, { method: "POST", headers: json, body: JSON.stringify({ prompt: "안녕" }) });
 	check("없어진 /ask 는 404", removedAsk.status === 404, String(removedAsk.status));
@@ -273,6 +283,12 @@ try {
 	const targetThreads = await (await fetch(`${b.url}/threads`, { headers: auth })).json();
 	check("옮긴 대화가 대상의 /threads 에 보인다", targetThreads.threads.length === 1 && targetThreads.threads[0].id === "2", JSON.stringify(targetThreads));
 	check("옮긴 대화의 제목도 따라간다", targetThreads.threads[0].title === "안녕, 내 에이전트", JSON.stringify(targetThreads.threads[0]));
+	const movedSettings = await (await fetch(`${b.url}/settings`, { headers: auth })).json();
+	check(
+		"옮긴 프로바이더 설정(키 포함)도 대상에 적용된다",
+		movedSettings.providers.find((provider) => provider.id === "google")?.hasKey === true,
+		JSON.stringify(movedSettings.providers)
+	);
 	await b.stop();
 	await a.stop();
 
@@ -293,52 +309,81 @@ try {
 	check("메모리 모드는 끄면 사라진다 (흔적 없음)", empty.threads.length === 0, JSON.stringify(empty));
 	await c.stop();
 
-	// ── 다중 프로바이더 · 다중 키 ─────────────────────────────────────────
-	// 키가 있는 프로바이더만 등록되고, 그 프로바이더들의 모델이 provider 와 함께
-	// /models 에 오며, 기본 모델도 그 프로바이더의 것이다.
+	// ── 웹 UI 설정: 프로바이더 켜기 · 키 저장 · 모델 선택 ─────────────────
+	// 키는 환경변수가 아니라 에이전트의 DB(`agent_settings`)에 저장되고, 저장된
+	// 키는 다시 내려오지 않는다. 설정이 바뀌면 /models 와 기본 모델이 따라온다.
 	const dataE = join(base, "e");
-	const e = start(dataE, "memory", { GEMINI_API_KEY: "", OPENAI_API_KEY: "test-openai-key" });
-	check("Gemini 키 없이 OpenAI 키만으로 뜬다", await e.ready(), e.output().slice(0, 400));
+	const e = start(dataE, "memory");
+	check("설정이 없는 서버도 뜬다", await e.ready(), e.output().slice(0, 400));
+	const emptyModels = await (await fetch(`${e.url}/models`, { headers: auth })).json();
+	check("설정 전에는 모델이 없다", emptyModels.models.length === 0 && emptyModels.default === "", JSON.stringify(emptyModels));
+	const noModelRun = await fetch(`${e.url}/run`, {
+		method: "POST",
+		headers: { ...json, Accept: "text/event-stream" },
+		body: JSON.stringify({ threadId: "no-model", runId: "no-model-1", messages: [{ role: "user", content: "안녕" }] })
+	});
+	const noModelBody = await noModelRun.json().catch(() => ({}));
+	check(
+		"설정 전 /run 은 Settings 안내와 함께 400",
+		noModelRun.status === 400 && /Settings/.test(String(noModelBody.error)),
+		`${noModelRun.status} ${JSON.stringify(noModelBody)}`
+	);
+	check("/settings 도 토큰 없이는 401", (await fetch(`${e.url}/settings`)).status === 401);
+	const opened = await (await fetch(`${e.url}/settings`, { headers: auth })).json();
+	check(
+		"GET /settings 는 키 없이 프로바이더 목록을 준다",
+		Array.isArray(opened.providers) && opened.providers.some((provider) => provider.id === "google" && provider.hasKey === false),
+		JSON.stringify(opened.providers)
+	);
+	const saved = await (
+		await fetch(`${e.url}/settings/providers/openai`, {
+			method: "POST",
+			headers: json,
+			body: JSON.stringify({ apiKey: "test-openai-key" })
+		})
+	).json();
+	const savedOpenai = saved.providers.find((provider) => provider.id === "openai");
+	check("키를 저장하면 그 프로바이더가 켜진다", savedOpenai?.hasKey === true && savedOpenai?.enabled === true, JSON.stringify(saved.providers));
+	check("저장 응답에 키 평문이 없다", !JSON.stringify(saved).includes("test-openai-key"), JSON.stringify(saved).slice(0, 200));
 	const openaiOnly = await (await fetch(`${e.url}/models`, { headers: auth })).json();
 	check(
 		"키가 설정된 프로바이더의 모델만 목록에 있다",
 		openaiOnly.models.length > 5 && openaiOnly.models.every((model) => model.provider === "openai"),
 		JSON.stringify(openaiOnly.models.slice(0, 3))
 	);
-	check(
-		"키가 없으면 기본 모델도 그 프로바이더에서 고른다",
-		openaiOnly.default.startsWith("gpt-"),
-		openaiOnly.default
-	);
-	await e.stop();
-
-	const dataF = join(base, "f");
-	const f = start(dataF, "memory", {
-		GEMINI_API_KEY: "",
-		OPENAI_API_KEY: "test-openai-key",
-		ANTHROPIC_API_KEY: "test-anthropic-key",
-		DEFAULT_MODEL: "anthropic/claude-sonnet-5.5"
+	check("키가 없으면 기본 모델도 그 프로바이더에서 고른다", openaiOnly.default.startsWith("gpt-"), openaiOnly.default);
+	await fetch(`${e.url}/settings/providers/anthropic`, {
+		method: "POST",
+		headers: json,
+		body: JSON.stringify({ apiKey: "test-anthropic-key" })
 	});
-	check("두 프로바이더 키로 뜬다", await f.ready(), f.output().slice(0, 400));
-	const both = await (await fetch(`${f.url}/models`, { headers: auth })).json();
+	const pickedModel = await (
+		await fetch(`${e.url}/settings/model`, {
+			method: "POST",
+			headers: json,
+			body: JSON.stringify({ model: "anthropic/claude-sonnet-5.5" })
+		})
+	).json();
+	check("고른 모델이 기본 모델이 된다", pickedModel.defaultModel === "claude-sonnet-5.5", JSON.stringify(pickedModel.defaultModel));
+	const both = await (await fetch(`${e.url}/models`, { headers: auth })).json();
 	const providers = [...new Set(both.models.map((model) => model.provider))].sort();
 	check(
-		"두 프로바이더가 모두 목록에 있다 (키 없는 Google 은 없다)",
+		"켜진 두 프로바이더의 모델이 모두 목록에 있다",
 		JSON.stringify(providers) === JSON.stringify(["anthropic", "openai"]),
 		JSON.stringify(providers)
 	);
 	check(
-		"DEFAULT_MODEL 이 <provider>/<id> 여도 그 프로바이더의 모델 id 로 풀린다",
-		both.default === "claude-sonnet-5.5" &&
-			both.models.some((model) => model.id === "claude-sonnet-5.5" && model.provider === "anthropic"),
+		"<provider>/<id> 로 고른 기본 모델이 그 프로바이더의 모델 id 로 풀린다",
+		both.default === "claude-sonnet-5.5" && both.models.some((model) => model.id === "claude-sonnet-5.5" && model.provider === "anthropic"),
 		both.default
 	);
-	check(
-		"<provider>/<id> 기본 모델이 그 프로바이더의 모델로 풀린다",
-		both.models.some((model) => model.id === "claude-sonnet-5.5" && model.provider === "anthropic"),
-		JSON.stringify(both.models.slice(0, 3))
-	);
-	const customRun = await fetch(`${f.url}/run`, {
+	const badModel = await fetch(`${e.url}/settings/model`, {
+		method: "POST",
+		headers: json,
+		body: JSON.stringify({ model: "" })
+	});
+	check("빈 모델 이름은 400", badModel.status === 400, String(badModel.status));
+	const customRun = await fetch(`${e.url}/run`, {
 		method: "POST",
 		headers: json,
 		body: JSON.stringify({
@@ -355,26 +400,23 @@ try {
 		String(customRun.status)
 	);
 	await customRun.body?.cancel();
-	await f.stop();
-
-	// 키가 하나도 없으면 어떤 환경변수를 쓸 수 있는지 알려 주고 끝난다.
-	const dataG = join(base, "g");
-	const g = start(dataG, "memory", {
-		GEMINI_API_KEY: "",
-		OPENAI_API_KEY: "",
-		ANTHROPIC_API_KEY: "",
-		OPENROUTER_API_KEY: ""
-	});
-	const codeG = await g.exited();
-	const outputG = g.output();
-	check("키가 하나도 없으면 1 로 끝난다", codeG === 1, `${String(codeG)} ${outputG.slice(0, 200)}`);
-	check(
-		"안내가 쓸 수 있는 환경변수 네 개를 모두 알려 준다",
-		["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"].every((name) =>
-			outputG.includes(name)
-		),
-		outputG.slice(0, 400)
-	);
+	const toggled = await (
+		await fetch(`${e.url}/settings/providers/anthropic`, {
+			method: "POST",
+			headers: json,
+			body: JSON.stringify({ enabled: false })
+		})
+	).json();
+	check("프로바이더를 끄면 모델 목록에서 빠진다", toggled.models.every((model) => model.provider !== "anthropic"), JSON.stringify(toggled.models.slice(0, 3)));
+	const cleared = await (
+		await fetch(`${e.url}/settings/providers/openai`, {
+			method: "POST",
+			headers: json,
+			body: JSON.stringify({ apiKey: "" })
+		})
+	).json();
+	check("키를 지우면 모델이 없다", cleared.models.length === 0 && cleared.providers.find((provider) => provider.id === "openai")?.hasKey === false, JSON.stringify(cleared.providers));
+	await e.stop();
 
 	// ── 번들 회귀: 동적 require ─────────────────────────────────────────────
 	// dist/node-server.mjs 는 ESM 이라 `require` 가 없고, 번들 안의 CJS 의존성
@@ -385,6 +427,23 @@ try {
 	const dataD = join(base, "d");
 	const d = start(dataD, "memory");
 	check("번들 회귀용 서버가 뜬다", await d.ready(), d.output().slice(0, 400));
+	// 모델을 부르려면 설정이 있어야 한다: 가짜 키를 가진 설정만 복원해 둔다.
+	const seeded = await fetch(`${d.url}/_import`, {
+		method: "POST",
+		headers: json,
+		body: JSON.stringify({
+			...snapshot(),
+			conversations: [],
+			entries: [],
+			titles: [],
+			threads: [],
+			tasks: [],
+			submissions: [],
+			documents: [],
+			mcp: []
+		})
+	});
+	check("번들 회귀용 서버에 프로바이더 설정을 넣는다", seeded.ok, String(seeded.status));
 	let runStream = "";
 	let runCut = "";
 	try {
@@ -428,6 +487,84 @@ try {
 		runThreads.threads.some((thread) => thread.title === "안녕"),
 		JSON.stringify(runThreads)
 	);
+	// ── 비동기 실행(202)과 구독: 실제 번들에서 ─────────────────────────────
+	// `POST /run` 을 `Accept: application/json` 으로 보내면 202 가 먼저 오고,
+	// 턴의 이벤트는 `GET /threads/:id` 의 스트림으로 온다. 가짜 열쇠라 모델
+	// 호출은 실패하므로 RUN_ERROR 로 끝날 때까지 본다 — 202 를 보낸 뒤에도
+	// 턴이 끝까지 돌아 결과(여기서는 오류)를 스트림과 대화에 남긴다는 뜻이다.
+	let asyncStream = "";
+	const asyncAbort = new AbortController();
+	try {
+		const subscription = await fetch(`${d.url}/threads/async-run`, {
+			headers: { ...auth, Accept: "text/event-stream" },
+			signal: asyncAbort.signal
+		});
+		const accepted = await fetch(`${d.url}/run`, {
+			method: "POST",
+			headers: { ...auth, "Content-Type": "application/json", Accept: "application/json" },
+			body: JSON.stringify({
+				threadId: "async-run",
+				runId: "async-run-1",
+				messages: [{ id: "async-run-1", role: "user", content: "안녕" }]
+			})
+		});
+		const acceptedBody = await accepted.json();
+		check(
+			"비동기 /run 은 즉시 202 로 실행을 받는다",
+			accepted.status === 202 && acceptedBody.threadId === "async-run" && typeof acceptedBody.operationId === "string",
+			`${accepted.status} ${JSON.stringify(acceptedBody)}`
+		);
+		check(
+			"202 는 따라갈 스트림을 Location 으로 준다",
+			accepted.headers.get("location") === "/threads/async-run" && accepted.headers.get("vary") === "Accept",
+			`${accepted.headers.get("location")} / ${accepted.headers.get("vary")}`
+		);
+		const reader = subscription.body.getReader();
+		const decoder = new TextDecoder();
+		const deadline = Date.now() + 30000;
+		for (;;) {
+			if (Date.now() > deadline) break;
+			const { done, value } = await reader.read();
+			if (done) break;
+			asyncStream += decoder.decode(value, { stream: true });
+			if (asyncStream.includes("RUN_ERROR") || asyncStream.includes("RUN_FINISHED")) break;
+		}
+		await reader.cancel().catch(() => undefined);
+	} catch (error) {
+		asyncStream += `\n(err ${error instanceof Error ? error.name : String(error)})`;
+	} finally {
+		asyncAbort.abort();
+	}
+	check(
+		"구독은 저장된 스냅샷으로 시작한다",
+		asyncStream.includes("MESSAGES_SNAPSHOT") && asyncStream.includes("STATE_SNAPSHOT"),
+		asyncStream.slice(0, 300)
+	);
+	check(
+		"202 뒤에도 턴이 끝까지 돌아 결과를 낸다",
+		asyncStream.includes("RUN_STARTED") && (asyncStream.includes("RUN_ERROR") || asyncStream.includes("RUN_FINISHED")),
+		asyncStream.slice(0, 600)
+	);
+	const asyncThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
+	check(
+		"비동기 실행의 threadId 도 /threads 에 남는다",
+		asyncThreads.threads.some((info) => info.id === "async-run"),
+		JSON.stringify(asyncThreads)
+	);
+	// ── 중단(abort): 실제 pi-durable 위에서 ─────────────────────────────
+	// 그 턴은 가짜 열쇠라 이미 끝났다(대화가 idle). 그대로 `Conversation.abort()` 를
+	// 부르는 것이 오류 없이 끝나는지, 그리고 없는 스레드가 404 인지 본다.
+	const idleAbort = await fetch(`${d.url}/threads/async-run/abort`, { method: "POST", headers: auth });
+	const idleBody = await idleAbort.json();
+	check(
+		"idle 대화의 abort 도 오류 없이 { aborted: true }",
+		idleAbort.status === 200 && idleBody.aborted === true,
+		`${idleAbort.status} ${JSON.stringify(idleBody)}`
+	);
+	const missingAbort = await fetch(`${d.url}/threads/no-such-thread/abort`, { method: "POST", headers: auth });
+	check("없는 스레드의 abort 는 404", missingAbort.status === 404, String(missingAbort.status));
+	const abortWithoutToken = await fetch(`${d.url}/threads/async-run/abort`, { method: "POST" });
+	check("abort 도 토큰 없이는 401", abortWithoutToken.status === 401, String(abortWithoutToken.status));
 	await d.stop();
 } catch (error) {
 	console.error("예외:", error);

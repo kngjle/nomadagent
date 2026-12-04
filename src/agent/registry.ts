@@ -1,7 +1,13 @@
 /**
- * The models one runtime can actually run: the providers it holds a key for,
- * registered in pi-ai's `Models` registry so a session's stored model resolves
- * on every turn and a conversation may switch provider between turns.
+ * The models one runtime can actually run: the providers the owner switched on
+ * in the web UI and saved a key for, registered in pi-ai's `Models` registry so
+ * a session's stored model resolves on every turn and a conversation may switch
+ * provider between turns.
+ *
+ * Nothing here reads a process environment: the keys are the ones stored in the
+ * agent's own database, handed to `apply()` with the providers they belong to.
+ * A fresh deployment starts with no providers at all, and the catalog says so
+ * (`models` empty, no default) until the owner saves a key.
  *
  * The catalog (`./models.ts`) says what each provider offers; this turns that
  * into the objects pi needs. A listed model is the provider's own catalog
@@ -13,12 +19,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { createModels, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
 import { PROVIDERS, providerOf, type ModelInfo, type ProviderId } from "./models.ts";
-
-/** Where a provider's API key comes from. The default reads `process.env`. */
-export interface AuthContext {
-	env(name: string): Promise<string | undefined>;
-	fileExists(path: string): Promise<boolean>;
-}
 
 /** One provider a runtime has: the id `/models` names it by, and pi's provider for it. */
 export interface ProviderSource {
@@ -33,10 +33,10 @@ export interface ProviderSource {
 
 /** What a {@link ModelCatalog} is built with. */
 export interface ModelCatalogOptions {
-	/** How a provider's key is read; the default is `process.env`. */
-	authContext?: AuthContext;
-	/** This deployment's `DEFAULT_MODEL`, when it has one. */
+	/** This deployment's chosen model, when it has one. */
 	defaultModel?: string;
+	/** Provider keys by the env var name each provider reads (`GEMINI_API_KEY`, …). */
+	keys?: Record<string, string>;
 }
 
 /**
@@ -68,48 +68,77 @@ interface Source {
 export class ModelCatalog {
 	/** The `Models` registry pi-durable reads a session's model from. */
 	readonly registry: MutableModels;
+	/** The model a new session starts on; `undefined` when no provider is set up. */
+	private defaultSource: Model<Api> | undefined;
 	/** `GET /models`' list, in picker order, with this deployment's default in it. */
-	readonly models: ModelInfo[];
-	/** The model a new session starts on. */
-	readonly defaultModel: Model<Api>;
+	private offered: ModelInfo[] = [];
+	/** The keys a provider's auth resolves through, by env var name. Never a process env. */
+	private keys: Record<string, string>;
+	/** Every provider this catalog has wrapped, kept across `apply()` calls. */
+	private readonly sources = new Map<ProviderId, Source>();
 
-	private readonly sources: Source[];
+	constructor(sources: readonly ProviderSource[] = [], options: ModelCatalogOptions = {}) {
+		this.keys = { ...(options.keys ?? {}) };
+		// One auth context for the registry's life: it answers from the keys this
+		// catalog is holding now, so a saved key takes effect without a new registry.
+		this.registry = createModels({
+			authContext: {
+				env: async (name) => this.keys[name],
+				fileExists: async () => false
+			}
+		});
+		this.apply(sources, options.defaultModel);
+	}
 
-	constructor(sources: readonly ProviderSource[], options: ModelCatalogOptions = {}) {
-		if (sources.length === 0) throw new Error("A model catalog needs at least one provider.");
-		this.registry =
-			options.authContext === undefined ? createModels() : createModels({ authContext: options.authContext });
-		this.sources = sources.map((source) => sourceOf(source));
-		for (const source of this.sources) this.registry.setProvider(source.provider);
-
-		// The picker list follows the catalog's own provider order, so a deployment
-		// reads the same whatever order its keys were given in.
-		const offered = PROVIDERS.filter((provider) => this.sources.some((source) => source.id === provider.id)).flatMap(
-			(provider) => [...provider.models]
-		);
-		const models = [...offered];
-		// Assigned before the default is resolved: `resolve()` reads this list.
-		this.models = models;
-		const first = this.sources[0] as Source;
-		const wanted = options.defaultModel?.trim() ?? "";
-		// A `DEFAULT_MODEL` that names a provider this deployment has no key for is
-		// not runnable: it falls back to the first offered model rather than asking
-		// another provider for an id it never listed.
-		const named = wanted === "" ? undefined : providerOf(wanted);
-		const usable = wanted !== "" && (named === undefined || this.sources.some((source) => source.id === named.provider));
-		this.defaultModel =
-			(usable ? this.resolveWith(wanted, first) : undefined) ?? this.modelIn(first, firstModelId(offered, first));
-
-		// A custom default (a `DEFAULT_MODEL` this build does not list) is still on
-		// offer: it is what a new session runs on, so the picker has to show it.
-		if (!models.some((model) => model.id === this.defaultModel.id)) {
-			models.push({ id: this.defaultModel.id, label: this.defaultModel.id, provider: this.publicIdOf(this.defaultModel) });
+	/**
+	 * Make the catalog one of exactly `sources`: the providers listed are the ones
+	 * this deployment runs with now, and a provider left out is unregistered. A
+	 * source already wrapped keeps its object — and the custom models built on
+	 * it — so a rebuild does not hand pi a different model for the same id.
+	 */
+	apply(sources: readonly ProviderSource[], defaultModel?: string): void {
+		this.registry.clearProviders();
+		const next = new Map<ProviderId, Source>();
+		for (const source of sources) {
+			const existing = this.sources.get(source.id);
+			const wrapped = existing === undefined ? sourceOf(source) : rewrap(existing, source.provider);
+			next.set(source.id, wrapped);
+			this.registry.setProvider(wrapped.provider);
 		}
+		this.sources.clear();
+		for (const [id, source] of next) this.sources.set(id, source);
+		// The base list first: the default is resolved against what these providers
+		// offer, and only then may a custom default add itself to the picker.
+		this.offered = PROVIDERS.filter((provider) => this.sources.has(provider.id)).flatMap((provider) => [
+			...provider.models
+		]);
+		this.defaultSource = this.defaultFor(defaultModel);
+		this.offered = this.offeredModels();
+	}
+
+	/** Replace the stored provider keys; the registry reads them on its next request. */
+	setKeys(keys: Record<string, string>): void {
+		this.keys = { ...keys };
+	}
+
+	/** The providers registered now, in picker order. */
+	get providerIds(): ProviderId[] {
+		return PROVIDERS.filter((provider) => this.sources.has(provider.id)).map((provider) => provider.id);
+	}
+
+	/** `GET /models`' list, in picker order, with this deployment's default in it. */
+	get models(): readonly ModelInfo[] {
+		return this.offered;
+	}
+
+	/** The model a new session starts on; `undefined` until a provider is set up. */
+	get defaultModel(): Model<Api> | undefined {
+		return this.defaultSource;
 	}
 
 	/** `GET /models`: every model this deployment offers, and the one it starts on. */
 	modelList(): { default: string; models: readonly ModelInfo[] } {
-		return { default: this.defaultModel.id, models: this.models };
+		return { default: this.defaultSource?.id ?? "", models: this.offered };
 	}
 
 	/**
@@ -122,10 +151,46 @@ export class ModelCatalog {
 	 */
 	resolve(value: string | { provider: string; modelId: string }): Model<Api> | undefined {
 		if (typeof value !== "string") {
-			const source = this.sources.find((entry) => entry.provider.id === value.provider || entry.id === value.provider);
+			const source = this.sources.get(value.provider as ProviderId);
 			return source === undefined ? undefined : this.modelIn(source, value.modelId);
 		}
-		return this.resolveWith(value, this.fallbackSource());
+		const fallback = this.fallbackSource();
+		if (fallback === undefined) return undefined;
+		return this.resolveWith(value, fallback);
+	}
+
+	/** The models the registered providers offer, in the catalog's own provider order. */
+	private offeredModels(): ModelInfo[] {
+		const models = PROVIDERS.filter((provider) => this.sources.has(provider.id)).flatMap((provider) => [
+			...provider.models
+		]);
+		const chosen = this.defaultSource;
+		// A custom default (an id this build does not list) is still on offer: it is
+		// what a new session runs on, so the picker has to show it.
+		if (chosen !== undefined && !models.some((model) => model.id === chosen.id)) {
+			models.push({ id: chosen.id, label: chosen.id, provider: this.publicIdOf(chosen) });
+		}
+		return models;
+	}
+
+	/**
+	 * The model a new session starts on: `defaultModel` when this deployment can
+	 * run it, else the first offered model. A value naming a provider that is not
+	 * set up is not runnable — it falls back rather than asking another provider
+	 * for an id it never listed.
+	 */
+	private defaultFor(wanted: string | undefined): Model<Api> | undefined {
+		const first = this.sources.values().next().value as Source | undefined;
+		if (first === undefined) return undefined;
+		const id = wanted?.trim() ?? "";
+		if (id !== "") {
+			const named = providerOf(id);
+			const usable = named === undefined || this.sources.has(named.provider);
+			const resolved = usable ? this.resolveWith(id, first) : undefined;
+			if (resolved !== undefined) return resolved;
+		}
+		const firstId = this.firstModelId(first);
+		return firstId === "" ? undefined : this.modelIn(first, firstId);
 	}
 
 	/** The model `id` names, falling back to `fallback` for an id nothing claims. */
@@ -133,42 +198,53 @@ export class ModelCatalog {
 		const id = value.trim();
 		if (id === "") return undefined;
 
-		const listed = this.models.find((model) => model.id === id);
+		const listed = this.offered.find((model) => model.id === id);
 		if (listed !== undefined) {
-			const source = this.sources.find((entry) => entry.id === listed.provider);
+			const source = this.sources.get(listed.provider as ProviderId);
 			if (source !== undefined) return this.modelIn(source, listed.id);
 		}
-		for (const source of this.sources) {
+		for (const source of this.sources.values()) {
 			if (source.base.getModels().some((model) => model.id === id)) return this.modelIn(source, id);
 		}
 
 		const named = providerOf(id);
 		if (named !== undefined) {
-			const source = this.sources.find((entry) => entry.id === named.provider);
+			const source = this.sources.get(named.provider);
 			if (source !== undefined) return this.modelIn(source, named.id);
 		}
 		if (id.startsWith("@cf/")) {
-			const source = this.sources.find((entry) => entry.id === "cloudflare-workers-ai");
+			const source = this.sources.get("cloudflare-workers-ai");
 			if (source !== undefined) return this.modelIn(source, id);
 		}
 		// OpenRouter ids are `<vendor>/<model>`: with no provider prefix of ours,
 		// that shape is OpenRouter's, not a Workers AI or Google model id.
 		if (id.includes("/")) {
-			const source = this.sources.find((entry) => entry.id === "openrouter");
+			const source = this.sources.get("openrouter");
 			if (source !== undefined) return this.modelIn(source, id);
 		}
 		return this.modelIn(fallback, id);
 	}
 
 	/** The provider a custom id with no shape of its own goes to: the default model's. */
-	private fallbackSource(): Source {
-		const onDefault = this.sources.find((source) => source.provider.id === this.defaultModel?.provider);
-		return onDefault ?? (this.sources[0] as Source);
+	private fallbackSource(): Source | undefined {
+		const onDefault =
+			this.defaultSource === undefined
+				? undefined
+				: [...this.sources.values()].find((source) => source.provider.id === this.defaultSource?.provider);
+		return onDefault ?? this.sources.values().next().value;
 	}
 
 	/** The provider id `/models` shows for a model: its public name, not the runtime's. */
 	private publicIdOf(model: Model<Api>): string {
-		return this.sources.find((source) => source.provider.id === model.provider)?.id ?? model.provider;
+		for (const source of this.sources.values()) {
+			if (source.provider.id === model.provider) return source.id;
+		}
+		return model.provider;
+	}
+
+	/** The first offered model id, for a default that names nothing runnable. */
+	private firstModelId(first: Source): string {
+		return this.offered.find((model) => model.provider === first.id)?.id ?? first.base.getModels()[0]?.id ?? "";
 	}
 
 	/** `id` on `source`: the provider's own model when it lists one, a custom model otherwise. */
@@ -204,9 +280,16 @@ function sourceOf(source: ProviderSource): Source {
 	return { id: source.id, base, provider, template: templateOf(base), custom };
 }
 
-/** The id a provider's own first model has, so a custom default still names something real. */
-function firstModelId(offered: readonly ModelInfo[], first: Source): string {
-	return offered.find((model) => model.provider === first.id)?.id ?? first.base.getModels()[0]?.id ?? "";
+/** A provider already wrapped, now handed in again: keep the custom models it carries. */
+function rewrap(source: Source, provider: Provider): Source {
+	const base = provider;
+	const custom = source.custom;
+	const wrapped: Provider = {
+		...base,
+		getModels: () => [...base.getModels(), ...custom.values()],
+		getAllModels: () => [...(base.getAllModels?.() ?? base.getModels()), ...custom.values()]
+	};
+	return { id: source.id, base, provider: wrapped, template: templateOf(base), custom };
 }
 
 /**

@@ -27,7 +27,8 @@ import {
 	type AgentConversations,
 	type ConversationSettled,
 	type ConversationSettings,
-	type ConversationSummary
+	type ConversationSummary,
+	type SubmitOptions
 } from "../agent/core.ts";
 import type { AgentRun } from "../agent/agui.ts";
 import {
@@ -40,12 +41,12 @@ import {
 import { workerBuiltins } from "../agent/builtins.worker.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { DurableThreads } from "./durable-threads.ts";
-import type { ModelInfo } from "../agent/models.ts";
-import { configuredProviders } from "../agent/models.ts";
-import { keyedProvider } from "../agent/providers.ts";
-import { ModelCatalog, type AuthContext } from "../agent/registry.ts";
+import type { ModelInfo, ProviderId } from "../agent/models.ts";
+import { PROVIDER_IDS } from "../agent/models.ts";
+import { ModelCatalog } from "../agent/registry.ts";
+import { ModelSettings, SqlSettingsStore, type ProviderChange, type SettingsView } from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
+import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -60,19 +61,8 @@ export interface Env {
 	AUTH_TOKEN?: string;
 	/** The name the chat page shows, set per deployment. */
 	AGENT_NAME?: string;
-	/** The model a new conversation starts on, one of `GET /models`' ids (a custom id works too). */
-	DEFAULT_MODEL?: string;
 	/** The agent's own instructions, written as pi's `agent.instructions`. */
 	SYSTEM_PROMPT?: string;
-	/**
-	 * Provider keys, put on the Worker as secrets by `ownagent create` and
-	 * `ownagent upgrade`. Workers AI needs none; each key there adds that
-	 * provider's models to `GET /models`, and any of them can answer a turn.
-	 */
-	GEMINI_API_KEY?: string;
-	OPENAI_API_KEY?: string;
-	ANTHROPIC_API_KEY?: string;
-	OPENROUTER_API_KEY?: string;
 }
 
 /**
@@ -89,11 +79,15 @@ const INSTANCE = "agent";
  */
 interface AgentRpc {
 	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
+	providerSettings(): Promise<SettingsView>;
+	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
+	setDefaultModel(model: string): Promise<SettingsView>;
 	listThreads(): Promise<ThreadInfo[]>;
 	extensionsState(): Promise<ExtensionsState>;
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	setExtensionConfig(name: string, config: Record<string, string>): Promise<ExtensionsState>;
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
+	abortThread(id: string): Promise<{ aborted: boolean } | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -101,6 +95,7 @@ interface AgentRpc {
 	removeMcp(id: string): Promise<McpState>;
 	exportState(): Promise<Snapshot>;
 	importState(snapshot: Snapshot): Promise<ImportResult>;
+	startRun(run: AgentRun): Promise<AcceptedRun>;
 	fetch(request: Request): Promise<Response>;
 }
 
@@ -150,16 +145,32 @@ function workerApi(env: Env): AgentApi {
 		// Read from the object, not recomputed here: a custom `DEFAULT_MODEL` is part
 		// of the list, and only the object knows which providers it registered.
 		modelList: () => agentFor(env).modelList(),
+		providerSettings: () => agentFor(env).providerSettings(),
+		setProvider: (id, change) => agentFor(env).setProvider(id, change),
+		setDefaultModel: (model) => agentFor(env).setDefaultModel(model),
 		listThreads: () => agentFor(env).listThreads(),
 		extensionsState: () => agentFor(env).extensionsState(),
 		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
 		setExtensionConfig: (name, config) => agentFor(env).setExtensionConfig(name, config),
 		threadHistory: (id, limit) => agentFor(env).threadHistory(id, limit),
+		abortThread: (id) => agentFor(env).abortThread(id),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
 		toggleMcp: (id, enabled) => agentFor(env).toggleMcp(id, enabled),
 		refreshMcp: (id) => agentFor(env).refreshMcp(id),
 		removeMcp: (id) => agentFor(env).removeMcp(id),
+		// The run itself stays in the object: its `ctx.waitUntil` is what keeps it
+		// going once the Worker has answered, so this is RPC that returns at once.
+		startRun: (run) => agentFor(env).startRun(run),
+		// A subscription is a stream, so it goes through the object's `fetch()`
+		// like a run's answer does; the request's abort signal follows the client.
+		subscribeThread: (id, signal) =>
+			agentFor(env).fetch(
+				new Request(`https://agent/subscribe?threadId=${encodeURIComponent(id)}`, {
+					headers: { accept: "text/event-stream" },
+					signal
+				})
+			),
 		runResponse: (run, signal) =>
 			agentFor(env).fetch(
 				new Request("https://agent/run", {
@@ -187,23 +198,26 @@ export class Agent extends DurableObject<Env> {
 	// One registry per object: pi keeps every Harness subscribed to it until close.
 	registry = createRegistry();
 	/**
-	 * Workers AI (through the `AI` binding) plus every provider a key was set
-	 * for: one registry, so a conversation's model — provider and id — resolves
-	 * on every turn and a conversation may move between providers.
+	 * The models this deployment can run: empty until the owner switches a
+	 * provider on in the web UI and saves its key, applied by `modelSettings`.
 	 */
-	catalog = new ModelCatalog(
-		configuredProviders(this.bindings(), ["cloudflare-workers-ai"]).map((id) => ({
-			id,
-			provider: id === "cloudflare-workers-ai" ? this.ai.provider : keyedProvider(id)
-		})),
-		{
-			authContext: this.authContext(),
-			...(this.env.DEFAULT_MODEL === undefined ? {} : { defaultModel: this.env.DEFAULT_MODEL })
-		}
-	);
+	catalog = new ModelCatalog();
+	/** The provider setup as the owner saved it — in this object's SQLite. */
+	settingsStore = new SqlSettingsStore(this.ctx.storage.sql);
+	modelSettings = new ModelSettings({
+		store: this.settingsStore,
+		catalog: this.catalog,
+		available: PROVIDER_IDS,
+		// Workers AI comes through the `AI` binding: no key, always runnable when on.
+		runtimeProvider: (id) => (id === "cloudflare-workers-ai" ? this.ai.provider : undefined)
+	});
 
-	/** The model a new conversation starts on: this deployment's `DEFAULT_MODEL`, else the first offered. */
-	defaultModel = this.catalog.defaultModel;
+	/**
+	 * What a new pi session starts with, kept in step with the settings above:
+	 * `harness` holds this object, so a model chosen in the web UI is the model
+	 * the next conversation is created on.
+	 */
+	defaults: { model?: { provider: string; id: string } } = {};
 
 	/** pi's storage over this object's SQLite, kept so a snapshot can read it. */
 	storage: Storage | undefined;
@@ -213,7 +227,7 @@ export class Agent extends DurableObject<Env> {
 			this.storage = storage as unknown as Storage;
 			return Harness.open(storage, { models: this.catalog.registry, registry: this.registry, onWake }, context);
 		},
-		defaults: { model: this.defaultModel }
+		defaults: this.defaults
 	});
 
 	lifecycle = Lifecycle.install(this).use(this.harness);
@@ -231,9 +245,10 @@ export class Agent extends DurableObject<Env> {
 	agent = new CoreAgent({
 		conversations: new HarnessConversations(this.harness),
 		threads: this.threads,
-		models: this.catalog.models,
+		models: () => this.catalog.models,
 		resolveModel: (value) => this.catalog.resolve(value),
-		defaultModel: this.defaultModel,
+		defaultModel: () => this.catalog.defaultModel,
+		settings: this.modelSettings,
 		systemPrompt: this.env.SYSTEM_PROMPT ?? "",
 		// What `ownagent create --ext` bundled into this Worker (none otherwise),
 		// and the one built-in a Worker can host (`tool-search`).
@@ -247,6 +262,12 @@ export class Agent extends DurableObject<Env> {
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
+		// The saved provider setup is read before the first request: `/models` and
+		// the first turn see the providers the owner switched on, not an empty list.
+		void ctx.blockConcurrencyWhile(async () => {
+			await this.agent.restoreSettings();
+			this.applyDefaults();
+		});
 		// The tools stored for each enabled server are installed before the first
 		// request; the network refresh follows without holding a request up.
 		// Nothing is registered by default: a fresh object has no tools at all.
@@ -256,6 +277,12 @@ export class Agent extends DurableObject<Env> {
 			.then(() => this.mcp.restore())
 			.then(() => this.mcp.refreshAll())
 			.catch(() => undefined);
+	}
+
+	/** The model a new session starts with, as pi's own ref; none until one is set up. */
+	private applyDefaults(): void {
+		const model = this.catalog.defaultModel;
+		this.defaults.model = model === undefined ? undefined : { provider: model.provider, id: model.id };
 	}
 
 	/** pi's storage, opening the harness first when nothing has needed it yet. */
@@ -272,11 +299,12 @@ export class Agent extends DurableObject<Env> {
 				storage: await this.piStorage(),
 				threads: this.threads,
 				mcp: new SqlMcpStore(this.ctx.storage.sql),
-				extensions: this.extensions
+				extensions: this.extensions,
+				settings: this.settingsStore
 			},
 			{
 				...(this.env.AGENT_NAME === undefined ? {} : { name: this.env.AGENT_NAME }),
-				model: this.defaultModel.id,
+				...(this.catalog.defaultModel === undefined ? {} : { model: this.catalog.defaultModel.id }),
 				source: "cloudflare workers (Durable Object SQLite)"
 			}
 		);
@@ -289,7 +317,8 @@ export class Agent extends DurableObject<Env> {
 				storage: await this.piStorage(),
 				threads: this.threads,
 				mcp: new SqlMcpStore(this.ctx.storage.sql),
-				extensions: this.extensions
+				extensions: this.extensions,
+				settings: this.settingsStore
 			},
 			snapshot
 		);
@@ -298,6 +327,9 @@ export class Agent extends DurableObject<Env> {
 		void this.mcp.refreshAll().catch(() => undefined);
 		// ...and bundled extension switches: install or uninstall to match.
 		await this.agent.restoreExtensions();
+		// ...and the provider setup: the moved agent keeps its providers and keys.
+		await this.agent.restoreSettings();
+		this.applyDefaults();
 		return result;
 	}
 
@@ -371,39 +403,67 @@ export class Agent extends DurableObject<Env> {
 	}
 
 	/**
-	 * This object's bindings as the env vars the providers read a key from: a
-	 * Worker's `vars` and secrets both arrive as string bindings here, while
-	 * pi-ai's default context reads `process.env`, which workerd does not fill.
+	 * `POST /threads/:id/abort`: stop the turn the thread is running. pi ends it
+	 * in this object and the call answers once the conversation is idle, so the
+	 * client's next `POST /run` starts a turn of its own.
 	 */
-	private bindings(): Record<string, string | undefined> {
-		const values: Record<string, string | undefined> = {};
-		for (const [name, value] of Object.entries(this.env as unknown as Record<string, unknown>)) {
-			if (typeof value === "string") values[name] = value;
-		}
-		return values;
+	async abortThread(id: string): Promise<{ aborted: boolean } | undefined> {
+		return this.agent.abortThread(id);
 	}
 
-	/** The bindings above as the auth context pi-ai resolves a provider key through. */
-	private authContext(): AuthContext {
-		const bindings = this.bindings();
-		return {
-			env: async (name) => bindings[name],
-			fileExists: async () => false
-		};
+	/**
+	 * `POST /run` answered as JSON: the turn runs inside this object, kept alive
+	 * by `ctx.waitUntil`, so the worker's answer has been sent long before the
+	 * model is done and the transcript is still written.
+	 */
+	async startRun(run: AgentRun): Promise<AcceptedRun> {
+		return this.agent.acceptedRun(run, (work) => {
+			this.ctx.waitUntil(
+				Promise.resolve(work).catch((error: unknown) => {
+					console.error("background run failed:", error);
+				})
+			);
+		});
+	}
+
+	/** `GET /settings`: the provider setup as the web UI shows it (keys never returned). */
+	async providerSettings(): Promise<SettingsView> {
+		return this.agent.providerSettings();
+	}
+
+	/** `POST /settings/providers/:id`: switch a provider or save its key. */
+	async setProvider(id: string, change: ProviderChange): Promise<SettingsView> {
+		const view = await this.agent.setProvider(id, change);
+		this.applyDefaults();
+		return view;
+	}
+
+	/** `POST /settings/model`: the model a new conversation starts on. */
+	async setDefaultModel(model: string): Promise<SettingsView> {
+		const view = await this.agent.setDefaultModel(model);
+		this.applyDefaults();
+		return view;
 	}
 
 	/**
 	 * AG-UI's `POST /run`, over the object's own `fetch()` so the answer
 	 * streams: RPC returns once, with the whole run. The worker validates the
 	 * input before it gets here, so this reads the normalized `AgentRun`.
-	 * `/ext/<name>` arrives the same way, for the same reason: a request and its
-	 * answer stay streams, and reach the extension untouched.
+	 * `/subscribe` arrives the same way, and `GET /threads/:id`'s
+	 * `text/event-stream` answer is its stream. `/ext/<name>` arrives the same
+	 * way, for the same reason: a request and its answer stay streams, and reach
+	 * the extension untouched.
 	 */
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		if (url.pathname === "/run" && request.method === "POST") {
 			// One AG-UI run as an SSE stream, as both runtimes hand it back.
 			return this.agent.response((await request.json()) as AgentRun, request.signal);
+		}
+		if (url.pathname === "/subscribe" && request.method === "GET") {
+			const threadId = url.searchParams.get("threadId") ?? "";
+			if (threadId === "") return Response.json({ error: "threadId is required" }, { status: 400 });
+			return this.agent.subscribe(threadId, request.signal);
 		}
 		const extension = extensionPath(url.pathname);
 		if (extension !== undefined) {
@@ -493,14 +553,26 @@ class HarnessConversation implements AgentConversation {
 		return this.piSession().watch();
 	}
 
-	async submit(input: string): Promise<{ operationId: string }> {
-		const receipt = await this.piSession().submit(input);
+	async submit(input: string, options?: SubmitOptions): Promise<{ operationId: string }> {
+		const receipt = await this.piSession().submit(input, {
+			...(options?.operationId === undefined ? {} : { operationId: options.operationId }),
+			...(options?.whenBusy === undefined ? {} : { whenBusy: options.whenBusy })
+		});
 		return { operationId: receipt.operationId };
 	}
 
 	async wait(operationId: string, signal?: AbortSignal): Promise<ConversationSettled> {
 		const settled = await this.piSession().wait(operationId, signal);
 		return { status: settled.status, reason: settled.reason, text: settled.text };
+	}
+
+	/**
+	 * Stop the turn running now: `PiSession.abort()` withdraws the inputs still
+	 * queued, ends the turn and resolves once the conversation is idle (an idle
+	 * one resolves at once).
+	 */
+	async abort(): Promise<void> {
+		await this.piSession().abort();
 	}
 }
 

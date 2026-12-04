@@ -10,15 +10,11 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
-import {
-	KEYED_PROVIDERS,
-	PROVIDERS,
-	configuredProviders,
-	modelsFor,
-	providerOf
-} from "../src/agent/models.ts";
+import { KEYED_PROVIDERS, PROVIDERS, modelsFor, providerOf } from "../src/agent/models.ts";
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
+import { Agent } from "../src/agent/core.ts";
 import { ModelCatalog } from "../src/agent/registry.ts";
+import { MemorySettingsStore, ModelSettings } from "../src/agent/settings.ts";
 
 let passed = 0;
 const failures = [];
@@ -35,16 +31,29 @@ function check(name, condition, detail) {
 // ── 카탈로그 ───────────────────────────────────────────────────────────
 check("프로바이더는 다섯", PROVIDERS.length === 5 && KEYED_PROVIDERS.length === 4, PROVIDERS.map((p) => p.id).join(","));
 check(
-	"키가 필요한 프로바이더에는 환경변수와 플래그가 있다",
-	KEYED_PROVIDERS.every((provider) => provider.env !== "" && provider.flag.startsWith("--"))
+	"키가 필요한 프로바이더에는 환경변수와 키 발급 주소가 있다",
+	KEYED_PROVIDERS.every((provider) => provider.env !== "" && provider.keyUrl !== "")
+);
+check(
+	"프로바이더마다 대표 모델이 목록 맨 위에 있다",
+	PROVIDERS.every((provider) => provider.models[0]?.id === provider.representative),
+	PROVIDERS.map((provider) => `${provider.id}:${provider.models[0]?.id}`).join(",")
 );
 
 const google = modelsFor(["google"]);
-check("Google 목록은 pi-ai 카탈로그에서 온다 (20개 이상)", google.length >= 20, String(google.length));
+check("Google 목록은 pi-ai 카탈로그에서 온다 (flash·pro 전체)", google.length >= 15, String(google.length));
 check(
-	"Google 의 첫 모델은 Gemini 3.5 Flash-Lite",
-	google[0].id === "gemini-3.5-flash-lite" && google[0].label === "Gemini 3.5 Flash Lite",
+	"Google 의 대표 모델 gemini-2.5-flash 가 맨 위에 있다",
+	google[0].id === "gemini-2.5-flash" && google[0].label === "Gemini 2.5 Flash",
 	JSON.stringify(google[0])
+);
+check(
+	"나머지는 최신 버전이 먼저고 preview 는 안정 모델 뒤에 온다",
+	google.findIndex((model) => model.id === "gemini-3.8-flash") <
+		google.findIndex((model) => model.id === "gemini-2.5-pro") &&
+		google.findIndex((model) => model.id === "gemini-3-flash-preview") >
+			google.findIndex((model) => model.id === "gemini-3.8-flash"),
+	google.map((model) => model.id).join(",")
 );
 check(
 	"모델마다 provider 가 있다",
@@ -66,21 +75,13 @@ check(
 );
 
 // ── 무엇이 설정되었나 ──────────────────────────────────────────────────
-check("키가 없는 환경에는 프로바이더가 없다", configuredProviders({}).length === 0);
+// 프로바이더를 켜고 키를 저장하는 판단은 `ModelSettings` 가 한다 (server-test 의
+// /settings 시험이 본다). 여기서는 카탈로그가 다섯 프로바이더만 다루는지만 본다.
 check(
-	"GEMINI_API_KEY 만 있으면 Google 뿐",
-	JSON.stringify(configuredProviders({ GEMINI_API_KEY: "k" })) === JSON.stringify(["google"]),
-	JSON.stringify(configuredProviders({ GEMINI_API_KEY: "k" }))
-);
-check(
-	"빈 값은 키가 아니다",
-	configuredProviders({ OPENAI_API_KEY: "   " }).length === 0
-);
-check(
-	"타깃이 기본으로 가진 프로바이더가 앞에 온다 (cf 의 Workers AI)",
-	JSON.stringify(configuredProviders({ OPENAI_API_KEY: "k" }, ["cloudflare-workers-ai"])) ===
-		JSON.stringify(["cloudflare-workers-ai", "openai"]),
-	JSON.stringify(configuredProviders({ OPENAI_API_KEY: "k" }, ["cloudflare-workers-ai"]))
+	"카탈로그는 다섯 프로바이더만 노출한다",
+	JSON.stringify(PROVIDERS.map((provider) => provider.id)) ===
+		JSON.stringify(["cloudflare-workers-ai", "google", "openai", "anthropic", "openrouter"]),
+	PROVIDERS.map((provider) => provider.id).join(",")
 );
 
 // ── id 해석 ────────────────────────────────────────────────────────────
@@ -105,7 +106,7 @@ const sources = [
 const catalog = new ModelCatalog(sources);
 const list = catalog.modelList();
 
-check("기본 모델은 첫 프로바이더의 첫 모델", list.default === "gemini-3.5-flash-lite", list.default);
+check("기본 모델은 첫 프로바이더의 대표 모델", list.default === "gemini-2.5-flash", list.default);
 check("목록은 등록된 프로바이더의 모델을 모두 담는다", list.models.length === modelsFor(["google", "openai", "openrouter"]).length);
 
 const listed = catalog.resolve("gemini-2.5-pro");
@@ -193,8 +194,8 @@ const noGoogle = new ModelCatalog(
 	{ defaultModel: "google/gemini-9-flash" }
 );
 check(
-	"키 없는 프로바이더를 가리키는 기본 모델은 첫 프로바이더의 첫 모델로 떨어진다",
-	noGoogle.defaultModel.provider === "openai" && noGoogle.modelList().default === "gpt-5.4-mini",
+	"키 없는 프로바이더를 가리키는 기본 모델은 첫 프로바이더의 대표 모델로 떨어진다",
+	noGoogle.defaultModel.provider === "openai" && noGoogle.modelList().default === "gpt-5.4",
 	JSON.stringify({ provider: noGoogle.defaultModel.provider, id: noGoogle.modelList().default })
 );
 
@@ -252,6 +253,85 @@ check(
 	"세션은 마지막 모델(provider 와 id)을 기억한다",
 	current?.provider === "openai" && current?.modelId === "gpt-9-ultra",
 	JSON.stringify(current)
+);
+
+// ── 설정이 ctx.run 의 모델을 정한다 (웹 UI 없이 들어오는 호출) ────────────
+// 슬랙 같은 확장은 `ctx.run` 으로 들어온다. 그 턴도 웹 UI 에서 저장한 기본 모델과
+// 키를 그대로 쓴다: 여기서는 런타임이 주는 provider(faux)로 그 경로를 확인한다.
+const settingsFaux = fauxProvider({ provider: "genesys", api: "faux", models: [{ id: "faux-1" }] });
+const settingsCatalog = new ModelCatalog();
+const settingsStore = new MemorySettingsStore();
+const modelSettings = new ModelSettings({
+	store: settingsStore,
+	catalog: settingsCatalog,
+	available: ["cloudflare-workers-ai"],
+	runtimeProvider: () => settingsFaux.provider
+});
+await modelSettings.load();
+await modelSettings.setDefaultModel("faux-1");
+check("저장한 기본 모델이 카탈로그의 기본이 된다", settingsCatalog.modelList().default === "faux-1", settingsCatalog.modelList().default);
+
+const loaded = new Map();
+let nextConversation = 1;
+function settingsConversation() {
+	const id = String(nextConversation++);
+	const conversation = {
+		id,
+		async exists() {
+			return loaded.has(id);
+		},
+		async settings() {
+			return {};
+		},
+		async configure() {},
+		async setModel() {},
+		async messages() {
+			return [];
+		},
+		async entries() {
+			return { items: [] };
+		},
+		async watch() {
+			return { start() {}, stop() {} };
+		},
+		async submit() {
+			settingsFaux.setResponses([fauxAssistantMessage("settings answered")]);
+			return { operationId: "op" };
+		},
+		async wait() {
+			return { status: "done", text: "settings answered" };
+		},
+		async abort() {}
+	};
+	loaded.set(id, conversation);
+	return conversation;
+}
+const settingsAgent = new Agent({
+	conversations: {
+		create: async () => settingsConversation(),
+		get: (id) => loaded.get(id),
+		list: async () => []
+	},
+	threads: {
+		conversation: async () => undefined,
+		link: async () => undefined,
+		list: async () => [],
+		state: async () => ({}),
+		saveState: async () => undefined,
+		titles: async () => new Map(),
+		saveTitle: async () => undefined
+	},
+	models: () => settingsCatalog.models,
+	resolveModel: (value) => settingsCatalog.resolve(value),
+	defaultModel: () => settingsCatalog.defaultModel,
+	settings: modelSettings,
+	systemPrompt: ""
+});
+const ran = await settingsAgent.runForExtension({ threadId: "thr-settings", message: "안녕" });
+check(
+	"ctx.run 은 웹 UI 에서 저장한 기본 모델로 답한다",
+	ran.status === "done" && ran.model === "faux-1" && ran.text === "settings answered",
+	JSON.stringify(ran)
 );
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);

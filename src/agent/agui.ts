@@ -69,6 +69,9 @@ interface AgUiUsage {
 	reasoning?: number;
 }
 
+/** What a prompt sent to a running thread may do, as pi-durable's `submit()` takes it. */
+export type AgentWhenBusy = "steer" | "followUp";
+
 /**
  * What `/run` keeps from an AG-UI `RunAgentInput`: the thread the client
  * names, the run it starts, the text of its last user message, and the fields
@@ -79,6 +82,16 @@ export interface AgentRun {
 	runId: string;
 	/** The run this one branches from, echoed on `RUN_STARTED`. */
 	parentRunId?: string;
+	/**
+	 * The id pi admits the prompt under, so an answer given before the run
+	 * started — `POST /run`'s `202` — can name it. Left out, pi's own id is used.
+	 */
+	operationId?: string;
+	/**
+	 * What the prompt does when the thread is already running: `steer` joins the
+	 * running turn, `followUp` (the default) waits for it to answer.
+	 */
+	whenBusy?: AgentWhenBusy;
 	/** The prompt the run submits: the last user text, plus `context` and `resume` when given. */
 	prompt: string;
 	/**
@@ -105,7 +118,8 @@ export interface AgentRun {
  * part of the protocol's event set, but pi-durable produces no subagents or
  * activities here, and the server sends the explicit start/content/end triads
  * rather than chunks. A run sends no `MESSAGES_SNAPSHOT` either: a client reads
- * a conversation's whole transcript from `GET /threads/:id` instead.
+ * a conversation's whole transcript from `GET /threads/:id` instead, as that
+ * route's JSON answer or as the first event of its `text/event-stream` one.
  */
 export type AgUiEvent =
 	| { type: "RUN_STARTED"; threadId: string; runId: string; protocolVersion: string; parentRunId?: string }
@@ -136,6 +150,7 @@ export type AgUiEvent =
 	| { type: "TOOL_CALL_END"; toolCallId: string }
 	| { type: "TOOL_CALL_CHUNK"; toolCallId?: string; toolCallName?: string; parentMessageId?: string; delta?: string }
 	| { type: "TOOL_CALL_RESULT"; messageId: string; toolCallId: string; content: string; role?: "tool" }
+	| { type: "MESSAGES_SNAPSHOT"; messages: AgUiMessage[] }
 	| { type: "STATE_SNAPSHOT"; snapshot: unknown }
 	| { type: "STATE_DELTA"; delta: JsonPatch[] }
 	| { type: "ACTIVITY_SNAPSHOT"; messageId: string; activityType: string; content: unknown; replace?: boolean }
@@ -211,19 +226,27 @@ export function runAgentInput(body: unknown): AgentRun | { error: string } {
 	const tools = toolList(input.tools);
 	if (tools.length > 0) run.tools = tools;
 
-	// AG-UI has no `model` field: a client's own options ride in `forwardedProps`.
-	// Any id the deployment can resolve is kept — a listed one, a provider-prefixed
-	// one, or a custom model id — so a model newer than this build still runs.
-	const forwarded = input.forwardedProps;
-	const model =
-		typeof forwarded === "object" && forwarded !== null && !Array.isArray(forwarded)
-			? (forwarded as Record<string, unknown>).model
+	// AG-UI has no `model` or `whenBusy` field: a client's own options ride in
+	// `forwardedProps`. Any model id the deployment can resolve is kept — a listed
+	// one, a provider-prefixed one, or a custom model id — so a model newer than
+	// this build still runs.
+	const forwarded =
+		typeof input.forwardedProps === "object" && input.forwardedProps !== null && !Array.isArray(input.forwardedProps)
+			? (input.forwardedProps as Record<string, unknown>)
 			: undefined;
+	const model = forwarded?.model;
 	if (model !== undefined) {
 		if (typeof model !== "string" || model.trim() === "") {
 			return { error: "forwardedProps.model must be a non-empty string" };
 		}
 		run.model = model.trim();
+	}
+	const whenBusy = forwarded?.whenBusy;
+	if (whenBusy !== undefined) {
+		if (whenBusy !== "steer" && whenBusy !== "followUp") {
+			return { error: "whenBusy must be steer or followUp" };
+		}
+		run.whenBusy = whenBusy;
 	}
 	return run;
 }

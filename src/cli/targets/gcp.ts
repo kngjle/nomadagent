@@ -13,13 +13,11 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { KEYED_PROVIDERS, type ProviderId } from "../../agent/models.ts";
 import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
 	type AgentReach,
 	type ListedAgent,
-	type ProviderKeys,
 	type SourceFound,
 	type SourceLookup,
 	type StoredExtensions,
@@ -42,7 +40,6 @@ import {
 	accessToken,
 	ensureGcloud,
 	ensureGcloudAuth,
-	ensureGeminiKey,
 	gcloudProblem,
 	gcpHint,
 	projectOr,
@@ -82,7 +79,7 @@ function envFileText(env: Record<string, string>): string {
 }
 
 /** The variables whose value is a secret, so a plan shows `***` instead. */
-const SECRET_VARS: ReadonlySet<string> = new Set(["AUTH_TOKEN", ...KEYED_PROVIDERS.map((provider) => provider.env)]);
+const SECRET_VARS: ReadonlySet<string> = new Set(["AUTH_TOKEN"]);
 
 /** `env` with every secret masked, for the plan a person reads. */
 function masked(env: Record<string, string>): Record<string, string> {
@@ -93,10 +90,8 @@ function masked(env: Record<string, string>): Record<string, string> {
 function createEnv(input: {
 	project: string;
 	database: string;
-	model: string;
 	prompt: string;
 	token: string;
-	keys: ProviderKeys;
 	name: string;
 	/** The `--ext` list as JSON text (`extensionsValue`), or `""` when there are none. */
 	extensions: string;
@@ -108,19 +103,9 @@ function createEnv(input: {
 		AUTH_TOKEN: input.token,
 		AGENT_NAME: input.name
 	};
-	if (input.model !== "") env.DEFAULT_MODEL = input.model;
 	if (input.prompt !== "") env.SYSTEM_PROMPT = input.prompt;
-	for (const provider of KEYED_PROVIDERS) {
-		const key = input.keys[provider.id];
-		if (key !== undefined && key !== "") env[provider.env] = key;
-	}
 	if (input.extensions !== "") env[EXTENSIONS_VAR] = input.extensions;
 	return env;
-}
-
-/** The provider keys this run was given, in `--help` order. */
-function keyedProviders(ctx: TargetContext): readonly ProviderId[] {
-	return KEYED_PROVIDERS.filter((provider) => (ctx.keys[provider.id] ?? "") !== "").map((provider) => provider.id);
 }
 
 /** The commands a create plans, in the order it runs them. */
@@ -476,7 +461,6 @@ async function serviceEnv(
 }
 
 async function deploy(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values) ?? "";
 	const prompt = ctx.promptText(ctx.values);
 	const { token, generated } = ctx.tokenText(ctx.values);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
@@ -486,21 +470,14 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
 	const shownProject = project === "" ? "<gcloud default project>" : project;
-	const given = keyedProviders(ctx);
-	// With no key at all, `ensureGeminiKey` issues one in this project after the
-	// plan, so a key never has to travel through the terminal.
-	const issueGemini = given.length === 0;
 	const preview = createEnv({
 		project: shownProject,
 		database,
-		model,
 		prompt,
 		token,
-		keys: ctx.keys,
 		name: ctx.name,
 		extensions: extensionsValue(extensions)
 	});
-	if (issueGemini) preview.GEMINI_API_KEY = "issued in this project";
 
 	console.log("\nCloud Run + Firestore deploy plan");
 	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
@@ -509,16 +486,6 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's agent-* database");
 	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · asked for before the deploy, READY checked after it)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
-	console.log(`  - Default model: ${model !== "" ? model : "the first model of the first provider"}`);
-	console.log(
-		`  - Providers: ${
-			issueGemini
-				? "a Gemini key is issued in this project (bound to a service account)"
-				: KEYED_PROVIDERS.filter((provider) => given.includes(provider.id))
-						.map((provider) => `${provider.label} (${provider.env})`)
-						.join(" · ")
-		}`
-	);
 	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
@@ -561,17 +528,11 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		);
 	}
 
-	const keys: ProviderKeys = { ...ctx.keys };
-	if (issueGemini) {
-		keys.google = await ensureGeminiKey(ctx, project);
-		console.log("Issued a Gemini key in the same project and injected it (never printed).");
-	}
-
 	const prepared = await prepareProject(ctx, { project, region, database });
 	const url = await runDeploy(ctx, {
 		project,
 		region,
-		env: createEnv({ project, database, model, prompt, token, keys, name: ctx.name, extensions: extensionsValue(extensions) }),
+		env: createEnv({ project, database, prompt, token, name: ctx.name, extensions: extensionsValue(extensions) }),
 		extensions
 	});
 	await finishIndexes(ctx, { project, database, ...prepared });
@@ -585,7 +546,6 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 }
 
 async function upgrade(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values);
 	const prompt = ctx.promptText(ctx.values);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
 	const database = databaseIdFor(ctx.name);
@@ -594,7 +554,6 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
 	const shownProject = project === "" ? "<gcloud default project>" : project;
-	const given = keyedProviders(ctx);
 	// The list this service records is what an upgrade without --ext keeps.
 	const read = await readService(ctx, { project, region });
 	const stored = "service" in read ? specsOfValue(envIn(read.service, EXTENSIONS_VAR)) : [];
@@ -602,7 +561,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	// Without a flag there is nothing to change in the environment, so the
 	// service keeps it as it is; with one, it is read, merged and written back.
 	// The extension list is the exception: it rides `--update-env-vars` on its own.
-	const changes = model !== undefined || prompt !== "" || given.length > 0;
+	const changes = prompt !== "";
 	if ("error" in read && ctx.values.ext === undefined && ctx.values["no-ext"] !== true) {
 		const detail = read.error;
 		if (!ctx.dryRun) {
@@ -630,12 +589,6 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		}`
 	);
 	console.log("  - Replaced: the container image (dist/node-server.mjs)");
-	console.log(`  - Default model: ${model ?? "unchanged"}`);
-	console.log(
-		`  - Provider keys: ${
-			given.length === 0 ? "unchanged" : `set ${given.map((id) => KEYED_PROVIDERS.find((p) => p.id === id)?.env).join(" · ")}`
-		}`
-	);
 	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log("\nCommands to run");
 	console.log(
@@ -665,12 +618,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 			);
 		}
 		env = { ...current.env };
-		if (model !== undefined) env.DEFAULT_MODEL = model;
 		if (prompt !== "") env.SYSTEM_PROMPT = prompt;
-		for (const provider of KEYED_PROVIDERS) {
-			const key = ctx.keys[provider.id];
-			if (key !== undefined && key !== "") env[provider.env] = key;
-		}
 		// The list this image bundles is the one the next upgrade will read back.
 		{
 			const recorded = extensionsValue(extensions);

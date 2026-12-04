@@ -152,8 +152,8 @@ check("웹 UI 는 threadId 를 숫자로 정렬하지 않는다", !html.includes
 check("웹 UI 는 /threads 의 순서를 뒤집어 최신을 위에 둔다", html.includes("threads.slice().reverse()"));
 check("답이 없는 대화는 New conversation 이다", html.includes('label.textContent=title||"New conversation"'));
 check("웹 UI 는 대화 id 를 화면에 쓰지 않는다", !html.includes("shortId"));
-// 대화를 열면 그 기록을 받아 오는 동안 뜨는 안내 — 여기에도 id 는 붙지 않는다.
-const openSource = html.slice(html.indexOf("function open(id){"), html.indexOf("function showWelcome(){"));
+// 대화를 열어 그 기록을 받아 오는 동안 뜨는 안내 — 여기에도 id 는 붙지 않는다.
+const openSource = html.slice(html.indexOf("function connect(id){"), html.indexOf("function reconnect(id){"));
 check(
 	"이어가는 대화 안내에도 id 가 없다",
 	openSource.includes("Loading conversation") && !/columnNote\([^)]*\bid\b/.test(openSource),

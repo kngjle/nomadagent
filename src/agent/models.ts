@@ -1,22 +1,27 @@
 /**
- * What a deployment can run: the providers it holds a key for, the models each
- * one offers in the picker, and how a requested model id — a listed one, or a
- * custom one — names its provider and model.
+ * What a deployment can run: exactly the five providers this build offers, the
+ * models each one lists from `@earendil-works/pi-ai`'s own catalog, and how a
+ * requested model id — a listed one, or a custom one — names its provider and
+ * model.
  *
- * Each list comes from `@earendil-works/pi-ai`'s own catalog, so a pi-ai
- * upgrade brings new models along instead of letting a hand-written list go
- * stale. Two are shaped by hand on purpose: Workers AI lists the models this
- * agent ships with on Cloudflare's free plan, and OpenRouter lists a short
- * curated set — its catalog is 417 models in 307 KB of JSON, too large for a
- * dropdown and for the bundle — while any other OpenRouter id is typed in
- * instead and still runs.
+ * The model lists are pi-ai's, not a hand-written copy, so a pi-ai upgrade
+ * brings new models along: Google, Anthropic, OpenAI and OpenRouter from their
+ * provider catalogs, and Workers AI from the catalog its binding runs. Nothing
+ * here calls a provider API — the picker is built from what is installed.
+ *
+ * Each provider names one representative model: it leads the picker and is what
+ * a new conversation starts on when the owner first switches that provider on.
+ * The rest follow newest first, with a preview or an old dated snapshot below
+ * the stable models of its family.
  *
  * Nothing here imports a provider factory: the CLI carries this list too, and
  * the factories (and their HTTP clients) belong to the runtime.
  */
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
+import { CLOUDFLARE_WORKERS_AI_MODELS } from "@earendil-works/pi-ai/providers/cloudflare-workers-ai.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { OPENROUTER_MODELS as PI_OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
 
 /** One model a conversation can switch to, as `GET /models` offers it. */
 export interface ModelInfo {
@@ -46,17 +51,12 @@ export interface ProviderInfo {
 	readonly label: string;
 	/** The environment variable its API key is read from; `""` when the runtime supplies it. */
 	readonly env: string;
-	/** The command-line flag that names its key; `""` for one the runtime supplies. */
-	readonly flag: string;
 	/** Where an owner makes a key for it; `""` for one that needs none. */
 	readonly keyUrl: string;
-	/** The models it offers, in picker order; the first is what it suggests as default. */
+	/** The models it offers, in picker order: the representative first, then newest first. */
 	readonly models: readonly ModelInfo[];
-	/**
-	 * How many of `models` lead the list as the ones worth starting on. A CLI
-	 * question shows this many and takes any other id as typed.
-	 */
-	readonly head: number;
+	/** The model that leads `models`: the one a new conversation starts on. */
+	readonly representative: string;
 }
 
 /** The model `value` names in `models`, or `undefined` when it names none. */
@@ -91,110 +91,111 @@ export function providerOf(value: string): { provider: ProviderId; id: string } 
 	return undefined;
 }
 
-/**
- * Workers AI models on Cloudflare's free plan. The frontier ids
- * (`deepseek-v4.1-flash`, `kimi`, `glm`, …) need the paid plan or AI Gateway
- * credits, and a run asking for one ends `model_error`. The first is what a
- * new conversation starts on. Any other `@cf/…` id can still be asked for by name.
- */
-export const WORKERS_AI_MODELS: readonly ModelInfo[] = [
-	{ id: "@cf/google/gemma-4-26b-a4b-it", label: "Gemma 4 26B", provider: "cloudflare-workers-ai" },
-	{ id: "@cf/meta/llama-4-scout-17b-16e-instruct", label: "Llama 4 Scout 17B", provider: "cloudflare-workers-ai" },
-	{ id: "@cf/openai/gpt-oss-120b", label: "GPT-OSS 120B", provider: "cloudflare-workers-ai" },
-	{ id: "@cf/qwen/qwen3.8-27b", label: "Qwen 3.8 27B", provider: "cloudflare-workers-ai" }
-];
+/** An id that marks a model as not finished, or as one an owner should not lead with. */
+const UNSTABLE = /preview|experimental|deprecated|legacy|alpha|beta|rc\d|snapshot/i;
 
 /**
- * One provider's catalog as the picker shows it: `preferred` first, in that
- * order (the models worth starting on), then the rest of pi-ai's catalog in
- * its own order. The catalog's label is the model's name.
+ * The version numbers an id names, biggest first: `gpt-5.4` is `[5, 4]`,
+ * `claude-sonnet-4-6` is `[4, 6]`, `gemini-3.1-flash-lite` is `[3, 1]`. A
+ * four-digit date suffix (`…-0731`, `…-20250929`) is a snapshot stamp, not a
+ * version, and is left out so it cannot outrank a real number.
  */
-function catalogModels(provider: ProviderId, catalog: object, preferred: readonly string[]): ModelInfo[] {
-	const all: ModelInfo[] = [];
+function versionOf(id: string): number[] {
+	const numbers: number[] = [];
+	for (const match of id.matchAll(/\d+(?:\.\d+)?/g)) {
+		const value = Number(match[0]);
+		if (Number.isFinite(value) && value < 1000) numbers.push(value);
+	}
+	return numbers;
+}
+
+/** Newer version first: the first place the two differ decides. */
+function compareVersion(left: readonly number[], right: readonly number[]): number {
+	for (let index = 0; index < Math.max(left.length, right.length); index++) {
+		const a = left[index] ?? -1;
+		const b = right[index] ?? -1;
+		if (a !== b) return b - a;
+	}
+	return 0;
+}
+
+/**
+ * Pick order for one provider: its representative first, then stable models
+ * newest first, and a preview or old snapshot after the stable ones. Ties keep
+ * the catalog's own order, so the list is the same on every build of pi-ai.
+ */
+function pickerOrder(models: ModelInfo[], representative: string): ModelInfo[] {
+	const at = (model: ModelInfo): number => models.indexOf(model);
+	return [...models].sort((left, right) => {
+		if (left.id === representative) return -1;
+		if (right.id === representative) return 1;
+		const unstable = Number(UNSTABLE.test(left.id)) - Number(UNSTABLE.test(right.id));
+		if (unstable !== 0) return unstable;
+		const version = compareVersion(versionOf(left.id), versionOf(right.id));
+		if (version !== 0) return version;
+		return at(left) - at(right);
+	});
+}
+
+/**
+ * One provider's catalog as the picker shows it: every chat model pi-ai lists
+ * for it, with its name as the label. OpenRouter's `~…-latest` entries are
+ * pi-ai's own aliases rather than model ids an owner can call, so they stay out
+ * of the picker (a custom id can still ask for one).
+ */
+function catalogModels(
+	provider: ProviderId,
+	catalog: object,
+	representative: string,
+	filter?: (id: string) => boolean
+): ModelInfo[] {
+	const models: ModelInfo[] = [];
 	for (const entry of Object.values(catalog)) {
 		if (typeof entry !== "object" || entry === null) continue;
 		const { id, name } = entry as { id?: unknown; name?: unknown };
 		if (typeof id !== "string" || id === "") continue;
-		all.push({ id, label: typeof name === "string" && name !== "" ? name : id, provider });
+		if (filter !== undefined && !filter(id)) continue;
+		models.push({ id, label: typeof name === "string" && name !== "" ? name : id, provider });
 	}
-	const offered = new Map(all.map((model) => [model.id, model]));
-	const first: ModelInfo[] = [];
-	for (const id of preferred) {
-		const model = offered.get(id);
-		if (model !== undefined) {
-			first.push(model);
-			offered.delete(id);
-		}
-	}
-	return [...first, ...all.filter((model) => offered.has(model.id))];
+	const ordered = pickerOrder(models, representative);
+	// A representative this build's pi-ai no longer lists falls back to the first
+	// model the catalog does list, so the provider still leads with something real.
+	return ordered;
 }
 
-/**
- * Gemini API models, from pi-ai's catalog. A free `GEMINI_API_KEY` runs the
- * agent, and the 3.5 Flash-Lite ids lead because newer projects no longer
- * serve the 2.5 ids and answer them with 404.
- */
-const GEMINI_PREFERRED = [
-	"gemini-3.5-flash-lite",
-	"gemini-3.5-flash",
-	"gemini-3.1-flash-lite",
-	"gemini-3.1-pro-preview",
-	"gemini-2.5-flash-lite",
-	"gemini-2.5-flash",
-	"gemini-2.5-pro"
-] as const;
+/** The representative model for each provider, in picker order. */
+const REPRESENTATIVE: Record<ProviderId, string> = {
+	"cloudflare-workers-ai": "@cf/openai/gpt-oss-120b",
+	google: "gemini-2.5-flash",
+	openai: "gpt-5.4",
+	anthropic: "claude-sonnet-4-6",
+	openrouter: "anthropic/claude-sonnet-5.5"
+};
 
-const GEMINI_MODELS: readonly ModelInfo[] = catalogModels("google", GOOGLE_MODELS, GEMINI_PREFERRED);
+/** Workers AI: the chat models its binding runs, not the binding's image/classifier ids. */
+export const WORKERS_AI_MODELS: readonly ModelInfo[] = catalogModels(
+	"cloudflare-workers-ai",
+	CLOUDFLARE_WORKERS_AI_MODELS,
+	REPRESENTATIVE["cloudflare-workers-ai"],
+	(id) => id.startsWith("@cf/")
+);
 
-/** OpenAI's chat models, from pi-ai's catalog; the cheaper current ids lead. */
-const OPENAI_PREFERRED = [
-	"gpt-5.4-mini",
-	"gpt-5.4",
-	"gpt-5.5",
-	"gpt-5.4-nano",
-	"gpt-5",
-	"gpt-4.1-mini",
-	"gpt-4.1"
-] as const;
+/** Google's Gemini chat models, from pi-ai's catalog. */
+export const GEMINI_MODELS: readonly ModelInfo[] = catalogModels("google", GOOGLE_MODELS, REPRESENTATIVE.google);
 
-const OPENAI_MODELS_LIST: readonly ModelInfo[] = catalogModels("openai", OPENAI_MODELS, OPENAI_PREFERRED);
+/** OpenAI's chat models, from pi-ai's catalog. */
+export const AI_OPENAI_MODELS: readonly ModelInfo[] = catalogModels("openai", OPENAI_MODELS, REPRESENTATIVE.openai);
 
-/** Anthropic's chat models, from pi-ai's catalog; the current Sonnets lead. */
-const CLAUDE_PREFERRED = [
-	"claude-sonnet-5.5",
-	"claude-sonnet-5",
-	"claude-opus-5.5",
-	"claude-haiku-5.5",
-	"claude-opus-4-8",
-	"claude-sonnet-4-6"
-] as const;
+/** Anthropic's Claude chat models, from pi-ai's catalog. */
+export const CLAUDE_MODELS: readonly ModelInfo[] = catalogModels("anthropic", ANTHROPIC_MODELS, REPRESENTATIVE.anthropic, (id) => !/-20\d{6}$/.test(id));
 
-const CLAUDE_MODELS: readonly ModelInfo[] = catalogModels("anthropic", ANTHROPIC_MODELS, CLAUDE_PREFERRED);
-
-/**
- * OpenRouter's curated set: one model per family most people reach for, so the
- * dropdown stays short. Any other OpenRouter id (`x-ai/…`, a `:free` variant,
- * anything new) is typed in instead — the agent builds it on the provider's
- * own transport and runs it.
- */
-export const OPENROUTER_MODELS: readonly ModelInfo[] = [
-	{ id: "google/gemini-3.5-flash", label: "Gemini 3.5 Flash", provider: "openrouter" },
-	{ id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", provider: "openrouter" },
-	{ id: "openai/gpt-5.5", label: "GPT-5.5", provider: "openrouter" },
-	{ id: "openai/gpt-5.4-mini", label: "GPT-5.4 mini", provider: "openrouter" },
-	{ id: "anthropic/claude-opus-5.5", label: "Claude Opus 5.5", provider: "openrouter" },
-	{ id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5", provider: "openrouter" },
-	{ id: "google/gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview", provider: "openrouter" },
-	{ id: "google/gemma-4-26b-a4b-it:free", label: "Gemma 4 26B (free)", provider: "openrouter" },
-	{ id: "deepseek/deepseek-v4-pro", label: "DeepSeek V4 Pro", provider: "openrouter" },
-	{ id: "moonshotai/kimi-k2.7-code", label: "Kimi K2.7 Code", provider: "openrouter" },
-	{ id: "qwen/qwen3.8-27b", label: "Qwen 3.8 27B", provider: "openrouter" },
-	{ id: "z-ai/glm-5.3", label: "GLM 5.3", provider: "openrouter" },
-	{ id: "x-ai/grok-4.7", label: "Grok 4.7", provider: "openrouter" },
-	{ id: "meta-llama/llama-4-maverick", label: "Llama 4 Maverick", provider: "openrouter" },
-	{ id: "mistralai/mistral-large-4-0", label: "Mistral Large 4", provider: "openrouter" },
-	{ id: "minimax/minimax-m3", label: "MiniMax M3", provider: "openrouter" }
-];
+/** OpenRouter's catalog, minus its alias entries (`~vendor/model-latest`). */
+export const OPENROUTER_MODELS: readonly ModelInfo[] = catalogModels(
+	"openrouter",
+	PI_OPENROUTER_MODELS,
+	REPRESENTATIVE.openrouter,
+	(id) => !id.startsWith("~")
+);
 
 /** Every provider this build knows, in the order the picker groups them. */
 export const PROVIDERS: readonly ProviderInfo[] = [
@@ -202,46 +203,41 @@ export const PROVIDERS: readonly ProviderInfo[] = [
 		id: "cloudflare-workers-ai",
 		label: "Workers AI",
 		env: "",
-		flag: "",
 		keyUrl: "",
 		models: WORKERS_AI_MODELS,
-		head: WORKERS_AI_MODELS.length
+		representative: REPRESENTATIVE["cloudflare-workers-ai"]
 	},
 	{
 		id: "google",
 		label: "Google",
 		env: "GEMINI_API_KEY",
-		flag: "--gemini-key",
 		keyUrl: "https://aistudio.google.com/apikey",
 		models: GEMINI_MODELS,
-		head: GEMINI_PREFERRED.length
+		representative: REPRESENTATIVE.google
 	},
 	{
 		id: "openai",
 		label: "OpenAI",
 		env: "OPENAI_API_KEY",
-		flag: "--openai-key",
 		keyUrl: "https://platform.openai.com/api-keys",
-		models: OPENAI_MODELS_LIST,
-		head: OPENAI_PREFERRED.length
+		models: AI_OPENAI_MODELS,
+		representative: REPRESENTATIVE.openai
 	},
 	{
 		id: "anthropic",
 		label: "Anthropic",
 		env: "ANTHROPIC_API_KEY",
-		flag: "--anthropic-key",
 		keyUrl: "https://console.anthropic.com/settings/keys",
 		models: CLAUDE_MODELS,
-		head: CLAUDE_PREFERRED.length
+		representative: REPRESENTATIVE.anthropic
 	},
 	{
 		id: "openrouter",
 		label: "OpenRouter",
 		env: "OPENROUTER_API_KEY",
-		flag: "--openrouter-key",
 		keyUrl: "https://openrouter.ai/keys",
 		models: OPENROUTER_MODELS,
-		head: 8
+		representative: REPRESENTATIVE.openrouter
 	}
 ];
 
@@ -262,35 +258,4 @@ export function providerInfo(id: ProviderId): ProviderInfo {
  */
 export function modelsFor(ids: readonly ProviderId[]): ModelInfo[] {
 	return PROVIDERS.filter((provider) => ids.includes(provider.id)).flatMap((provider) => [...provider.models]);
-}
-
-/**
- * The providers a deployment has: the ones it is built around (`builtIn`, such
- * as Workers AI on Cloudflare) plus the keyed ones `keys` holds a value for.
- */
-export function providerIdsFrom(
-	keys: Partial<Record<ProviderId, string>>,
-	builtIn: readonly ProviderId[] = []
-): ProviderId[] {
-	return PROVIDERS.filter(
-		(provider) =>
-			builtIn.includes(provider.id) ||
-			(provider.env !== "" && typeof keys[provider.id] === "string" && (keys[provider.id] ?? "").trim() !== "")
-	).map((provider) => provider.id);
-}
-
-/**
- * The providers a set of environment values configures: `builtIn` plus every
- * keyed provider whose variable holds a value. This is how a runtime decides
- * what to register, from `process.env` on Node and from the Worker's own `env`.
- */
-export function configuredProviders(
-	env: Record<string, string | undefined>,
-	builtIn: readonly ProviderId[] = []
-): ProviderId[] {
-	return PROVIDERS.filter(
-		(provider) =>
-			builtIn.includes(provider.id) ||
-			(provider.env !== "" && (env[provider.env] ?? "").trim() !== "")
-	).map((provider) => provider.id);
 }

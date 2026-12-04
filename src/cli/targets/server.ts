@@ -14,12 +14,10 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { KEYED_PROVIDERS } from "../../agent/models.ts";
 import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
 	type AgentReach,
-	type ProviderKeys,
 	type SourceFound,
 	type SourceLookup,
 	type StoredExtensions,
@@ -71,19 +69,16 @@ function envPairs(text: string): Map<string, string> {
 
 /**
  * The environment to write: what the agent already had, with this run's values
- * over it. An upgrade keeps the port, the model, the prompt and every provider
- * key it was not asked to change; a create starts from the defaults.
+ * over it. An upgrade keeps the port, the prompt and `AUTH_TOKEN`, and every
+ * other value it was not asked to change; a create starts from the defaults.
  */
 function deploymentEnv(input: {
 	existing: string;
 	port: number;
 	name: string;
-	/** `""` keeps the existing `DEFAULT_MODEL` (an upgrade) or the runtime's first model. */
-	model: string;
 	/** `""` keeps the existing prompt. */
 	prompt: string;
 	token: string;
-	keys: ProviderKeys;
 	/** The `--ext` list as JSON text (`extensionsValue`); `""` clears the record. */
 	extensions: string;
 }): Map<string, string> {
@@ -94,13 +89,7 @@ function deploymentEnv(input: {
 	env.set("PORT", String(input.port));
 	env.set("AGENT_NAME", input.name);
 	env.set("AUTH_TOKEN", input.token);
-	if (input.model !== "") env.set("DEFAULT_MODEL", input.model);
 	if (input.prompt !== "") env.set("SYSTEM_PROMPT", input.prompt);
-	// Only the keys this run names change; the ones already stored stay.
-	for (const provider of KEYED_PROVIDERS) {
-		const key = input.keys[provider.id];
-		if (key !== undefined && key !== "") env.set(provider.env, key);
-	}
 	// The list this bundle carries is the one the next upgrade reads back.
 	if (input.extensions === "") env.delete(EXTENSIONS_VAR);
 	else env.set(EXTENSIONS_VAR, input.extensions);
@@ -434,11 +423,11 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	const dir = agentDir(ctx);
 	const host = hostOf(ctx);
 	// `upgrade` replaces only the code of an agent that is already there, so its
-	// `agent.env` is read before anything is planned: PORT, the model, the prompt,
-	// the provider keys and AUTH_TOKEN are carried over, and only an option given
-	// on this command line (--port, --model, --prompt/--prompt-file, a key flag,
-	// --token) replaces one. Rewriting the file from this run's defaults would
-	// reset a running agent's port, model, prompt, keys and token.
+	// `agent.env` is read before anything is planned: PORT, the prompt and
+	// AUTH_TOKEN are carried over, and only an option given on this command line
+	// (--port, --prompt/--prompt-file, --token) replaces one. Rewriting the file
+	// from this run's defaults would reset a running agent's port, prompt and
+	// token.
 	const previous = keepToken ? await existingEnv(ctx, dir) : "";
 	if (keepToken && previous === "" && !ctx.dryRun) {
 		const at = host === "" ? dir : `${host}:${dir}`;
@@ -458,22 +447,11 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	// explicit --port is only checked, a default one may step up to 20 ports.
 	const chosen = keepToken || ctx.dryRun ? { port: wanted, shifted: false } : await portFor(ctx, wanted, portGiven);
 	const port = chosen.port;
-	// `""` asks the runtime for the first model of the first registered provider:
-	// this build has no fixed list, any catalog or custom id is allowed.
-	const model = ctx.modelText(ctx.values) ?? "";
 	const promptGiven = ctx.values.prompt !== undefined || ctx.values["prompt-file"] !== undefined;
 	const prompt = promptGiven || previous === "" ? ctx.promptText(ctx.values) : envValue(previous, "SYSTEM_PROMPT");
-	// Only a key this run was given replaces a stored one; on an upgrade the
-	// Gemini key the agent already has stays unless a flag names another.
-	const previousKey = envValue(previous, "GEMINI_API_KEY");
-	const givenKeys: ProviderKeys = { ...ctx.keys };
-	const givenKey = (givenKeys.google ?? "").trim();
-	const geminiKey = givenKey !== "" || previous === "" ? givenKey : previousKey;
 	let given = ctx.tokenText(ctx.values, keepToken ? "none" : "generate");
 	const tokenGiven = ctx.values.token !== undefined || ctx.values["generate-token"] === true;
 	if (keepToken && given.token === "") given = { token: tokenOf(previous), generated: false };
-	const keys: ProviderKeys = { ...givenKeys };
-	if (geminiKey !== "") keys.google = geminiKey;
 	// An upgrade without --ext keeps the list the agent's agent.env records, so
 	// the code it bundles and the record it writes stay in step.
 	const extensions = carriedSpecs(ctx.values, specsOfValue(envValue(previous, EXTENSIONS_VAR)));
@@ -482,15 +460,10 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		existing: previous,
 		port,
 		name: ctx.name,
-		model,
 		prompt,
 		token: given.token,
-		keys,
 		extensions: recordedExtensions
 	});
-	const providers = KEYED_PROVIDERS.filter((provider) => (env.get(provider.env) ?? "") !== "").map(
-		(provider) => `${provider.label} (${provider.env})`
-	);
 
 	console.log(keepToken ? "\nUpgrade plan" : "\nDeploy plan");
 	console.log("  - Target: server (Node + SQLite)");
@@ -499,11 +472,8 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 	if (chosen.shifted) console.log(`  - Port: ${wanted} is already in use, so the first free one is taken: ${port}`);
 	console.log(`  - Storage: ${dir}/data (SQLite — conversations and memory stay here)`);
 	console.log(`  - Port: ${port}${mark(envValue(previous, "PORT"), String(port))}`);
-	const storedModel = envValue(previous, "DEFAULT_MODEL");
-	const modelLabel = model !== "" ? model : storedModel !== "" ? storedModel : "the first model of the first provider";
-	console.log(`  - Default model: ${modelLabel}${mark(storedModel, modelLabel)}`);
 	console.log(
-		`  - Providers: ${providers.length === 0 ? "none yet (the agent exits until a key is set)" : providers.join(" · ")}`
+		`  - Provider setup: in ${dir}/data (SQLite) — switches, keys and model are set in the web UI`
 	);
 	console.log(
 		`  - Extensions: ${
@@ -518,15 +488,6 @@ async function install(ctx: TargetContext, keepToken: boolean): Promise<TargetRe
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}` +
 			mark(envValue(previous, "SYSTEM_PROMPT"), prompt)
 	);
-	if (keepToken) {
-		console.log(
-			`  - Gemini key: ${
-				geminiKey === "" ? "none" : geminiKey === previousKey ? "kept" : "updated"
-			}`
-		);
-	} else {
-		console.log(`  - Gemini key: ${geminiKey === "" ? "none" : "given (--gemini-key or GEMINI_API_KEY)"}`);
-	}
 	console.log(`  - Auth token: ${authLine(given, { keepToken, tokenGiven, previousToken: tokenOf(previous) })}`);
 	if (keepToken && previous === "" && ctx.dryRun) {
 		console.log(`  - Note: no agent.env at ${dir} — a real upgrade stops there (ownagent create ${ctx.name} --target server)`);

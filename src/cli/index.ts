@@ -24,7 +24,6 @@ import {
 	approveDestroy,
 	askText,
 	capture,
-	chooseModel,
 	cleanStages,
 	confirm,
 	ensureBundle,
@@ -32,17 +31,14 @@ import {
 	extensionSpecs,
 	fail,
 	findBinary,
-	modelText,
 	packageRootOf,
 	portOf,
 	promptText,
-	providerKeys,
 	run,
 	runInteractive,
 	stage,
 	textOf,
 	tokenText,
-	type ProviderKeys,
 	type StoredExtensions,
 	type Target,
 	type TargetContext,
@@ -51,7 +47,6 @@ import {
 	type TargetResult,
 	type Values
 } from "./kit.ts";
-import { KEYED_PROVIDERS, modelsFor, providerIdsFrom, providerInfo } from "../agent/models.ts";
 import { cf } from "./targets/cf.ts";
 import { gcp } from "./targets/gcp.ts";
 import { server } from "./targets/server.ts";
@@ -209,13 +204,11 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"Targets (--target)",
 		...targets.flatMap((target) => [
 			`  ${target.key.padEnd(7)} ${target.title}`,
-			`          ${target.detail}`,
-			`          Providers: ${providerSummary(target)}`
+			`          ${target.detail}`
 		]),
 		"  Without --target, the targets are listed with their descriptions so you can pick one.",
 		"",
 		"Common options",
-		"  --model <id>        Default model (DEFAULT_MODEL) — any model id, listed or custom",
 		"  --ext <pkg|path>    Bundle a pi-durable extension into the agent (repeatable; create, upgrade, ext, move)",
 		"                      A package name or a .ts/.js/.mjs file; switch it on or off in the web UI",
 		"                      create records the list; upgrade keeps it when --ext is left out; --ext replaces it",
@@ -228,12 +221,9 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  -h, --help          This help",
 		"  -v, --version       Version",
 		"",
-		"Provider keys (any number; every provider given is registered)",
-		...KEYED_PROVIDERS.map(
-			(provider) => `  ${`${provider.flag} <key>`.padEnd(23)} ${provider.label.padEnd(11)} else ${provider.env}`
-		),
-		"  A create without a key flag asks for one per provider; an empty answer skips that provider.",
-		"  Every registered provider is in GET /models, and a chat may switch between them — or type any model id.",
+		"Provider keys are not asked for here: every agent is created bare, and its owner switches",
+		"  a provider on and saves the API key in the web UI. The key stays in the agent's own database",
+		"  (and a `move` carries it), never in this shell's environment.",
 		"",
 		"Target options",
 		"  cf       -- (requires a Wrangler login: npx wrangler login)",
@@ -274,23 +264,13 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** The providers a target can run: the ones built in, and the keyed ones it takes. */
-function providerSummary(target: Target): string {
-	const builtIn = target.builtIn.map((id) => `${providerInfo(id).label} (built in, no key)`);
-	const keyed = KEYED_PROVIDERS.filter((provider) => !target.builtIn.includes(provider.id)).map(
-		(provider) => provider.label
-	);
-	return [...builtIn, ...keyed].join(" · ");
-}
-
 /** The tools every target is handed; a command adds the agent's name and, if it needs them, the keys. */
-function toolsFor(values: Values, keys: ProviderKeys): TargetListContext {
+function toolsFor(values: Values): TargetListContext {
 	return {
 		values,
 		dryRun: values["dry-run"] === true,
 		cwd: WORK_DIR,
 		packageRoot: PACKAGE_ROOT,
-		keys,
 		run,
 		runInteractive,
 		capture,
@@ -302,7 +282,6 @@ function toolsFor(values: Values, keys: ProviderKeys): TargetListContext {
 		findBinary,
 		promptText,
 		tokenText,
-		modelText,
 		portOf,
 		textOf,
 		stage,
@@ -314,15 +293,14 @@ function toolsFor(values: Values, keys: ProviderKeys): TargetListContext {
 export function contextFor(
 	target: Target,
 	name: string,
-	values: Values,
-	keys: ProviderKeys
+	values: Values
 ): TargetContext {
-	return { name, ...toolsFor(values, keys) };
+	return { name, ...toolsFor(values) };
 }
 
 /** The context `list` is handed: the same tools, with no single agent to name. */
 export function listContextFor(values: Values): TargetListContext {
-	return toolsFor(values, {});
+	return toolsFor(values);
 }
 
 /** The name, from the positionals or a question. */
@@ -396,16 +374,10 @@ async function create(
 ): Promise<CommandResult> {
 	const name = await nameOf("create", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	// Keys, then the model they make available: the picker is the providers this
-	// run registered, not a fixed list per target.
-	const keys = await providerKeys(values, {
-		ask: values["dry-run"] !== true,
-		google: target.key === "gcp" ? "issue" : target.key === "server" ? "ask" : "skip",
-		requireOne: target.requiresKey
-	});
-	const model = await chooseModel(values, modelsFor(providerIdsFrom(keys, target.builtIn)), values["dry-run"] !== true);
-	if (model !== "") values.model = model;
-	const result = await target.deploy(contextFor(target, name, values, keys));
+	// No provider, key or model is asked for here: the agent is created bare and
+	// its owner sets one up in the web UI, where the key is kept in the agent's
+	// own database rather than in a shell environment or a deploy secret.
+	const result = await target.deploy(contextFor(target, name, values));
 	announce(name, target, result);
 	return { code: 0, url: result.url, token: result.token };
 }
@@ -417,10 +389,7 @@ async function upgrade(
 ): Promise<CommandResult> {
 	const name = await nameOf("upgrade", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	// Only what the flags and the environment give: an upgrade keeps the keys a
-	// deployment already has, and asks nothing.
-	const keys = await providerKeys(values, { ask: false, google: "skip", requireOne: false });
-	const result = await target.upgrade(contextFor(target, name, values, keys));
+	const result = await target.upgrade(contextFor(target, name, values));
 	announce(name, target, result);
 	return { code: 0, url: result.url };
 }
@@ -432,7 +401,7 @@ async function remove(
 ): Promise<CommandResult> {
 	const name = await nameOf("delete", positionals);
 	const target = await chooseTarget(targets, values, "delete");
-	await target.destroy(contextFor(target, name, values, {}));
+	await target.destroy(contextFor(target, name, values));
 	return { code: 0 };
 }
 
@@ -705,7 +674,7 @@ async function extCommand(
 		return { code: 1 };
 	}
 	const target = await chooseTarget(targets, values, "deploy");
-	const ctx = contextFor(target, name, values, {});
+	const ctx = contextFor(target, name, values);
 	const stored = await storedExtensions(ctx, target);
 	const live = await liveExtensions(ctx, target, values);
 
@@ -763,7 +732,7 @@ async function extCommand(
 	console.log(`  - After:  ${change.next.length === 0 ? "none" : change.next.join(", ")}`);
 	if (live.error !== undefined) console.log(`  - Switches could not be read: ${live.error}`);
 
-	const result = await target.upgrade(contextFor(target, name, nextValues, {}));
+	const result = await target.upgrade(contextFor(target, name, nextValues));
 	if (values["dry-run"] === true) return { code: 0 };
 	announce(name, target, result);
 	return { code: 0, url: result.url };
@@ -1020,7 +989,7 @@ async function move(
 	}
 
 	console.log(`\nReading the agent's address from the ${origin.key} target…`);
-	const found = await origin.locate(contextFor(origin, name, values, {}), { token: wantToken });
+	const found = await origin.locate(contextFor(origin, name, values), { token: wantToken });
 	const sourceUrl = found.url.replace(/\/+$/, "");
 	if (wantToken) sourceToken = found.token;
 	if (sourceUrl === "") {
@@ -1040,7 +1009,7 @@ async function move(
 	if (values["no-ext"] === true) carried = [];
 	else if (values.ext !== undefined) carried = extensionSpecs(values);
 	else {
-		const record = await storedExtensions(contextFor(origin, name, values, {}), origin);
+		const record = await storedExtensions(contextFor(origin, name, values), origin);
 		if (record.error !== undefined) {
 			fail(
 				`Could not read the package extensions ${name} was built with on ${origin.key}: ${record.error}\n` +
@@ -1066,23 +1035,14 @@ async function move(
 	delete valuesForTarget.token;
 	delete valuesForTarget.from;
 	delete valuesForTarget.to;
-	const keys = await providerKeys(valuesForTarget, {
-		ask: false,
-		google: destination.key === "gcp" ? "issue" : "skip",
-		requireOne: destination.requiresKey
-	});
-	// A move carries conversations, not keys: the destination runs on what this
-	// command's flags and environment gave it (or what it can issue itself).
-	const providers = providerIdsFrom(keys, destination.builtIn);
-	console.log(
-		`\nCreating the destination with ${
-			providers.length === 0 ? "the target's own default provider" : providers.map((id) => providerInfo(id).label).join(" · ")
-		}…`
-	);
+	// The agent is moved whole, provider setup included: its keys ride in the
+	// snapshot, so the destination needs nothing from this command's flags or
+	// environment.
+	console.log("\nCreating the destination (its provider setup comes from the source's snapshot)…");
 	// Extensions are code, so the destination is built with the list the source recorded.
 	if (carried.length > 0) valuesForTarget.ext = [...carried];
 	else if (values.ext === undefined) delete valuesForTarget.ext;
-	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, keys));
+	const created = await destination.deploy(contextFor(destination, name, valuesForTarget));
 	const destinationToken = created.token ?? "";
 	if (destinationToken === "") {
 		console.log("\nThe destination was created without an AUTH_TOKEN — anyone with its URL can use it.");
@@ -1150,7 +1110,7 @@ async function move(
 	const originValues: Values = { ...values, yes: true };
 	delete originValues.from;
 	delete originValues.to;
-	await origin.destroy(contextFor(origin, name, originValues, {}));
+	await origin.destroy(contextFor(origin, name, originValues));
 	return { code: 0, url: created.url, token: destinationToken };
 }
 

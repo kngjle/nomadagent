@@ -55,7 +55,8 @@ import {
 	type AgentThreads,
 	type ConversationSettled,
 	type ConversationSettings,
-	type ConversationSummary
+	type ConversationSummary,
+	type SubmitOptions
 } from "../agent/core.ts";
 import {
 	MemoryExtensionStore,
@@ -66,9 +67,16 @@ import {
 } from "../agent/extensions.ts";
 import { nodeBuiltins } from "../agent/builtins.node.ts";
 import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
-import { KEYED_PROVIDERS, configuredProviders, type ProviderId } from "../agent/models.ts";
-import { keyedProvider, isKeyedProvider } from "../agent/providers.ts";
+import { KEYED_PROVIDERS } from "../agent/models.ts";
 import { ModelCatalog } from "../agent/registry.ts";
+import {
+	MemorySettingsStore,
+	ModelSettings,
+	SqlSettingsStore,
+	type ProviderChange,
+	type SettingsStore,
+	type SettingsView
+} from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
 import { CORS, handle, type AgentApi, type ExtensionHttp, type OwnershipApi } from "../agent/routes.ts";
 import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
@@ -80,6 +88,8 @@ import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
 export interface Runtime extends OwnedState {
 	/** Which bundled package extensions are switched on. */
 	readonly extensions: ExtensionStore;
+	/** The owner's provider setup: switched-on providers, saved keys, chosen model. */
+	readonly settings: SettingsStore;
 	/** What the process closes on shutdown — a file close is I/O, so it may be awaited. */
 	close(): void | Promise<void>;
 }
@@ -95,6 +105,7 @@ export function openMemoryRuntime(): Runtime {
 		mcp: new MemoryMcpStore(),
 		threads: new MemoryThreads(),
 		extensions: new MemoryExtensionStore(),
+		settings: new MemorySettingsStore(),
 		close: () => undefined
 	};
 }
@@ -129,6 +140,7 @@ export async function openSqliteRuntime(dataDir: string): Promise<Runtime> {
 		mcp: new SqlMcpStore(new NodeSql(db)),
 		threads: new NodeThreads(db),
 		extensions: new SqlExtensionStore(new NodeSql(db)),
+		settings: new SqlSettingsStore(new NodeSql(db)),
 		close: () => storage.close(BACKGROUND_CONTEXT)
 	};
 }
@@ -144,10 +156,6 @@ const PI_TABLE_PREFIX = "pi_";
 export interface AgentServerOptions {
 	/** Where the agent keeps its conversations. */
 	runtime: Runtime;
-	/** The providers this deployment holds a key for; every one is registered. */
-	providers: readonly ProviderId[];
-	/** `DEFAULT_MODEL`: the model a new conversation starts on. Unknown keeps the first offered one. */
-	defaultModel?: string;
 	/** The agent's own instructions; `""` keeps pi's prompt. */
 	systemPrompt: string;
 	/** The bearer token the routes require; `""` leaves them open. */
@@ -175,14 +183,17 @@ export interface AgentServer {
  * is open, or throws if it cannot listen.
  */
 export async function startAgentServer(options: AgentServerOptions): Promise<AgentServer> {
-	// One registry for every keyed provider: a session stores its model as
-	// provider and id, so each turn resolves it here and a conversation may move
-	// from Gemini to GPT to Claude between turns.
-	const catalog = new ModelCatalog(
-		options.providers.filter(isKeyedProvider).map((id) => ({ id, provider: keyedProvider(id) })),
-		options.defaultModel === undefined ? {} : { defaultModel: options.defaultModel }
-	);
-	const defaultModel = catalog.defaultModel;
+	// The models come from the owner's setup in the web UI — which providers are
+	// on and the key saved for each — so the catalog starts empty and the settings
+	// below fill it. A session stores its model as provider and id, so each turn
+	// resolves it here and a conversation may move between providers between turns.
+	const catalog = new ModelCatalog();
+	const modelSettings = new ModelSettings({
+		store: options.runtime.settings,
+		catalog,
+		// A plain server has no Workers AI binding: its providers are the keyed ones.
+		available: KEYED_PROVIDERS.map((provider) => provider.id)
+	});
 
 	const registry = createRegistry();
 	const harness = await Harness.open(
@@ -205,13 +216,15 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	void mcp.refreshAll().catch(() => undefined);
 
 	const agent = new Agent({
-		conversations: new NodeConversations(harness, options.runtime.storage, {
-			model: { provider: defaultModel.provider, modelId: defaultModel.id }
+		conversations: new NodeConversations(harness, options.runtime.storage, () => {
+			const model = catalog.defaultModel;
+			return model === undefined ? {} : { model: { provider: model.provider, modelId: model.id } };
 		}),
 		threads: options.runtime.threads,
-		models: catalog.models,
+		models: () => catalog.models,
 		resolveModel: (value) => catalog.resolve(value),
-		defaultModel,
+		defaultModel: () => catalog.defaultModel,
+		settings: modelSettings,
 		systemPrompt: options.systemPrompt,
 		extensions: {
 			bundled: options.extensions ?? [],
@@ -223,33 +236,42 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	// The bundled extensions are installed, with the switch each one was left on,
 	// before the first request: a restart must not bring their tools back on.
 	await agent.restoreExtensions();
+	// ...and the saved provider setup is read before the first request, so the
+	// page opens on the providers its owner already switched on.
+	await agent.restoreSettings();
 
-	const api = nodeApi(agent, mcp, catalog);
-	// `ctx.waitUntil` on this runtime: background work an extension left behind
-	// is kept until it settles, its failure logged instead of lost, and a
-	// shutdown gives it a moment before the process goes.
+	// `ctx.waitUntil` on this runtime: background work an extension left behind,
+	// or a `POST /run` answered as JSON, is kept until it settles, its failure
+	// logged instead of lost, and a shutdown gives it a moment before the process
+	// goes. On Cloud Run this is the one promise the platform throttles CPU for
+	// once the response is sent (request-based billing): a long turn can stall
+	// between events unless the service runs with CPU always allocated
+	// (`--no-cpu-throttling` or instance-based billing).
 	const background = new Set<Promise<unknown>>();
 	const waitUntil = (promise: Promise<unknown>): void => {
 		const tracked: Promise<unknown> = Promise.resolve(promise)
 			.catch((error: unknown) => {
-				console.error("extension background work failed:", error);
+				console.error("background work failed:", error);
 			})
 			.finally(() => {
 				background.delete(tracked);
 			});
 		background.add(tracked);
 	};
+	const api = nodeApi(agent, mcp, waitUntil);
 	const ownership: OwnershipApi = {
 		export: () =>
 			exportSnapshot(options.runtime, {
 				...(options.agentName === undefined || options.agentName === "" ? {} : { name: options.agentName }),
-				model: defaultModel.id,
+				...(catalog.defaultModel === undefined ? {} : { model: catalog.defaultModel.id }),
 				source: options.storageLabel
 			}),
-		// A moved agent brings its extension switches: apply them before the next request.
+		// A moved agent brings its extension switches and provider setup: apply them
+		// before the next request.
 		import: async (snapshot) => {
 			const result = await importSnapshot(options.runtime, snapshot);
 			await agent.restoreExtensions();
+			await agent.restoreSettings();
 			return result;
 		}
 	};
@@ -266,7 +288,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 
 	console.log(`OwnAgent (Node ${process.versions.node})`);
 	console.log(`  url:     http://${options.host}:${options.port}`);
-	console.log(`  model:   ${defaultModel.id} (default) — ${catalog.models.length} models from ${options.providers.join(", ")}`);
+	console.log(`  model:   ${catalog.defaultModel === undefined ? "none yet — set a provider up in the web UI" : `${catalog.defaultModel.id} (default) — ${catalog.models.length} models`}`);
 	console.log(`  storage: ${options.storageLabel}`);
 	console.log(
 		options.authToken === ""
@@ -342,10 +364,17 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 }
 
 /** The routes' view of the agent, over one `Agent` in this process. */
-function nodeApi(agent: Agent, mcp: Mcp, catalog: ModelCatalog): AgentApi {
+function nodeApi(
+	agent: Agent,
+	mcp: Mcp,
+	waitUntil: (work: Promise<unknown>) => void
+): AgentApi {
 	const extensions = async () => extensionsState(await agent.extensionState(), await mcp.state());
 	return {
-		modelList: () => Promise.resolve(catalog.modelList()),
+		modelList: () => Promise.resolve(agent.modelList()),
+		providerSettings: () => agent.providerSettings(),
+		setProvider: (id: string, change: ProviderChange): Promise<SettingsView> => agent.setProvider(id, change),
+		setDefaultModel: (model: string) => agent.setDefaultModel(model),
 		listThreads: () => agent.listThreads(),
 		extensionsState: extensions,
 		toggleExtension: async (name, enabled) => {
@@ -357,12 +386,17 @@ function nodeApi(agent: Agent, mcp: Mcp, catalog: ModelCatalog): AgentApi {
 			return extensions();
 		},
 		threadHistory: (id, limit) => agent.threadHistory(id, limit),
+		abortThread: (id) => agent.abortThread(id),
+		subscribeThread: (id, signal) => agent.subscribe(id, signal),
 		mcpState: () => mcp.state(),
 		addMcp: (input) => mcp.add(input),
 		toggleMcp: (id, enabled) => mcp.toggle(id, enabled),
 		refreshMcp: (id) => mcp.refresh(id),
 		removeMcp: (id) => mcp.remove(id),
-		runResponse: async (run, signal) => agent.response(run, signal)
+		runResponse: async (run, signal) => agent.response(run, signal),
+		// The run outlives the request: it is tracked above so a shutdown gives it
+		// a moment, and its answer has been sent long before the model is done.
+		startRun: async (run) => agent.acceptedRun(run, waitUntil)
 	};
 }
 
@@ -440,9 +474,9 @@ async function toRequest(request: IncomingMessage, signal: AbortSignal): Promise
 class NodeConversations implements AgentConversations {
 	private readonly harness: Harness;
 	private readonly storage: Storage;
-	private readonly defaults: AgentChange;
+	private readonly defaults: () => AgentChange;
 
-	constructor(harness: Harness, storage: Storage, defaults: AgentChange) {
+	constructor(harness: Harness, storage: Storage, defaults: () => AgentChange) {
 		this.harness = harness;
 		this.storage = storage;
 		this.defaults = defaults;
@@ -454,7 +488,7 @@ class NodeConversations implements AgentConversations {
 
 	async create(): Promise<AgentConversation> {
 		const conversation = await this.harness.createConversation(
-			{ ownership: { kind: "ownerless" }, agent: this.defaults },
+			{ ownership: { kind: "ownerless" }, agent: this.defaults() },
 			BACKGROUND_CONTEXT
 		);
 		return new NodeConversation(this.harness, this.storage, String(conversation.id));
@@ -528,9 +562,12 @@ class NodeConversation implements AgentConversation {
 		return (await this.required()).watch(BACKGROUND_CONTEXT);
 	}
 
-	async submit(input: string): Promise<{ operationId: string }> {
-		const operationId = crypto.randomUUID();
-		await (await this.required()).submit({ type: "input", content: input, requestId: operationId }, BACKGROUND_CONTEXT);
+	async submit(input: string, options?: SubmitOptions): Promise<{ operationId: string }> {
+		const operationId = options?.operationId ?? crypto.randomUUID();
+		await (await this.required()).submit(
+			{ type: "input", content: input, requestId: operationId, ...(options?.whenBusy === undefined ? {} : { whenBusy: options.whenBusy }) },
+			BACKGROUND_CONTEXT
+		);
 		return { operationId };
 	}
 
@@ -553,6 +590,15 @@ class NodeConversation implements AgentConversation {
 			await this.required()
 		).entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, context);
 		return { status: "done", text: assistantText(page.items[0]) };
+	}
+
+	/**
+	 * Stop the turn running now (`Conversation.abort()`): pi withdraws queued
+	 * inputs, ends the turn and the call resolves once the conversation is idle.
+	 * An idle conversation has nothing to mark and resolves at once.
+	 */
+	async abort(): Promise<void> {
+		await (await this.required()).abort(BACKGROUND_CONTEXT);
 	}
 
 	/** The conversation, or the error pi's own conversation handle would throw. */
@@ -822,24 +868,9 @@ function storageBackend(): StorageBackend {
 }
 
 async function main(): Promise<void> {
-	// Every provider with a key is registered: the agent may then switch model —
-	// and provider — per conversation and per turn.
-	const providers = configuredProviders(process.env);
-	if (providers.length === 0) {
-		const lines = KEYED_PROVIDERS.map(
-			(provider) => `    ${provider.env.padEnd(18)} ${provider.label.padEnd(11)} ${provider.keyUrl}`
-		);
-		console.error(
-			"\nNo provider API key is set, so there is no model to answer with.\n" +
-				"  Set at least one of these and start again:\n" +
-				`${lines.join("\n")}\n` +
-				"  Any other provider key can be added later — every configured one is registered at once,\n" +
-				"  and a conversation can switch between them by model.\n" +
-				"  (A Cloudflare Worker needs none: `ownagent create <name> --target cf` runs Workers AI.)"
-		);
-		process.exit(1);
-	}
-
+	// No provider is asked for here: the agent starts bare, and its owner switches
+	// a provider on and saves a key in the web UI. The key lives in the agent's
+	// own database, not in this process's environment.
 	const backend = storageBackend();
 	const dataDir = resolve(process.env.DATA_DIR?.trim() || "./data");
 	const runtime =
@@ -857,8 +888,6 @@ async function main(): Promise<void> {
 
 	const server = await startAgentServer({
 		runtime,
-		providers,
-		defaultModel: process.env.DEFAULT_MODEL,
 		systemPrompt: systemPromptText(),
 		authToken: process.env.AUTH_TOKEN?.trim() ?? "",
 		agentName: process.env.AGENT_NAME?.trim() ?? "",

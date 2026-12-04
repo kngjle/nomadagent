@@ -1144,12 +1144,13 @@ try {
 			node._text = String(text);
 			return node;
 		},
+		addEventListener() {},
 		execCommand: () => false
 	};
 	const asked = [];
 	const context = {
 		document,
-		window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+		window: { matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {} },
 		localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
 		crypto: { randomUUID: () => "thr-test" },
 		navigator: { clipboard: { writeText: async () => undefined } },
