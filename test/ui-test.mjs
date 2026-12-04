@@ -2,9 +2,16 @@
 // 웹 UI 시험:
 //   node test/ui-test.mjs
 //  - 페이지의 인라인 스크립트를 작은 DOM shim 위에서 실제로 돌린다.
+//  - 대화를 열면 `GET /threads/:id` 를 `Accept: text/event-stream` 으로 한 번 불러
+//    스냅샷(MESSAGES_SNAPSHOT·STATE_SNAPSHOT)과 그 뒤의 실행 이벤트를 함께 받는다.
+//  - 보낼 때는 `POST /run` 을 `Accept: application/json` 으로 보내고 202 만 받는다 —
+//    답은 이미 열려 있는 구독으로 온다.
 //  - `POST /run` 의 `messages` 가 방금 보낸 사용자 메시지 1개뿐인지, 대화를
 //    불러온 뒤에도(앞선 기록이 여러 개 있어도) 그런지 본다.
 //  - 실행이 그 대화(threadId)와 그 대화의 state 로 가는지도 함께 본다.
+//  - 실행 중에 보낸 메시지는 `forwardedProps.whenBusy: "steer"` 로 그 턴에 합쳐진다.
+//  - 스트림이 끊기면 조용히 다시 붙고, 다시 받은 스냅샷에 아직 없는 방금 보낸
+//    메시지는 화면에 남는다.
 import vm from "node:vm";
 import { page } from "../src/agent/ui.ts";
 
@@ -178,6 +185,7 @@ const localStorage = {
 
 // ── 서버 대역 ───────────────────────────────────────────────────────────
 const runs = [];
+const opened = [];
 const HISTORY = [
 	{ id: "h-1", role: "user", content: "예전 질문 하나" },
 	{ id: "h-2", role: "assistant", content: "예전 답 하나" },
@@ -186,19 +194,74 @@ const HISTORY = [
 ];
 const json = (body, status = 200) => ({ status, ok: status < 400, json: async () => body });
 const requests = [];
+const encoder = new TextEncoder();
+
+/** One `GET /threads/:id` subscription: the frames the test pushes, in order. */
+function subscription(id) {
+	const queue = [];
+	let waiter = null;
+	let ended = false;
+	const reader = {
+		read() {
+			if (queue.length > 0) return Promise.resolve({ done: false, value: queue.shift() });
+			if (ended) return Promise.resolve({ done: true, value: undefined });
+			return new Promise((resolve) => {
+				waiter = resolve;
+			});
+		},
+	};
+	const deliver = (result) => {
+		if (waiter === null) {
+			queue.push(result.value);
+			return;
+		}
+		const resolve = waiter;
+		waiter = null;
+		resolve(result);
+	};
+	return {
+		id,
+		/** One AG-UI event, as the server writes it. */
+		push(event) {
+			deliver({ done: false, value: encoder.encode(`data: ${JSON.stringify(event)}\n\n`) });
+		},
+		/** The server closed the stream (a dropped connection). */
+		end() {
+			ended = true;
+			deliver({ done: true });
+		},
+		response: { status: 200, ok: true, body: { getReader: () => reader } },
+	};
+}
+
+let live = null;
+const connections = [];
+/** The transcript the fake server holds: a run's user message is admitted into it, as pi does. */
+const transcript = [...HISTORY];
 
 function fetch(path, options = {}) {
 	const url = String(path);
 	requests.push(url);
+	const accept = String(options.headers?.accept ?? "");
 	if (url === "/models") return Promise.resolve(json({ default: "m1", models: [{ id: "m1", label: "Model 1" }] }));
 	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, lastAnswer: "예전 답 둘" }] }));
-	if (url === "/threads/7") return Promise.resolve(json({ id: "7", messages: HISTORY, state: { count: 2 } }));
+	if (url.startsWith("/threads/") && accept.includes("text/event-stream")) {
+		const id = decodeURIComponent(url.slice("/threads/".length));
+		opened.push(id);
+		const stream = subscription(id);
+		connections.push(stream);
+		live = stream;
+		// What the server sends first: the thread as it is stored, then its live events.
+		stream.push({ type: "MESSAGES_SNAPSHOT", messages: transcript });
+		stream.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2 } });
+		return Promise.resolve(stream.response);
+	}
 	if (url === "/run") {
-		runs.push(JSON.parse(options.body));
-		const reader = {
-			read: async () => ({ done: true, value: undefined }),
-		};
-		return Promise.resolve({ status: 200, ok: true, body: { getReader: () => reader } });
+		const run = JSON.parse(options.body);
+		runs.push(run);
+		// An admitted prompt is in the transcript before the model answers.
+		transcript.push({ id: `t-${transcript.length}`, role: "user", content: run.messages[0].content });
+		return Promise.resolve(json({ threadId: run.threadId, runId: run.runId, operationId: `op-${runs.length}` }, 202));
 	}
 	return Promise.resolve(json({ error: "unknown " + url }, 404));
 }
@@ -240,6 +303,7 @@ await flush();
 
 const input = document.getElementById("text");
 const form = document.getElementById("form");
+const column = document.getElementById("column");
 
 async function send(text) {
 	input.value = text;
@@ -247,10 +311,29 @@ async function send(text) {
 	await flush();
 }
 
+/** Every text the conversation column shows, one part per fragment. */
+function drawn() {
+	const parts = [];
+	const walk = (node) => {
+		if (node.text) parts.push(node.text);
+		if (node.html) parts.push(node.html);
+		for (const child of node.children) walk(child);
+	};
+	walk(column);
+	return parts;
+}
+const seen = () => drawn().join("\u0000");
+const times = (text) => seen().split(text).length - 1;
+
 // ── 새 대화에서 두 번 ───────────────────────────────────────────────────
 await send("첫 번째");
 await send("두 번째");
 check("두 번 보내면 /run 이 두 번 온다", runs.length === 2, `${runs.length}회: ${requests.join(",")}`);
+check(
+	"보낼 때는 202 만 받는다 (Accept: application/json)",
+	requests.filter((url) => url === "/run").length === 2 && connections.length === 1,
+	`구독 ${connections.length}회: ${requests.join(",")}`
+);
 check("첫 실행의 messages 는 1개", runs[0] && runs[0].messages.length === 1, JSON.stringify(runs[0]));
 check(
 	"첫 실행의 messages 는 방금 쓴 사용자 메시지 하나",
@@ -267,13 +350,16 @@ check(
 	runs.every((run) => run.messages.every((message) => message.role === "user")),
 	JSON.stringify(runs.map((run) => run.messages.map((message) => message.role)))
 );
+check("새 대화의 구독은 그 새 threadId 로 열린다", connections[0] && connections[0].id === runs[0].threadId, connections[0]?.id);
+check("첫 실행은 whenBusy 를 싣지 않는다", runs[0] && !runs[0].forwardedProps?.whenBusy, JSON.stringify(runs[0] && runs[0].forwardedProps));
 
 // ── 기록이 있는 대화를 열고 한 번 더 ─────────────────────────────────────
 const item = created.filter((el) => el.className.includes("thread-item")).at(-1);
 check("사이드바에 대화가 그려진다", Boolean(item), `${created.length}개 요소`);
 item?.dispatch("click");
 await flush();
-check("대화를 열면 기록을 불러온다", requests.includes("/threads/7"), requests.join(","));
+check("대화를 열면 스트림으로 한 번에 받는다", requests.includes("/threads/7") && opened.at(-1) === "7", requests.join(","));
+check("받은 스냅샷이 기록을 그린다", seen().includes("예전 답 둘") && seen().includes("예전 질문 하나"), drawn().join(" | "));
 
 await send("세 번째");
 const third = runs.at(-1);
@@ -288,6 +374,60 @@ check(
 	third && third.state && third.state.count === 2,
 	JSON.stringify(third && third.state)
 );
+check("이미 열린 구독이 있으면 또 열지 않는다", opened.filter((id) => id === "7").length === 1, opened.join(","));
+
+// ── 스트림으로 오는 실행 ─────────────────────────────────────────────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-1", protocolVersion: "1.0" });
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-1", role: "assistant" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-1", delta: "스트림으로 " });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-1", delta: "온 답" });
+live.push({ type: "TEXT_MESSAGE_END", messageId: "m-1" });
+await flush();
+check("스트림의 답이 화면에 그려진다", seen().includes("스트림으로 온 답"), drawn().join(" | "));
+
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-1", outcome: { type: "success" } });
+await flush();
+check("RUN_FINISHED 뒤에는 실행 중이 아니다 (버튼이 Send)", element("send").getAttribute("aria-label") === "Send", element("send").getAttribute("aria-label"));
+
+// ── 실행 중에 보내면 그 턴에 합쳐진다 ────────────────────────────────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-2", protocolVersion: "1.0" });
+await flush();
+await send("도중에 한마디");
+const steered = runs.at(-1);
+check(
+	"실행 중에 보낸 메시지는 whenBusy: steer 로 간다",
+	steered && steered.forwardedProps && steered.forwardedProps.whenBusy === "steer",
+	JSON.stringify(steered && steered.forwardedProps)
+);
+check(
+	"그래도 그 대화(threadId)로 간다",
+	steered && steered.threadId === "7" && steered.messages[0].content === "도중에 한마디",
+	JSON.stringify(steered)
+);
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-2", outcome: { type: "success" } });
+await flush();
+
+// ── 끊긴 스트림은 다시 붙는다 ────────────────────────────────────────────
+const before = connections.length;
+live.end();
+await flush();
+await new Promise((resolve) => setTimeout(resolve, 1200));
+check("끊긴 스트림을 다시 연다", connections.length === before + 1, `${before} → ${connections.length}: ${opened.join(",")}`);
+check("다시 연 구독도 같은 대화다", connections.at(-1) && connections.at(-1).id === "7", connections.at(-1)?.id);
+check(
+	"다시 받은 스냅샷이 기록을 한 번만 그리고, 아직 없던 메시지는 남긴다",
+	times("예전 답 둘") === 1 && times("도중에 한마디") === 1 && times("세 번째") === 1,
+	drawn().join(" | ")
+);
+
+// 다시 붙은 스트림의 재생(replay)이 진행 중이던 답을 이어서 그린다.
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-3", protocolVersion: "1.0" });
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-3", role: "assistant" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-3", delta: "이어지는 답" });
+live.push({ type: "TEXT_MESSAGE_END", messageId: "m-3" });
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-3", outcome: { type: "success" } });
+await flush();
+check("다시 붙은 스트림의 답도 그려진다", seen().includes("이어지는 답"), drawn().join(" | "));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
