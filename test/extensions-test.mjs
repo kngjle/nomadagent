@@ -393,7 +393,7 @@ function installed(registry) {
 // ── ctx.run: 스레드에 메시지를 넣고 답을 받는다 ──────────────────────────
 {
 	const submitted = [];
-	const session = {
+	const conversation = {
 		id: "7",
 		exists: async () => true,
 		messages: async () => [],
@@ -409,22 +409,24 @@ function installed(registry) {
 		wait: async () => ({ status: "done", text: "  답  " })
 	};
 	const agent = new Agent({
-		sessions: {
+		conversations: {
 			create: async () => {
-				throw new Error("an extension run must reuse the thread's session");
+				throw new Error("an extension run must reuse the thread's conversation");
 			},
-			get: () => session,
+			get: () => conversation,
 			list: async () => []
 		},
 		threads: {
-			session: async () => "7",
+			conversation: async () => "7",
 			link: async () => undefined,
 			list: async () => [],
 			state: async () => ({}),
-			saveState: async () => undefined
+			saveState: async () => undefined,
+			titles: async () => new Map(),
+			saveTitle: async () => undefined
 		},
 		models: [],
-		switchable: new Map(),
+		resolveModel: () => undefined,
 		defaultModel: { provider: "fake", id: "fake-model" },
 		systemPrompt: ""
 	});
@@ -648,17 +650,19 @@ function installed(registry) {
 {
 	/** The agent's own tables in memory: threads, MCP servers, extension switches. */
 	const memoryState = () => {
-		const sessions = new Map();
+		const conversations = new Map();
 		const states = new Map();
 		const mcp = new Map();
 		return {
 			storage: new MemoryStorage(),
 			threads: {
-				session: async (threadId) => sessions.get(threadId),
-				link: async (threadId, sessionId) => {
-					if (!sessions.has(threadId)) sessions.set(threadId, sessionId);
+				conversation: async (threadId) => conversations.get(threadId),
+				link: async (threadId, conversationId) => {
+					if (!conversations.has(threadId)) conversations.set(threadId, conversationId);
 				},
-				list: async () => [...sessions.keys()],
+				list: async () => [...conversations.keys()],
+				titles: async () => new Map(),
+				saveTitle: async () => undefined,
 				state: async (threadId) => states.get(threadId) ?? {},
 				saveState: async (threadId, state) => {
 					states.set(threadId, state);

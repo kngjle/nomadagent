@@ -18,7 +18,7 @@ import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.mode
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
 
-/** One model a session can switch to, as `GET /models` offers it. */
+/** One model a conversation can switch to, as `GET /models` offers it. */
 export interface ModelInfo {
 	/** The id `forwardedProps.model` carries. */
 	id: string;
@@ -65,10 +65,10 @@ export function findModel(value: unknown, models: readonly ModelInfo[]): ModelIn
 }
 
 /**
- * The model a new session starts on for this deployment: `DEFAULT_MODEL` from
+ * The model a new conversation starts on for this deployment: `DEFAULT_MODEL` from
  * the environment when it names a model this build offers, the first model
- * otherwise. A stored session keeps its own model, so this is the model a
- * session is created on, not one it is moved to.
+ * otherwise. A stored conversation keeps its own model, so this is the model a
+ * conversation is created on, not one it is moved to.
  */
 export function defaultModelFor(value: string | undefined, models: readonly ModelInfo[]): ModelInfo {
 	return findModel(value, models) ?? models[0];
@@ -95,7 +95,7 @@ export function providerOf(value: string): { provider: ProviderId; id: string } 
  * Workers AI models on Cloudflare's free plan. The frontier ids
  * (`deepseek-v4.1-flash`, `kimi`, `glm`, …) need the paid plan or AI Gateway
  * credits, and a run asking for one ends `model_error`. The first is what a
- * new session starts on. Any other `@cf/…` id can still be asked for by name.
+ * new conversation starts on. Any other `@cf/…` id can still be asked for by name.
  */
 export const WORKERS_AI_MODELS: readonly ModelInfo[] = [
 	{ id: "@cf/google/gemma-4-26b-a4b-it", label: "Gemma 4 26B", provider: "cloudflare-workers-ai" },
