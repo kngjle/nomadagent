@@ -86,6 +86,7 @@ interface AgentRpc {
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	setExtensionConfig(name: string, config: Record<string, string>): Promise<ExtensionsState>;
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
+	abortThread(id: string): Promise<{ aborted: boolean } | undefined>;
 	mcpState(): Promise<McpState>;
 	addMcp(input: { name?: string; url: string; headers?: Record<string, string> }): Promise<McpState>;
 	toggleMcp(id: string, enabled: boolean): Promise<McpState>;
@@ -149,6 +150,7 @@ function workerApi(env: Env): AgentApi {
 		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
 		setExtensionConfig: (name, config) => agentFor(env).setExtensionConfig(name, config),
 		threadHistory: (id, limit) => agentFor(env).threadHistory(id, limit),
+		abortThread: (id) => agentFor(env).abortThread(id),
 		mcpState: () => agentFor(env).mcpState(),
 		addMcp: (input) => agentFor(env).addMcp(input),
 		toggleMcp: (id, enabled) => agentFor(env).toggleMcp(id, enabled),
@@ -366,6 +368,15 @@ export class Agent extends DurableObject<Env> {
 	}
 
 	/**
+	 * `POST /threads/:id/abort`: stop the turn the thread is running. pi ends it
+	 * in this object and the call answers once the conversation is idle, so the
+	 * client's next `POST /run` starts a turn of its own.
+	 */
+	async abortThread(id: string): Promise<{ aborted: boolean } | undefined> {
+		return this.agent.abortThread(id);
+	}
+
+	/**
 	 * `POST /run` answered as JSON: the turn runs inside this object, kept alive
 	 * by `ctx.waitUntil`, so the worker's answer has been sent long before the
 	 * model is done and the transcript is still written.
@@ -499,6 +510,15 @@ class HarnessConversation implements AgentConversation {
 	async wait(operationId: string, signal?: AbortSignal): Promise<ConversationSettled> {
 		const settled = await this.piSession().wait(operationId, signal);
 		return { status: settled.status, reason: settled.reason, text: settled.text };
+	}
+
+	/**
+	 * Stop the turn running now: `PiSession.abort()` withdraws the inputs still
+	 * queued, ends the turn and resolves once the conversation is idle (an idle
+	 * one resolves at once).
+	 */
+	async abort(): Promise<void> {
+		await this.piSession().abort();
 	}
 }
 

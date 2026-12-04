@@ -53,7 +53,13 @@ export interface ConversationSettings {
 /** How a run on a conversation ended, as pi reports it. */
 export interface ConversationSettled {
 	readonly status: "done" | "unanswered";
-	/** pi's reason for an unanswered run, such as `model_error`. */
+	/**
+	 * pi's reason for an unanswered run, such as `model_error`. A run stopped with
+	 * `abort()` settles `unanswered` with reason `aborted` — pi has no separate
+	 * status for it (pi-durable 1.6.0: the abort handler commits
+	 * `{ status: "unanswered", reason: "aborted" }` in `harness/generation.js`, and
+	 * `harness/submissions.js` settles a withdrawn input the same way).
+	 */
 	readonly reason?: string;
 	/** The answer's text, for a run that answered. */
 	readonly text?: string;
@@ -99,6 +105,13 @@ export interface AgentConversation {
 	submit(input: string, options?: SubmitOptions): Promise<{ operationId: string }>;
 	/** The operation's result once pi settles it; `signal` stops only the wait. */
 	wait(operationId: string, signal?: AbortSignal): Promise<ConversationSettled>;
+	/**
+	 * Stop the turn running now, in pi's own terms (`Conversation.abort()`):
+	 * withdraw the inputs still queued, mark the live tasks and end the turn, and
+	 * resolve once the conversation is idle again. A conversation that is already
+	 * idle has nothing to mark, so this writes nothing and resolves at once.
+	 */
+	abort(): Promise<void>;
 }
 
 /** A conversation as the conversation list shows it. */
@@ -379,6 +392,25 @@ export class Agent {
 	}
 
 	/**
+	 * `POST /threads/:id/abort`: stop the turn the thread is running, so the user
+	 * can send something else (messenger style) or simply stop the answer. pi
+	 * withdraws queued inputs, aborts the running turn and the call returns once
+	 * the conversation is idle again — after that a new `POST /run` on the thread
+	 * starts a turn of its own instead of queuing behind the old one.
+	 *
+	 * `undefined` for a thread this agent has no conversation for, which the
+	 * route answers `404`. `aborted` reports that the stop was asked of pi: an
+	 * idle conversation has nothing to stop and still answers `{ aborted: true }`,
+	 * because stopping a turn that had just ended is not an error for a client.
+	 */
+	async abortThread(id: string): Promise<{ aborted: boolean } | undefined> {
+		const conversation = await this.existingConversation(id);
+		if (conversation === undefined) return undefined;
+		await conversation.abort();
+		return { aborted: true };
+	}
+
+	/**
 	 * The conversation `id` names, when there is one: a pi conversation id as
 	 * `GET /threads` lists it, or a thread id an earlier run was mapped to.
 	 */
@@ -574,8 +606,13 @@ export class Agent {
 		settled: ConversationSettled
 	): Promise<void> {
 		const entries = await turn.conversation.messages();
-		if (settled.status === "done") {
-			await stream.settle(entries, settled.text ?? "");
+		// A stopped turn keeps the text it wrote: pi commits the partial answer as an
+		// aborted assistant entry, and `settle()` streams whatever of it the watch
+		// has not sent yet. It answered nothing, so the run's result is empty.
+		const stopped = isStopped(settled);
+		const result = settled.status === "done" ? (settled.text ?? "") : "";
+		if (settled.status === "done" || stopped) {
+			await stream.settle(entries, result);
 		}
 		await stream.close();
 
@@ -583,12 +620,15 @@ export class Agent {
 		await this.options.threads.saveState(run.threadId, next);
 		await stream.delta(stateDelta(merged, next));
 
-		if (settled.status === "done") {
+		// A user who stopped the turn got what they asked for, so the run closes as
+		// an ordinary end: no red error for a `RUN_ERROR` the client would show as a
+		// failure. Only a real model or runtime failure ends a run that way.
+		if (settled.status === "done" || stopped) {
 			const event: AgUiEvent = {
 				type: "RUN_FINISHED",
 				threadId: run.threadId,
 				runId: run.runId,
-				result: settled.text ?? "",
+				result,
 				outcome: { type: "success" }
 			};
 			const usage = usageOf(entries);
@@ -877,6 +917,17 @@ export class Agent {
 		if (agent.thinkingLevel === wanted) return;
 		await conversation.configure({ thinkingLevel: wanted });
 	}
+}
+
+/**
+ * Whether the run was stopped rather than failed. pi ends an aborted run
+ * `unanswered` with reason `aborted` (see `ConversationSettled.reason`), which
+ * is what `POST /threads/:id/abort` — the Stop button, or a new message that
+ * interrupts the old turn — produces. A model error, a cutoff or an orphaned
+ * task report other reasons and stay failures.
+ */
+function isStopped(settled: ConversationSettled): boolean {
+	return settled.status === "unanswered" && settled.reason === "aborted";
 }
 
 /**

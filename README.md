@@ -187,6 +187,7 @@ Do not do that on a public address.
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out (with `Accept: application/json`, `202 { threadId, runId, operationId }` and the run continues in the background) |
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and named by its first prompt — read from the thread store, never from a transcript |
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread, then every event of a run on it, live |
+| `POST /threads/:id/abort` | Stop the turn that thread is running (`{ aborted: true }` once it has ended; `404` for a thread with no conversation) |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
 | `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names and a package's settings (a secret only as "saved", never its value) |
@@ -220,7 +221,10 @@ in flight (the text and tool calls not committed yet), and then streams what hap
 client that reconnects mid-answer continues where it stopped. A `threadId` nothing has run on opens
 with empty snapshots rather than a 404, so a client can subscribe before it starts the conversation.
 A prompt sent while the thread is running rides in `forwardedProps.whenBusy`: `steer` joins the
-running turn, `followUp` (the default) is answered as the next one.
+running turn, `followUp` (the default) is answered as the next one. `POST /threads/:id/abort` stops
+the running turn instead (`Conversation.abort()`): it ends where it is, the part it wrote stays in
+the transcript, and the event stream closes it with `RUN_FINISHED` rather than `RUN_ERROR`. The call
+answers once the conversation is idle, so a `POST /run` sent after it starts a turn of its own.
 
 On Cloud Run with request-based billing the CPU is throttled once the `202` has gone out, so a long
 background turn can stall between events: run the service with CPU always allocated
@@ -378,7 +382,7 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /threads · /threads/:id · /run · /_export · /_import · /extensions · /mcp · /
+│   ├── routes.ts         /health · /models · /threads · /threads/:id · /threads/:id/abort · /run · /_export · /_import · /extensions · /mcp · /
 │   ├── models.ts         model catalogs (Workers AI · Gemini)
 │   ├── mcp.ts            remote MCP servers and their tools
 │   ├── extensions.ts     built-in and bundled package extensions, their switches, settings and /ext/<name>

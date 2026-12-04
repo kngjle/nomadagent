@@ -372,6 +372,7 @@ function nodeApi(
 			return extensions();
 		},
 		threadHistory: (id, limit) => agent.threadHistory(id, limit),
+		abortThread: (id) => agent.abortThread(id),
 		subscribeThread: (id, signal) => agent.subscribe(id, signal),
 		mcpState: () => mcp.state(),
 		addMcp: (input) => mcp.add(input),
@@ -575,6 +576,15 @@ class NodeConversation implements AgentConversation {
 			await this.required()
 		).entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, context);
 		return { status: "done", text: assistantText(page.items[0]) };
+	}
+
+	/**
+	 * Stop the turn running now (`Conversation.abort()`): pi withdraws queued
+	 * inputs, ends the turn and the call resolves once the conversation is idle.
+	 * An idle conversation has nothing to mark and resolves at once.
+	 */
+	async abort(): Promise<void> {
+		await (await this.required()).abort(BACKGROUND_CONTEXT);
 	}
 
 	/** The conversation, or the error pi's own conversation handle would throw. */

@@ -401,6 +401,20 @@ try {
 		asyncThreads.threads.some((info) => info.id === "async-run"),
 		JSON.stringify(asyncThreads)
 	);
+	// ── 중단(abort): 실제 pi-durable 위에서 ─────────────────────────────
+	// 그 턴은 가짜 열쇠라 이미 끝났다(대화가 idle). 그대로 `Conversation.abort()` 를
+	// 부르는 것이 오류 없이 끝나는지, 그리고 없는 스레드가 404 인지 본다.
+	const idleAbort = await fetch(`${d.url}/threads/async-run/abort`, { method: "POST", headers: auth });
+	const idleBody = await idleAbort.json();
+	check(
+		"idle 대화의 abort 도 오류 없이 { aborted: true }",
+		idleAbort.status === 200 && idleBody.aborted === true,
+		`${idleAbort.status} ${JSON.stringify(idleBody)}`
+	);
+	const missingAbort = await fetch(`${d.url}/threads/no-such-thread/abort`, { method: "POST", headers: auth });
+	check("없는 스레드의 abort 는 404", missingAbort.status === 404, String(missingAbort.status));
+	const abortWithoutToken = await fetch(`${d.url}/threads/async-run/abort`, { method: "POST" });
+	check("abort 도 토큰 없이는 401", abortWithoutToken.status === 401, String(abortWithoutToken.status));
 	await d.stop();
 } catch (error) {
 	console.error("예외:", error);

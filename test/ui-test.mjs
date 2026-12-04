@@ -9,9 +9,10 @@
 //  - `POST /run` 의 `messages` 가 방금 보낸 사용자 메시지 1개뿐인지, 대화를
 //    불러온 뒤에도(앞선 기록이 여러 개 있어도) 그런지 본다.
 //  - 실행이 그 대화(threadId)와 그 대화의 state 로 가는지도 함께 본다.
-//  - 실행 중에 보낸 메시지는 `forwardedProps.whenBusy: "steer"` 로 그 턴에 합쳐진다.
-//    그 턴이 그리는 패널은 방금 보낸 메시지 아래로 가서, 이어지는 답도 그 아래에
-//    그려지고 패널이 갈라지지 않는다.
+//  - 실행 중이고 입력칸이 비면 버튼이 Stop 이고, 누르면 `POST /threads/:id/abort`
+//    로 실행 중인 턴을 끝낸다. 입력칸에 글이 있으면 다시 Send 이고, 그때 보내면
+//    먼저 abort 하고 그 뒤에 `POST /run` 을 보내 새 턴을 시작한다(그래서 답이
+//    방금 보낸 메시지 아래에서 그려진다).
 //  - 스트림이 끊기면 조용히 다시 붙고, 다시 받은 스냅샷에 아직 없는 방금 보낸
 //    메시지는 화면에 남는다.
 import vm from "node:vm";
@@ -203,6 +204,8 @@ const HISTORY = [
 ];
 const json = (body, status = 200) => ({ status, ok: status < 400, json: async () => body });
 const requests = [];
+/** Every request that changed something, in order: `abort:<id>` and `/run`. */
+const calls = [];
 const encoder = new TextEncoder();
 
 /** One `GET /threads/:id` subscription: the frames the test pushes, in order. */
@@ -268,9 +271,16 @@ function fetch(path, options = {}) {
 	if (url === "/run") {
 		const run = JSON.parse(options.body);
 		runs.push(run);
+		calls.push("/run");
 		// An admitted prompt is in the transcript before the model answers.
 		transcript.push({ id: `t-${transcript.length}`, role: "user", content: run.messages[0].content });
 		return Promise.resolve(json({ threadId: run.threadId, runId: run.runId, operationId: `op-${runs.length}` }, 202));
+	}
+	// `POST /threads/:id/abort`: the turn ends on the agent, as it does there.
+	if (url.startsWith("/threads/") && url.endsWith("/abort") && options.method === "POST") {
+		const id = decodeURIComponent(url.slice("/threads/".length, -"/abort".length));
+		calls.push(`abort:${id}`);
+		return Promise.resolve(json({ aborted: true }));
 	}
 	return Promise.resolve(json({ error: "unknown " + url }, 404));
 }
@@ -418,39 +428,88 @@ live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-1", outcome: { type: 
 await flush();
 check("RUN_FINISHED 뒤에는 실행 중이 아니다 (버튼이 Send)", element("send").getAttribute("aria-label") === "Send", element("send").getAttribute("aria-label"));
 
-// ── 실행 중에 보내면 그 턴에 합쳐진다 ────────────────────────────────────
+// ── 실행 중에 보내면 먼저 멈추고 새 턴 ────────────────────────────────────
 live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-2", protocolVersion: "1.0" });
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-old", role: "assistant" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-old", delta: "멈출 답" });
+await flush();
+const button = element("send");
+check("실행 중에 입력칸이 비면 버튼이 Stop", button.getAttribute("aria-label") === "Stop", button.getAttribute("aria-label"));
+check("Stop 버튼은 네모 아이콘이다", button.innerHTML.includes("<rect"), button.innerHTML.slice(0, 60));
+input.value = "쓰는 중";
+input.dispatch("input");
+await flush();
+check("입력칸에 글이 있으면 다시 Send", button.getAttribute("aria-label") === "Send", button.getAttribute("aria-label"));
+check("그때 버튼은 화살표 아이콘이다", button.innerHTML.includes("<path") && !button.innerHTML.includes("<rect"), button.innerHTML.slice(0, 60));
+input.value = "";
+input.dispatch("input");
+await flush();
+check("입력칸을 비우면 다시 Stop", button.getAttribute("aria-label") === "Stop", button.getAttribute("aria-label"));
+
+// ── Stop: 실행 중인 턴을 그 자리에서 끝낸다 ──────────────────────────────
+const abortsBefore = calls.filter((call) => call === "abort:7").length;
+const runsBefore = calls.filter((call) => call === "/run").length;
+button.dispatch("click");
+await flush();
+check(
+	"Stop 은 그 대화의 abort 를 부른다",
+	calls.filter((call) => call === "abort:7").length === abortsBefore + 1,
+	calls.join(",")
+);
+check("Stop 은 /run 을 보내지 않는다", calls.filter((call) => call === "/run").length === runsBefore, calls.join(","));
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-2", outcome: { type: "success" } });
+await flush();
+check("멈춘 턴은 쓴 답을 남긴다", seen().includes("멈출 답"), drawn().join(" | "));
+check("턴이 끝나면 버튼이 Send 로 돌아온다", button.getAttribute("aria-label") === "Send", button.getAttribute("aria-label"));
+
+// ── 실행 중에 보내면: 멈춘 뒤 새 턴이 그 메시지 아래에서 시작한다 ────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-3", protocolVersion: "1.0" });
 await flush();
 const panelsBefore = panels();
 await send("도중에 한마디");
-const steered = runs.at(-1);
+const interrupting = runs.at(-1);
+const abortAt = calls.lastIndexOf("abort:7");
 check(
-	"실행 중에 보낸 메시지는 whenBusy: steer 로 간다",
-	steered && steered.forwardedProps && steered.forwardedProps.whenBusy === "steer",
-	JSON.stringify(steered && steered.forwardedProps)
+	"실행 중에 보낸 메시지는 abort 를 부른 뒤 /run 을 보낸다",
+	abortAt >= 0 && abortAt < calls.lastIndexOf("/run") && calls.slice(abortAt).indexOf("/run") >= 0,
+	calls.join(",")
 );
 check(
-	"그래도 그 대화(threadId)로 간다",
-	steered && steered.threadId === "7" && steered.messages[0].content === "도중에 한마디",
-	JSON.stringify(steered)
+	"그 실행은 whenBusy 없이 새 턴으로 간다",
+	interrupting && !interrupting.forwardedProps?.whenBusy,
+	JSON.stringify(interrupting && interrupting.forwardedProps)
 );
 check(
-	"실행 중 보낸 메시지 아래로 그 턴의 패널이 이어진다",
-	atBubble("도중에 한마디") >= 0 && atBubble("도중에 한마디") < atPanel(),
-	`${atBubble("도중에 한마디")} < ${atPanel()}`
+	"그래도 그 대화(threadId)로, 새 메시지 하나만 보낸다",
+	interrupting && interrupting.threadId === "7" && interrupting.messages.length === 1 && interrupting.messages[0].content === "도중에 한마디",
+	JSON.stringify(interrupting)
 );
+// The stopped turn ends first; the new run's panel opens under the message just sent.
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-3", outcome: { type: "success" } });
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-4", protocolVersion: "1.0" });
 live.push({ type: "TEXT_MESSAGE_START", messageId: "m-2", role: "assistant" });
-live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-2", delta: "이어지는 조각" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-2", delta: "새 턴의 답" });
 await flush();
 check(
-	"합쳐진 턴의 답도 보낸 메시지 아래에서 이어진다",
-	seen().indexOf("도중에 한마디") < seen().indexOf("이어지는 조각"),
-	drawn().join(" | ")
+	"새 턴의 답은 보낸 메시지 아래에서 그려진다",
+	atBubble("도중에 한마디") >= 0 && atBubble("도중에 한마디") < atPanel() && seen().indexOf("도중에 한마디") < seen().indexOf("새 턴의 답"),
+	`${atBubble("도중에 한마디")} < ${atPanel()}: ${drawn().join(" | ")}`
 );
-check("합쳐진 턴은 패널을 더 만들지 않는다", panels() === panelsBefore, `${panelsBefore} → ${panels()}`);
+check("멈춘 턴과 새 턴은 서로 다른 패널이다", panels() === panelsBefore + 1, `${panelsBefore} → ${panels()}`);
+check("새 턴이 도는 동안 버튼은 Stop", button.getAttribute("aria-label") === "Stop", button.getAttribute("aria-label"));
 live.push({ type: "TEXT_MESSAGE_END", messageId: "m-2" });
-live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-2", outcome: { type: "success" } });
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-4", outcome: { type: "success" } });
 await flush();
+check("새 턴이 끝나면 버튼이 Send", button.getAttribute("aria-label") === "Send", button.getAttribute("aria-label"));
+
+// ── 답 없이 멈춘 턴은 Stopped 로 남는다 ────────────────────────────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-5", protocolVersion: "1.0" });
+await flush();
+button.dispatch("click");
+await flush();
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-5", outcome: { type: "success" } });
+await flush();
+check("답 없이 멈춘 턴은 Stopped", seen().includes("Stopped"), drawn().join(" | "));
 
 // ── 끊긴 스트림은 다시 붙는다 ────────────────────────────────────────────
 const before = connections.length;

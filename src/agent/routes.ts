@@ -75,6 +75,11 @@ export interface AgentApi {
 	/** `GET /threads/:id`: one thread's transcript and state, or nothing when it is not there. */
 	threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined>;
 	/**
+	 * `POST /threads/:id/abort`: stop the turn the thread is running, and answer
+	 * once it has ended. Nothing when the thread names no conversation (`404`).
+	 */
+	abortThread(id: string): Promise<{ aborted: boolean } | undefined>;
+	/**
 	 * `GET /threads/:id` with `Accept: text/event-stream`: the thread's stored
 	 * transcript and state as a `MESSAGES_SNAPSHOT` and a `STATE_SNAPSHOT`, then
 	 * every event of a run on it as it happens, until `signal` aborts. A thread
@@ -278,7 +283,7 @@ export async function handle(
 	const guarded =
 		(url.pathname === "/models" && request.method === "GET") ||
 		(url.pathname === "/threads" && request.method === "GET") ||
-		(url.pathname.startsWith("/threads/") && request.method === "GET") ||
+		(url.pathname.startsWith("/threads/") && (request.method === "GET" || request.method === "POST")) ||
 		(url.pathname === "/run" && request.method === "POST") ||
 		(url.pathname === "/_export" && request.method === "GET") ||
 		(url.pathname === "/_import" && request.method === "POST") ||
@@ -429,6 +434,29 @@ export async function handle(
 
 	if (url.pathname === "/threads" && request.method === "GET") {
 		return Response.json({ threads: await agent.listThreads() });
+	}
+
+	// `POST /threads/:id/abort`: stop the turn the thread is running. pi ends it
+	// where it is (its partial answer stays in the transcript) and this answers
+	// once the conversation is idle again, so the client's next `POST /run` on
+	// the thread starts a turn of its own rather than queueing behind it.
+	const abortRoute = /^\/threads\/([^/]+)\/abort$/.exec(url.pathname);
+	if (abortRoute !== null && request.method === "POST") {
+		let id: string;
+		try {
+			id = decodeURIComponent(abortRoute[1] ?? "");
+		} catch {
+			return new Response("Not found", { status: 404 });
+		}
+		try {
+			const stopped = await agent.abortThread(id);
+			if (stopped === undefined) {
+				return negotiatedJson({ error: "thread not found" }, { status: 404 });
+			}
+			return negotiatedJson(stopped);
+		} catch (error) {
+			return Response.json({ error: message(error) }, { status: 409 });
+		}
 	}
 
 	// One conversation's transcript, for a client that opens it: the newest

@@ -17,10 +17,14 @@
  * fenced code (with a copy button per block), lists, quotes, tables and
  * http(s) links — so nothing a model writes can inject markup. Enter sends,
  * Shift+Enter breaks the line, and a composing IME (Korean, Japanese, Chinese)
- * never sends on the Enter that commits its composition. A message sent while
- * a turn is running joins that turn (AG-UI's `forwardedProps.whenBusy:
- * "steer"`), so there is no Stop button: a turn runs on the agent whether or
- * not this page is still watching it, and the transcript keeps the answer.
+ * never sends on the Enter that commits its composition. The composer's button
+ * is the messenger's: while a turn runs and the box is empty it is Stop, which
+ * ends the turn on the agent (`POST /threads/:id/abort`) and keeps the part of
+ * the answer already written; with text in the box it is Send again, and
+ * sending stops the running turn and starts this message as a turn of its own,
+ * so its answer is drawn under the message just sent instead of being appended
+ * to the old turn. A turn runs on the agent whether or not this page is
+ * watching it, so a stop is a real stop, not a dropped connection.
  *
  * A run is `POST /run` with `Accept: application/json`, answered `202` once the
  * prompt is admitted; its events come back on the conversation's subscription
@@ -464,9 +468,14 @@ var threadId=uuid(),threads=[],busy=false,pending=null,state={},stick=true;
    the messages this page sent that the transcript it was given does not hold
    yet. */
 var streamCtrl=null,liveOut=null,retryTimer=0,retryDelay=800,netNote=null,unsynced=[];
+/* The composer's one button: the state it was last drawn in, whether a stop
+   request is on its way, and the panel a stop was asked for (its turn ends
+   under Stopped rather than as an answer that never came). */
+var buttonState="",aborting=false,stoppedPanel=null;
 var TICK=String.fromCharCode(96);
 var wide=window.matchMedia("(min-width: 768px)");
 var ARROW='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M12 5l-6 6M12 5l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+var STOP='<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3.5" fill="currentColor"/></svg>';
 
 /* The token lives in localStorage under "own_token" and rides on /threads and
    /run only; the page, the health check and the preflight need none. */
@@ -1001,10 +1010,10 @@ function clearColumn(){
     if(node!==welcome)column.removeChild(node);
   });
   welcome.hidden=false;
-  state={};liveOut=null;unsynced=[];netNote=null;stick=true;
+  state={};liveOut=null;unsynced=[];netNote=null;stick=true;stoppedPanel=null;
 }
 function reset(){
-  clearColumn();threadId=uuid();renderThreads();
+  clearColumn();threadId=uuid();busyNow(false);renderThreads();
 }
 function renderThreads(){
   threadList.textContent="";
@@ -1056,6 +1065,10 @@ function open(id){
   clearColumn();
   welcome.hidden=true;
   threadId=id;
+  /* The conversation just opened has its own state: a turn still running on
+     the one left behind is that thread's, and its Stop button is not this
+     one's. A run in this thread replays its RUN_STARTED below and sets it. */
+  busyNow(false);
   renderThreads();
   if(!wide.matches)document.body.classList.remove("sb-open");
   connect(id);
@@ -1502,8 +1515,15 @@ function live(ev,id){
   event(ev,out);
   if(ev&&ev.type==="RUN_STARTED")busyNow(true);
   else if(ev&&(ev.type==="RUN_FINISHED"||ev.type==="RUN_ERROR")){
-    if(!out.text&&!out.failed)line(out,"note","(no answer)");
-    settle(out);liveOut=null;busyNow(false);unsynced=[];loadThreads();
+    /* A turn the page stopped ends here: it keeps whatever text it wrote, and
+       with none it says Stopped rather than reporting an answer that never
+       came. The messages this page sent stay in unsynced until a snapshot
+       holds them: the next run's own message may have been sent after this one
+       ended and is not in the transcript yet. */
+    var stopped=out===stoppedPanel;
+    if(stopped)stoppedPanel=null;
+    if(!out.text&&!out.failed)line(out,"note",stopped?"Stopped":"(no answer)");
+    settle(out);liveOut=null;busyNow(false);loadThreads();
   }
 }
 /* The panel one turn draws into, made when its first event arrives. */
@@ -1529,7 +1549,7 @@ function send(payload,out){
   }).then(function(res){
     if(res.status===401){
       store.clear();
-      resetPanel(out);
+      if(out)resetPanel(out);
       return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return send(payload,out)});
     }
     if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
@@ -1539,41 +1559,132 @@ function send(payload,out){
   });
 }
 
-/* While a turn runs the button stays Send: a message then joins the running
-   turn (whenBusy: "steer") instead of waiting for the next one, and a turn
-   that was walked away from keeps running on the agent either for this page to
-   pick up or for the transcript it ends in. */
-function busyNow(on){
-  busy=on;
-  sendButton.innerHTML=ARROW;
-  sendButton.setAttribute("aria-label",on?"Send (joins the running turn)":"Send");
-  sendButton.title=on?"Send \\u2014 joins the running turn":"Send";
+/* ── Send and stop ───────────────────────────────────────────────────── */
+/* One button, as a messenger has: while a turn runs and the box is empty it
+   is Stop, and with text in the box it is Send again. Sending while a turn
+   runs stops that turn first and starts this message as a turn of its own
+   (POST /threads/:id/abort, then POST /run), so its answer is drawn below
+   the message just sent rather than appended to the old turn's panel. */
+function updateButton(){
+  var mode=busy&&input.value.trim()===""?"stop":"send";
+  var state=mode+(busy?"+busy":"");
+  if(state===buttonState)return;
+  buttonState=state;
+  if(mode==="stop"){
+    sendButton.innerHTML=STOP;
+    sendButton.setAttribute("aria-label","Stop");
+    sendButton.title="Stop the running turn";
+  }else{
+    sendButton.innerHTML=ARROW;
+    sendButton.setAttribute("aria-label","Send");
+    sendButton.title=busy?"Send \\u2014 stops the running turn and starts this message":"Send";
+  }
+}
+function busyNow(on){busy=on;updateButton()}
+
+/* POST /threads/:id/abort: stop the turn id runs, and resolve once the
+   agent's conversation is idle again. A thread with no conversation there has
+   nothing to stop, so a 404 is not an error here. */
+function stopRun(id){
+  return fetch("/threads/"+encodeURIComponent(id)+"/abort",{
+    method:"POST",
+    headers:headers({accept:"application/json"})
+  }).then(function(res){
+    if(res.status===401){
+      store.clear();
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return stopRun(id)});
+    }
+    if(res.status===404)return undefined;
+    if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
+      throw new Error(body&&body.error?body.error:"HTTP "+res.status);
+    });
+    return res.json();
+  });
+}
+/* Stop: the turn ends where it is and keeps the text it wrote. Its
+   RUN_FINISHED arrives on the subscription, which clears the panel and gives
+   the composer its Send button back. */
+function stopTurn(){
+  if(aborting||!busy)return;
+  aborting=true;
+  if(liveOut){stoppedPanel=liveOut;setStatus(liveOut,"Stopping\\u2026")}
+  var id=threadId;
+  stopRun(id).then(function(){
+    aborting=false;
+  },function(err){
+    /* The turn could not be stopped: it is still running, so its panel keeps
+       drawing and the composer keeps its Stop. The failed stop is shown in it. */
+    aborting=false;stoppedPanel=null;
+    if(threadId!==id||!liveOut)return;
+    setStatus(liveOut,"Working\\u2026");
+    line(liveOut,"note err","\\u26a0 Could not stop the turn: "+(err&&err.message?err.message:String(err)));
+  });
+}
+/* A message sent while a turn runs: stop it, then send this one. Waiting for
+   the abort's answer is what orders them — the agent's conversation is idle
+   when it replies, so the run sent after it starts a turn of its own instead
+   of queueing behind the old one. The new turn opens its panel on its own
+   RUN_STARTED: until then the stopped turn may still be writing into its
+   panel, and its RUN_FINISHED comes before the new turn's RUN_STARTED. */
+function interrupt(payload){
+  /* A stop is already on its way: send this message behind it (pi queues it)
+     rather than asking for a second stop that could hit the new turn. */
+  if(aborting){attempt(payload,false);return}
+  var id=threadId;
+  aborting=true;
+  if(liveOut){stoppedPanel=liveOut;setStatus(liveOut,"Stopping the running turn\\u2026")}
+  var after=function(){
+    aborting=false;
+    attempt(payload,threadId===id);
+  };
+  stopRun(id).then(after,function(err){
+    /* The turn could not be stopped (the network, a refused route). The message
+       still goes: pi queues it behind the turn that kept running, and its own
+       RUN_STARTED opens the panel once that turn ends. */
+    if(threadId===id)columnNote("\\u26a0 Could not stop the running turn \\u2014 sending anyway");
+    attempt(payload,false);
+    aborting=false;
+  });
+}
+/* One run: panelNow opens its panel here and now — a message sent while
+   nothing runs. A message that interrupted a turn leaves the panel to its own
+   RUN_STARTED (see interrupt), because the stopped turn may still write. */
+function attempt(payload,panelNow){
+  var out=null;
+  if(panelNow){
+    out=livePanel();
+    setStatus(out,"Working\\u2026");
+    busyNow(true);
+  }
+  send(payload,out).catch(function(err){
+    var text="\\u26a0 "+(err&&err.message?err.message:String(err));
+    if(out){
+      liveOut=null;busyNow(false);
+      out.failed=true;
+      line(out,"answer err",text);
+      settle(out);
+    }else{
+      columnNote(text);
+    }
+    loadThreads();
+    input.focus();
+  });
 }
 function submit(){
   var text=input.value.trim();
   if(!text)return;
   input.value="";
   grow();
+  updateButton();
   stick=true;
   userTurn(text);
   unsynced.push(text);
   var payload={threadId:threadId,runId:uuid(),messages:[{id:uuid(),role:"user",content:text}],state:state};
   if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
-  if(busy)payload.forwardedProps=Object.assign(payload.forwardedProps||{},{whenBusy:"steer"});
-  var out=livePanel();
-  /* A message that joins the running turn goes above the answer it steers: the
-     turn keeps drawing under the message just sent, not above it. */
-  if(busy)column.appendChild(out.el);
-  setStatus(out,"Working\\u2026");
-  busyNow(true);
-  send(payload,out).catch(function(err){
-    liveOut=null;busyNow(false);
-    out.failed=true;
-    line(out,"answer err","\\u26a0 "+(err&&err.message?err.message:String(err)));
-    settle(out);
-    loadThreads();
-    input.focus();
-  });
+  /* While a turn runs the message interrupts it: messenger style, where what
+     was just typed is the thing to answer now. */
+  if(busy){interrupt(payload);return}
+  attempt(payload,true);
 }
 
 /* Auto-growing composer: Enter sends, Shift+Enter breaks the line, and an
@@ -1583,7 +1694,7 @@ function grow(){
   var height=input.scrollHeight;
   input.style.height=Math.min(height,200)+"px";
 }
-input.addEventListener("input",grow);
+input.addEventListener("input",function(){grow();updateButton()});
 input.addEventListener("keydown",function(e){
   if(e.key!=="Enter"||e.shiftKey)return;
   if(e.isComposing||e.keyCode===229)return;
@@ -1591,7 +1702,11 @@ input.addEventListener("keydown",function(e){
   submit();
 });
 form.addEventListener("submit",function(e){e.preventDefault();submit()});
-sendButton.addEventListener("click",submit);
+sendButton.addEventListener("click",function(){
+  /* An empty box while a turn runs means the button is Stop. */
+  if(busy&&input.value.trim()===""){stopTurn();return}
+  submit();
+});
 
 /* ── Sidebar ─────────────────────────────────────────────────────────── */
 function toggleSidebar(){
