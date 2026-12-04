@@ -1627,9 +1627,6 @@ function stopRun(id){
     return res.json();
   });
 }
-/* Stop: the turn ends where it is and keeps the text it wrote. Its
-   RUN_FINISHED arrives on the subscription, which clears the panel and gives
-   the composer its Send button back. */
 /* How long a stopped turn's RUN_FINISHED still has to arrive before the page
    ends the panel itself. */
 var STOP_GRACE=1000;
@@ -1649,6 +1646,10 @@ function endStopped(panel,id){
     if(current){liveOut=null;busyNow(false);loadThreads()}
   },STOP_GRACE);
 }
+/* Stop: the turn ends where it is and keeps the text it wrote. Its
+   RUN_FINISHED arrives on the subscription, which clears the panel and gives
+   the composer its Send button back; a stop the agent answers without one is
+   ended here by endStopped. */
 function stopTurn(){
   if(aborting||!busy)return;
   aborting=true;
