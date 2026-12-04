@@ -11,7 +11,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { type ProviderId } from "../agent/models.ts";
+import { type ProviderId } from "../agent/provider-ids.ts";
 
 /** One flag's value: what it was given, or `true` when it was given alone. */
 export type Flag = string | boolean;

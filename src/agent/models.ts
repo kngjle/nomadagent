@@ -14,9 +14,11 @@
  * The rest follow newest first, with a preview or an old dated snapshot below
  * the stable models of its family.
  *
- * Nothing here imports a provider factory: the CLI carries this list too, and
- * the factories (and their HTTP clients) belong to the runtime.
+ * Nothing here imports a provider factory: the factories (and their HTTP
+ * clients) belong to the runtime. Only the ids live in `./provider-ids.ts`, so
+ * the CLI — which names providers but never lists a model — carries no catalog.
  */
+import { PROVIDER_IDS, type ProviderId } from "./provider-ids.ts";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { CLOUDFLARE_WORKERS_AI_MODELS } from "@earendil-works/pi-ai/providers/cloudflare-workers-ai.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
@@ -33,16 +35,7 @@ export interface ModelInfo {
 	provider: string;
 }
 
-/** The providers this build can run models on, by the id `/models` names them by. */
-export const PROVIDER_IDS = [
-	"cloudflare-workers-ai",
-	"google",
-	"openai",
-	"anthropic",
-	"openrouter"
-] as const;
-
-export type ProviderId = (typeof PROVIDER_IDS)[number];
+export { PROVIDER_IDS, type ProviderId };
 
 /** One provider: what it is called, where its key comes from, and what it offers. */
 export interface ProviderInfo {
