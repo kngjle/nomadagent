@@ -9,23 +9,39 @@
  * picker, a centered 760px conversation column, and a centered composer. Below
  * 768px the sidebar becomes an overlay drawer and the page keeps the safe-area
  * insets of a notched phone. Light and dark follow the system. Picking a
- * conversation loads its whole transcript from `GET /threads/:id` and continues
- * that conversation on the next run.
+ * conversation follows it from `GET /threads/:id` with `Accept:
+ * text/event-stream`: the stored transcript and state arrive as the stream's
+ * first events — the transcript drawn as the conversation, the state kept for
+ * the next run rather than opening a turn — and every event of a run on that
+ * thread follows as it happens.
  *
  * Answers are rendered as escaped markdown — headings, emphasis, inline and
  * fenced code (with a copy button per block), lists, quotes, tables and
- * http(s) links — so nothing a model writes can inject markup. While a run
- * streams the send button becomes Stop and aborts the stream; Enter sends,
+ * http(s) links — so nothing a model writes can inject markup. Enter sends,
  * Shift+Enter breaks the line, and a composing IME (Korean, Japanese, Chinese)
- * never sends on the Enter that commits its composition.
+ * never sends on the Enter that commits its composition. The composer's button
+ * is the messenger's: while a turn runs and the box is empty it is Stop, which
+ * ends the turn on the agent (`POST /threads/:id/abort`) and keeps the part of
+ * the answer already written; with text in the box it is Send again, and
+ * sending stops the running turn and starts this message as a turn of its own,
+ * so its answer is drawn under the message just sent instead of being appended
+ * to the old turn. A turn runs on the agent whether or not this page is
+ * watching it, so a stop is a real stop, not a dropped connection.
  *
- * It speaks the same AG-UI 1.0 `POST /run` the API does, and reads the whole
- * event set: a run's `data:` lines are parsed off the response stream and each
- * family is applied as it arrives — the thinking process into a collapsible
- * `Thinking` block, the answer into the transcript, tool calls and results into
- * their own blocks, and state snapshots and deltas, activity, subagent and
- * custom events without breaking the stream. Kept to plain HTML/CSS/JS so the
- * page stays small and the worker bundle barely moves.
+ * A run is `POST /run` with `Accept: application/json`, answered `202` once the
+ * prompt is admitted; its events come back on the conversation's subscription
+ * instead of on the request. When that stream drops — the phone went to
+ * background, the network changed — the page waits quietly and reopens it,
+ * immediately with a short backoff and at once when the tab is visible again;
+ * the reopened stream repeats the transcript and replays the turn in flight,
+ * so the answer continues where it stopped rather than restarting.
+ *
+ * It reads the whole AG-UI 1.0 event set: each family is applied as it arrives —
+ * the thinking process into a collapsible `Thinking` block, the answer into the
+ * transcript, tool calls and results into their own blocks, and state
+ * snapshots and deltas, activity, subagent and custom events without breaking
+ * the stream. Kept to plain HTML/CSS/JS so the page stays small and the worker
+ * bundle barely moves.
  *
  * The `Extensions` drawer holds both kinds of extension as one list of cards:
  * package extensions bundled at deploy time (`ownagent create --ext`), switched
@@ -448,11 +464,20 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extAddHeaderButton=document.getElementById("ext-add-header"),
     extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
     extMessage=document.getElementById("ext-msg");
-var threadId=uuid(),threads=[],busy=false,pending=null,state={},controller=null,stick=true;
+var threadId=uuid(),threads=[],busy=false,pending=null,state={},stick=true;
+/* The open thread's live side: the subscription following it, the panel the
+   running turn draws into, the retry that reopens the stream after a drop, and
+   the messages this page sent that the transcript it was given does not hold
+   yet. */
+var streamCtrl=null,liveOut=null,retryTimer=0,retryDelay=800,netNote=null,unsynced=[];
+/* The composer's one button: the state it was last drawn in, whether a stop
+   request is on its way, and the panel a stop was asked for (its turn ends
+   under Stopped rather than as an answer that never came). */
+var buttonState="",aborting=false,stoppedPanel=null;
 var TICK=String.fromCharCode(96);
 var wide=window.matchMedia("(min-width: 768px)");
 var ARROW='<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M12 5l-6 6M12 5l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-var SQUARE='<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>';
+var STOP='<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3.5" fill="currentColor"/></svg>';
 
 /* The token lives in localStorage under "own_token" and rides on /threads and
    /run only; the page, the health check and the preflight need none. */
@@ -826,6 +851,14 @@ function patch(doc,ops){
   });
   return root;
 }
+/* The thread's state belongs to the page, not to a turn: a snapshot replaces
+   it and a delta patches it, and neither draws anything. It is merged without
+   opening a panel, so the STATE_SNAPSHOT that opens a stored conversation
+   leaves that conversation idle instead of handing the composer a Stop. */
+function mergeState(ev){
+  if(ev.type==="STATE_SNAPSHOT")state=ev.snapshot===undefined?{}:ev.snapshot;
+  else state=patch(state,ev.delta);
+}
 
 function tokens(usage){
   if(!usage)return "";
@@ -904,10 +937,8 @@ function event(ev,out){
     result.result.hidden=!result.result.textContent;
     result.summary.textContent="Tool \\u00b7 "+result.name+" \\u00b7 result";
     bottom();
-  }else if(type==="STATE_SNAPSHOT"){
-    state=ev.snapshot===undefined?{}:ev.snapshot;
-  }else if(type==="STATE_DELTA"){
-    state=patch(state,ev.delta);
+  }else if(type==="STATE_SNAPSHOT"||type==="STATE_DELTA"){
+    mergeState(ev);
   }else if(type==="ACTIVITY_SNAPSHOT"){
     activityBlock(out,ev.messageId,ev.activityType,ev.content,ev.replace);
   }else if(type==="ACTIVITY_DELTA"){
@@ -978,13 +1009,19 @@ lockButton.addEventListener("click",function(){
 });
 
 /* ── Conversations ───────────────────────────────────────────────────── */
-function reset(){
+/* Wipe the conversation column, keeping the welcome block for a page with
+   nothing to show yet. Everything that belongs to the conversation on screen
+   goes with it: the live panel, the messages not yet in the transcript, the
+   state the next run merges into. */
+function clearColumn(){
   Array.prototype.slice.call(column.children).forEach(function(node){
     if(node!==welcome)column.removeChild(node);
   });
   welcome.hidden=false;
-  state={};threadId=uuid();stick=true;
-  renderThreads();
+  state={};liveOut=null;unsynced=[];netNote=null;stick=true;stoppedPanel=null;
+}
+function reset(){
+  clearColumn();threadId=uuid();busyNow(false);renderThreads();
 }
 function renderThreads(){
   threadList.textContent="";
@@ -1028,48 +1065,25 @@ function loadThreads(){
     });
   }).catch(function(){});
 }
-/* Pick an existing conversation: its whole transcript comes from
-   GET /threads/:id, the thread id /threads listed becomes this page's
-   threadId so the next run continues it, and the state it carries is the one
-   the next run merges into. A reply for a thread the page has left (another
-   was picked, or New chat) is dropped, so a slow fetch cannot draw into the
-   wrong conversation. The sidebar names a conversation by its first prompt,
-   and one from before titles were saved has none to show. */
-function loadHistory(id){
-  return fetch("/threads/"+encodeURIComponent(id),{headers:headers()}).then(function(r){
-    if(r.status===401){
-      store.clear();
-      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return loadHistory(id)});
-    }
-    if(r.status===404)throw new Error("not found");
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    return r.json();
-  });
-}
+/* Pick an existing conversation: the live subscription carries its stored
+   transcript and its state, and from then on every event of a run on it — so
+   opening a conversation is one request, not a load and a separate follow. */
 function open(id){
-  if(busy)stop();
-  reset();
+  closeStream();
+  clearColumn();
   welcome.hidden=true;
   threadId=id;
+  /* The conversation just opened has its own state: a turn still running on
+     the one left behind is that thread's, and its Stop button is not this
+     one's. A run in this thread replays its RUN_STARTED below and sets it. */
+  busyNow(false);
   renderThreads();
   if(!wide.matches)document.body.classList.remove("sb-open");
-  var note=columnNote("Loading conversation\\u2026");
-  loadHistory(id).then(function(data){
-    if(threadId!==id)return;
-    if(note.parentNode)note.parentNode.removeChild(note);
-    var list=(data&&data.messages)||[];
-    state=data&&data.state&&typeof data.state==="object"?data.state:{};
-    if(showConversation(list)===0)columnNote("This conversation has no messages yet.");
-    bottom(true);
-  }).catch(function(err){
-    if(threadId!==id)return;
-    if(note.parentNode)note.parentNode.removeChild(note);
-    columnNote("Could not load this conversation"+(err&&err.message?" ("+err.message+")":"")+".");
-  });
+  connect(id);
   input.focus();
 }
 function showWelcome(){
-  if(busy)stop();
+  closeStream();
   reset();
   if(!wide.matches)document.body.classList.remove("sb-open");
   input.focus();
@@ -1394,96 +1408,331 @@ extForm.addEventListener("submit",function(e){
   }).catch(function(err){extMsg(err.message,true)});
 });
 
+/* ── The live subscription ───────────────────────────────────────────── */
+/* The open conversation is followed, not just loaded. One
+   GET /threads/:id with Accept: text/event-stream answers with the stored
+   transcript and state (MESSAGES_SNAPSHOT, STATE_SNAPSHOT) and then every
+   event of a run on that thread as it happens — a run started from this page
+   and a run started anywhere else. POST /run answered with 202 therefore
+   has nothing to stream: the turn runs on the agent and its events arrive
+   here, which is also what lets a turn outlive the tab that started it. */
+function closeStream(){
+  if(retryTimer){clearTimeout(retryTimer);retryTimer=0}
+  var ctrl=streamCtrl;streamCtrl=null;
+  if(ctrl){try{ctrl.abort()}catch(e){}}
+}
+/* One SSE response's data: lines, in order, to onEvent. */
+function sse(res,onEvent){
+  var reader=res.body.getReader(),decoder=new TextDecoder(),buffer="";
+  return (function pump(){
+    return reader.read().then(function(chunk){
+      if(chunk.done)return;
+      buffer+=decoder.decode(chunk.value,{stream:true});
+      var cut;
+      while((cut=buffer.indexOf("\\n\\n"))>=0){
+        var frame=buffer.slice(0,cut);buffer=buffer.slice(cut+2);
+        frame.split("\\n").forEach(function(row){
+          if(row.indexOf("data:")!==0)return;
+          var ev;
+          try{ev=JSON.parse(row.slice(5))}catch(_){return}
+          onEvent(ev);
+        });
+      }
+      return pump();
+    });
+  })();
+}
+/* Follow one thread id until the page moves on or the stream ends. */
+function connect(id){
+  closeStream();
+  var ctrl=new AbortController();streamCtrl=ctrl;
+  retryDelay=800;
+  var note=columnNote("Loading conversation\\u2026");
+  fetch("/threads/"+encodeURIComponent(id),{headers:headers({accept:"text/event-stream"}),signal:ctrl.signal})
+    .then(function(res){
+      if(res.status===401){
+        store.clear();
+        return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){
+          if(streamCtrl===ctrl)connect(id);
+        });
+      }
+      if(!res.ok)throw new Error("HTTP "+res.status);
+      if(!res.body||!res.body.getReader)throw new Error("no stream");
+      return sse(res,function(ev){
+        if(note.parentNode)note.parentNode.removeChild(note);
+        live(ev,id);
+      });
+    })
+    .then(function(){
+      /* The stream ended while nobody closed it: the phone went to sleep, the
+         network changed, a proxy let it go. Nothing was lost — the turn kept
+         running on the agent and its events are still there to replay — so
+         reopen it rather than leave the page with a dead conversation. */
+      if(streamCtrl===ctrl){streamCtrl=null;reconnect(id)}
+    })
+    .catch(function(err){
+      if(streamCtrl!==ctrl)return;
+      streamCtrl=null;
+      if(err&&err.name==="AbortError")return;
+      reconnect(id);
+    });
+}
+/* Reopen the stream while the page can: at once with a short backoff, and as
+   soon as the tab is visible again — a phone in the background suspends the
+   connection, and retrying before anyone is looking only burns power. */
+function reconnect(id){
+  if(threadId!==id||retryTimer)return;
+  if(!netNote||!netNote.parentNode)netNote=columnNote("\\u26a0 Connection lost \\u2014 reconnecting\\u2026");
+  if(document.visibilityState&&document.visibilityState!=="visible")return;
+  retryTimer=setTimeout(function(){
+    retryTimer=0;
+    if(threadId===id)connect(id);
+  },retryDelay);
+  retryDelay=Math.min(retryDelay*2,8000);
+}
+function visibleAgain(){
+  if(document.visibilityState&&document.visibilityState!=="visible")return;
+  if(streamCtrl)return;
+  if(retryTimer){clearTimeout(retryTimer);retryTimer=0}
+  connect(threadId);
+}
+if(document.addEventListener)document.addEventListener("visibilitychange",visibleAgain);
+window.addEventListener("online",visibleAgain);
+
+/* One event of the thread's live stream: the snapshot starts the conversation
+   from what the thread holds, and every later event fills the panel of the
+   turn it belongs to. */
+function live(ev,id){
+  if(threadId!==id)return;
+  if(ev&&ev.type==="MESSAGES_SNAPSHOT"){
+    clearColumn();
+    var list=ev.messages||[];
+    showConversation(list);
+    /* A message this page sent may not have reached the transcript the
+       snapshot was read from yet: leave it on screen until it does. */
+    var seen=list.filter(function(m){return m.role==="user"}).map(function(m){return String(m.content)});
+    unsynced=unsynced.filter(function(text){
+      var at=seen.lastIndexOf(text);
+      if(at>=0){seen.splice(at,1);return false}
+      userTurn(text);return true;
+    });
+    welcome.hidden=column.children.length>1;
+    /* The snapshot is the conversation as stored, not a turn being received:
+       whatever the page was drawing belongs to the conversation left behind.
+       A turn still running on this thread replays its RUN_STARTED right after
+       the snapshot, and that is what turns the Stop button back on. */
+    busyNow(false);
+    return;
+  }
+  /* The stored state rides along with the transcript and arrives as
+     STATE_SNAPSHOT, with later changes as STATE_DELTA. Neither is a turn's
+     event, so neither opens a panel: an idle conversation opened from the
+     sidebar keeps its messages and its Send button, not an empty turn and a
+     Stop that has nothing to stop. */
+  if(ev&&(ev.type==="STATE_SNAPSHOT"||ev.type==="STATE_DELTA")){
+    mergeState(ev);
+    return;
+  }
+  /* A turn this page already ended (a stop the agent answered without a
+     RUN_FINISHED, and then that event arriving late): there is no panel to
+     finish and nothing running, so it draws nothing. */
+  if(ev&&ev.type==="RUN_FINISHED"&&!liveOut&&!busy)return;
+  var out=livePanel();
+  event(ev,out);
+  if(ev&&ev.type==="RUN_STARTED")busyNow(true);
+  else if(ev&&(ev.type==="RUN_FINISHED"||ev.type==="RUN_ERROR")){
+    /* A turn the page stopped ends here: it keeps whatever text it wrote, and
+       with none it says Stopped rather than reporting an answer that never
+       came. The messages this page sent stay in unsynced until a snapshot
+       holds them: the next run's own message may have been sent after this one
+       ended and is not in the transcript yet. */
+    var stopped=out===stoppedPanel;
+    if(stopped)stoppedPanel=null;
+    if(!out.text&&!out.failed)line(out,"note",stopped?"Stopped":"(no answer)");
+    settle(out);liveOut=null;busyNow(false);loadThreads();
+  }
+}
+/* The panel one turn draws into, made when its first event arrives. */
+function livePanel(){
+  if(!liveOut){liveOut=panel();busyNow(true)}
+  return liveOut;
+}
+
 /* ── One run ─────────────────────────────────────────────────────────── */
 /* AG-UI has no model field, so the picker rides in forwardedProps: the server
    switches this thread's conversation to it before the turn, keeping the context.
 
    Only the message just submitted rides along: the conversation itself lives
    in the agent's pi-durable storage, so the page never sends the transcript
-   back. The thread this run belongs to is fixed when it starts: a run that is
-   still streaming while another conversation is picked keeps writing into its
-   own turn, not into the one now on screen. */
-function run(out,message){
-  var thread=threadId;
-  var payload={threadId:thread,runId:uuid(),messages:[message],state:state};
-  if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
-  controller=new AbortController();
+   back. The answer is the 202 the run was accepted with; the turn's events
+   come back on the subscription the page already holds. */
+function send(payload,out){
+  if(!streamCtrl)connect(threadId);
   return fetch("/run",{
     method:"POST",
-    headers:headers({"content-type":"application/json","accept":"text/event-stream"}),
-    body:JSON.stringify(payload),
-    signal:controller.signal
+    headers:headers({"content-type":"application/json","accept":"application/json"}),
+    body:JSON.stringify(payload)
   }).then(function(res){
     if(res.status===401){
       store.clear();
-      resetPanel(out);
-      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return run(out,message)});
+      if(out)resetPanel(out);
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return send(payload,out)});
     }
     if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
       throw new Error(body.error||("HTTP "+res.status));
     });
-    var reader=res.body.getReader(),decoder=new TextDecoder(),buffer="";
-    return (function pump(){
-      return reader.read().then(function(chunk){
-        if(chunk.done)return;
-        buffer+=decoder.decode(chunk.value,{stream:true});
-        var cut;
-        while((cut=buffer.indexOf("\\n\\n"))>=0){
-          var frame=buffer.slice(0,cut);buffer=buffer.slice(cut+2);
-          frame.split("\\n").forEach(function(row){
-            if(row.indexOf("data:")!==0)return;
-            var ev;
-            try{ev=JSON.parse(row.slice(5))}catch(_){return}
-            event(ev,out);
-          });
-        }
-        return pump();
-      });
-    })();
+    return res.json();
   });
 }
 
-function busyNow(on){
-  busy=on;
-  sendButton.innerHTML=on?SQUARE:ARROW;
-  sendButton.setAttribute("aria-label",on?"Stop":"Send");
-  sendButton.title=on?"Stop":"Send";
-  sendButton.classList.toggle("stop",on);
+/* ── Send and stop ───────────────────────────────────────────────────── */
+/* One button, as a messenger has: while a turn runs and the box is empty it
+   is Stop, and with text in the box it is Send again. Sending while a turn
+   runs stops that turn first and starts this message as a turn of its own
+   (POST /threads/:id/abort, then POST /run), so its answer is drawn below
+   the message just sent rather than appended to the old turn's panel. */
+function updateButton(){
+  var mode=busy&&input.value.trim()===""?"stop":"send";
+  var state=mode+(busy?"+busy":"");
+  if(state===buttonState)return;
+  buttonState=state;
+  if(mode==="stop"){
+    sendButton.innerHTML=STOP;
+    sendButton.setAttribute("aria-label","Stop");
+    sendButton.title="Stop the running turn";
+  }else{
+    sendButton.innerHTML=ARROW;
+    sendButton.setAttribute("aria-label","Send");
+    sendButton.title=busy?"Send \\u2014 stops the running turn and starts this message":"Send";
+  }
 }
-function submit(){
-  if(busy)return;
-  var text=input.value.trim();
-  if(!text)return;
-  input.value="";
-  grow();
-  stick=true;
-  userTurn(text);
-  var out=panel();
-  setStatus(out,"Working\\u2026");
-  busyNow(true);
-  run(out,{id:uuid(),role:"user",content:text}).then(function(){
-    settle(out);
-    if(!out.text&&!out.failed)line(out,"note","(no answer)");
-  }).catch(function(err){
-    if(err&&err.name==="AbortError"){
-      settle(out);
-      line(out,"note","Stopped");
-    }else{
-      out.failed=true;
-      line(out,"answer err","\\u26a0 "+(err&&err.message?err.message:String(err)));
-      settle(out);
+function busyNow(on){busy=on;updateButton()}
+
+/* POST /threads/:id/abort: stop the turn id runs, and resolve once the
+   agent's conversation is idle again. A thread with no conversation there has
+   nothing to stop, so a 404 is not an error here. */
+function stopRun(id){
+  return fetch("/threads/"+encodeURIComponent(id)+"/abort",{
+    method:"POST",
+    headers:headers({accept:"application/json"})
+  }).then(function(res){
+    if(res.status===401){
+      store.clear();
+      return askToken("This agent needs a token. Enter AUTH_TOKEN.").then(function(){return stopRun(id)});
     }
-  }).then(function(){
-    controller=null;
-    busyNow(false);
+    if(res.status===404)return undefined;
+    if(!res.ok)return res.json().catch(function(){return {}}).then(function(body){
+      throw new Error(body&&body.error?body.error:"HTTP "+res.status);
+    });
+    return res.json();
+  });
+}
+/* How long a stopped turn's RUN_FINISHED still has to arrive before the page
+   ends the panel itself. */
+var STOP_GRACE=1000;
+/* End a panel whose stop the agent answered with an idle conversation, so no
+   RUN_FINISHED is on its way: the turn it no longer has, a stop that raced the
+   turn's own end, an event that was lost. The panel keeps the answer it wrote
+   and says Stopped when it wrote none, and the composer gets its Send back —
+   unless the page moved on (another conversation, another turn) meanwhile, or
+   RUN_FINISHED ended the panel first. */
+function endStopped(panel,id){
+  setTimeout(function(){
+    if(threadId!==id||stoppedPanel!==panel)return;
+    var current=liveOut===panel;
+    stoppedPanel=null;
+    if(!panel.text&&!panel.failed)line(panel,"note","Stopped");
+    settle(panel);
+    if(current){liveOut=null;busyNow(false);loadThreads()}
+  },STOP_GRACE);
+}
+/* Stop: the turn ends where it is and keeps the text it wrote. Its
+   RUN_FINISHED arrives on the subscription, which clears the panel and gives
+   the composer its Send button back; a stop the agent answers without one is
+   ended here by endStopped. */
+function stopTurn(){
+  if(aborting||!busy)return;
+  aborting=true;
+  var panel=liveOut;
+  if(panel){stoppedPanel=panel;setStatus(panel,"Stopping\\u2026")}
+  var id=threadId;
+  stopRun(id).then(function(){
+    aborting=false;
+    if(panel)endStopped(panel,id);
+  },function(err){
+    /* The turn could not be stopped: it is still running, so its panel keeps
+       drawing and the composer keeps its Stop. The failed stop is shown in it. */
+    aborting=false;stoppedPanel=null;
+    if(threadId!==id||!liveOut)return;
+    setStatus(liveOut,"Working\\u2026");
+    line(liveOut,"note err","\\u26a0 Could not stop the turn: "+(err&&err.message?err.message:String(err)));
+  });
+}
+/* A message sent while a turn runs: stop it, then send this one. Waiting for
+   the abort's answer is what orders them — the agent's conversation is idle
+   when it replies, so the run sent after it starts a turn of its own instead
+   of queueing behind the old one. The new turn opens its panel on its own
+   RUN_STARTED: until then the stopped turn may still be writing into its
+   panel, and its RUN_FINISHED comes before the new turn's RUN_STARTED. */
+function interrupt(payload){
+  /* A stop is already on its way: send this message behind it (pi queues it)
+     rather than asking for a second stop that could hit the new turn. */
+  if(aborting){attempt(payload,false);return}
+  var id=threadId;
+  aborting=true;
+  if(liveOut){stoppedPanel=liveOut;setStatus(liveOut,"Stopping the running turn\\u2026")}
+  var after=function(){
+    aborting=false;
+    attempt(payload,threadId===id);
+  };
+  stopRun(id).then(after,function(err){
+    /* The turn could not be stopped (the network, a refused route). The message
+       still goes: pi queues it behind the turn that kept running, and its own
+       RUN_STARTED opens the panel once that turn ends. */
+    if(threadId===id)columnNote("\\u26a0 Could not stop the running turn \\u2014 sending anyway");
+    attempt(payload,false);
+    aborting=false;
+  });
+}
+/* One run: panelNow opens its panel here and now — a message sent while
+   nothing runs. A message that interrupted a turn leaves the panel to its own
+   RUN_STARTED (see interrupt), because the stopped turn may still write. */
+function attempt(payload,panelNow){
+  var out=null;
+  if(panelNow){
+    out=livePanel();
+    setStatus(out,"Working\\u2026");
+    busyNow(true);
+  }
+  send(payload,out).catch(function(err){
+    var text="\\u26a0 "+(err&&err.message?err.message:String(err));
+    if(out){
+      liveOut=null;busyNow(false);
+      out.failed=true;
+      line(out,"answer err",text);
+      settle(out);
+    }else{
+      columnNote(text);
+    }
     loadThreads();
     input.focus();
   });
 }
-function stop(){
-  if(controller){
-    try{controller.abort()}catch(e){}
-  }
+function submit(){
+  var text=input.value.trim();
+  if(!text)return;
+  input.value="";
+  grow();
+  updateButton();
+  stick=true;
+  userTurn(text);
+  unsynced.push(text);
+  var payload={threadId:threadId,runId:uuid(),messages:[{id:uuid(),role:"user",content:text}],state:state};
+  if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
+  /* While a turn runs the message interrupts it: messenger style, where what
+     was just typed is the thing to answer now. */
+  if(busy){interrupt(payload);return}
+  attempt(payload,true);
 }
 
 /* Auto-growing composer: Enter sends, Shift+Enter breaks the line, and an
@@ -1493,7 +1742,7 @@ function grow(){
   var height=input.scrollHeight;
   input.style.height=Math.min(height,200)+"px";
 }
-input.addEventListener("input",grow);
+input.addEventListener("input",function(){grow();updateButton()});
 input.addEventListener("keydown",function(e){
   if(e.key!=="Enter"||e.shiftKey)return;
   if(e.isComposing||e.keyCode===229)return;
@@ -1501,7 +1750,11 @@ input.addEventListener("keydown",function(e){
   submit();
 });
 form.addEventListener("submit",function(e){e.preventDefault();submit()});
-sendButton.addEventListener("click",function(){if(busy)stop();else submit()});
+sendButton.addEventListener("click",function(){
+  /* An empty box while a turn runs means the button is Stop. */
+  if(busy&&input.value.trim()===""){stopTurn();return}
+  submit();
+});
 
 /* ── Sidebar ─────────────────────────────────────────────────────────── */
 function toggleSidebar(){

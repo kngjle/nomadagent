@@ -251,7 +251,7 @@ const fetchStub = async (path, options = {}) => {
 
 const context = vm.createContext({
 	document,
-	window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+	window: { matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {} },
 	localStorage,
 	fetch: fetchStub,
 	confirm: (message) => {

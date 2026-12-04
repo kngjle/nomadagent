@@ -337,6 +337,84 @@ try {
 		runThreads.threads.some((thread) => thread.title === "안녕"),
 		JSON.stringify(runThreads)
 	);
+	// ── 비동기 실행(202)과 구독: 실제 번들에서 ─────────────────────────────
+	// `POST /run` 을 `Accept: application/json` 으로 보내면 202 가 먼저 오고,
+	// 턴의 이벤트는 `GET /threads/:id` 의 스트림으로 온다. 가짜 열쇠라 모델
+	// 호출은 실패하므로 RUN_ERROR 로 끝날 때까지 본다 — 202 를 보낸 뒤에도
+	// 턴이 끝까지 돌아 결과(여기서는 오류)를 스트림과 대화에 남긴다는 뜻이다.
+	let asyncStream = "";
+	const asyncAbort = new AbortController();
+	try {
+		const subscription = await fetch(`${d.url}/threads/async-run`, {
+			headers: { ...auth, Accept: "text/event-stream" },
+			signal: asyncAbort.signal
+		});
+		const accepted = await fetch(`${d.url}/run`, {
+			method: "POST",
+			headers: { ...auth, "Content-Type": "application/json", Accept: "application/json" },
+			body: JSON.stringify({
+				threadId: "async-run",
+				runId: "async-run-1",
+				messages: [{ id: "async-run-1", role: "user", content: "안녕" }]
+			})
+		});
+		const acceptedBody = await accepted.json();
+		check(
+			"비동기 /run 은 즉시 202 로 실행을 받는다",
+			accepted.status === 202 && acceptedBody.threadId === "async-run" && typeof acceptedBody.operationId === "string",
+			`${accepted.status} ${JSON.stringify(acceptedBody)}`
+		);
+		check(
+			"202 는 따라갈 스트림을 Location 으로 준다",
+			accepted.headers.get("location") === "/threads/async-run" && accepted.headers.get("vary") === "Accept",
+			`${accepted.headers.get("location")} / ${accepted.headers.get("vary")}`
+		);
+		const reader = subscription.body.getReader();
+		const decoder = new TextDecoder();
+		const deadline = Date.now() + 30000;
+		for (;;) {
+			if (Date.now() > deadline) break;
+			const { done, value } = await reader.read();
+			if (done) break;
+			asyncStream += decoder.decode(value, { stream: true });
+			if (asyncStream.includes("RUN_ERROR") || asyncStream.includes("RUN_FINISHED")) break;
+		}
+		await reader.cancel().catch(() => undefined);
+	} catch (error) {
+		asyncStream += `\n(err ${error instanceof Error ? error.name : String(error)})`;
+	} finally {
+		asyncAbort.abort();
+	}
+	check(
+		"구독은 저장된 스냅샷으로 시작한다",
+		asyncStream.includes("MESSAGES_SNAPSHOT") && asyncStream.includes("STATE_SNAPSHOT"),
+		asyncStream.slice(0, 300)
+	);
+	check(
+		"202 뒤에도 턴이 끝까지 돌아 결과를 낸다",
+		asyncStream.includes("RUN_STARTED") && (asyncStream.includes("RUN_ERROR") || asyncStream.includes("RUN_FINISHED")),
+		asyncStream.slice(0, 600)
+	);
+	const asyncThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
+	check(
+		"비동기 실행의 threadId 도 /threads 에 남는다",
+		asyncThreads.threads.some((info) => info.id === "async-run"),
+		JSON.stringify(asyncThreads)
+	);
+	// ── 중단(abort): 실제 pi-durable 위에서 ─────────────────────────────
+	// 그 턴은 가짜 열쇠라 이미 끝났다(대화가 idle). 그대로 `Conversation.abort()` 를
+	// 부르는 것이 오류 없이 끝나는지, 그리고 없는 스레드가 404 인지 본다.
+	const idleAbort = await fetch(`${d.url}/threads/async-run/abort`, { method: "POST", headers: auth });
+	const idleBody = await idleAbort.json();
+	check(
+		"idle 대화의 abort 도 오류 없이 { aborted: true }",
+		idleAbort.status === 200 && idleBody.aborted === true,
+		`${idleAbort.status} ${JSON.stringify(idleBody)}`
+	);
+	const missingAbort = await fetch(`${d.url}/threads/no-such-thread/abort`, { method: "POST", headers: auth });
+	check("없는 스레드의 abort 는 404", missingAbort.status === 404, String(missingAbort.status));
+	const abortWithoutToken = await fetch(`${d.url}/threads/async-run/abort`, { method: "POST" });
+	check("abort 도 토큰 없이는 401", abortWithoutToken.status === 401, String(abortWithoutToken.status));
 	await d.stop();
 } catch (error) {
 	console.error("예외:", error);
