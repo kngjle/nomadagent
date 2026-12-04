@@ -207,7 +207,8 @@ export class Agent {
 
 	/**
 	 * `ctx.run`: put one message on a thread and wait for the answer, exactly as
-	 * `POST /run` does for a client — same thread mapping, same model choice.
+	 * `POST /run` does for a client — same thread mapping, same model choice, and
+	 * the same first prompt saved as the conversation's title.
 	 */
 	async runForExtension(input: {
 		readonly threadId: string;
@@ -219,20 +220,23 @@ export class Agent {
 		if (threadId === "") throw new Error("run: threadId must be a non-empty string");
 		if (message.trim() === "") throw new Error("run: message must be a non-empty string");
 
-		const conversation = await this.conversationForThread(threadId);
-		const model = await this.useModel(conversation, input.model);
-		const receipt = await conversation.submit(message);
-		const settled = await conversation.wait(receipt.operationId);
+		const turn = await this.beginTurn({
+			threadId,
+			title: message,
+			prompt: message,
+			model: input.model
+		});
+		const settled = await turn.conversation.wait(turn.operationId);
 		if (settled.status === "done") {
-			return { threadId, status: "done", text: settled.text?.trim() ?? "", model };
+			return { threadId, status: "done", text: settled.text?.trim() ?? "", model: turn.model };
 		}
-		const entries = await conversation.messages();
+		const entries = await turn.conversation.messages();
 		return {
 			threadId,
 			status: "unanswered",
 			text: "",
 			reason: settled.reason ?? failureDetail(entries) ?? "run_failed",
-			model
+			model: turn.model
 		};
 	}
 
@@ -389,43 +393,45 @@ export class Agent {
 	): Promise<void> {
 		const stream = new AgUiStream(send);
 		let watch: ConversationWatch | undefined;
-		let conversation: AgentConversation | undefined;
+		let merged: Record<string, unknown> = {};
 		let model = this.options.defaultModel.id;
 		try {
 			await stream.start(input);
 
-			conversation = await this.conversationForThread(input.threadId);
-			model = await this.useModel(conversation, input.model);
+			// The turn's conversation, model and title are settled before the stream
+			// is drawn, and the prompt is admitted after it — the watch has to be
+			// listening before pi runs anything the client is to see.
+			const turn = await this.beginTurn({
+				threadId: input.threadId,
+				title: input.userText,
+				prompt: input.prompt,
+				model: input.model,
+				beforeSubmit: async ({ conversation }) => {
+					const state = await this.options.threads.state(input.threadId);
+					merged = input.state === undefined ? state : { ...state, ...input.state };
+					await stream.snapshot(merged);
 
-			// The conversation's first prompt is its title, saved before the model
-			// runs so the thread list names it while the answer is still coming.
-			// The store keeps the first title, so a later run's prompt cannot
-			// rename the conversation.
-			await this.rememberTitle(input.threadId, input.userText);
+					// The transcript already holds every earlier turn's tool results. Mark
+					// them before the watch is attached, so neither the watch's first
+					// window nor the transcript read at the end reports them again.
+					stream.seedResults(await conversation.messages());
 
-			const state = await this.options.threads.state(input.threadId);
-			const merged = input.state === undefined ? state : { ...state, ...input.state };
-			await stream.snapshot(merged);
+					watch = await conversation.watch();
+					watch.start(async (call) => {
+						if (call.kind !== "value") return;
+						await stream.sync(call.value);
+					});
 
-			// The transcript already holds every earlier turn's tool results. Mark
-			// them before the watch is attached, so neither the watch's first
-			// window nor the transcript read at the end reports them again.
-			stream.seedResults(await conversation.messages());
-
-			watch = await conversation.watch();
-			watch.start(async (call) => {
-				if (call.kind !== "value") return;
-				await stream.sync(call.value);
+					await stream.openGeneration();
+				}
 			});
-
-			await stream.openGeneration();
-			const receipt = await conversation.submit(input.prompt);
+			model = turn.model;
 			// The client hanging up ends only the wait: pi keeps the run going.
-			const settled = await conversation.wait(receipt.operationId, signal);
-			await watch.stop();
+			const settled = await turn.conversation.wait(turn.operationId, signal);
+			await watch?.stop();
 			watch = undefined;
 
-			const entries = await conversation.messages();
+			const entries = await turn.conversation.messages();
 			if (settled.status === "done") {
 				await stream.settle(entries, settled.text ?? "");
 			}
@@ -466,6 +472,39 @@ export class Agent {
 		} finally {
 			await watch?.stop().catch(() => undefined);
 		}
+	}
+
+	/**
+	 * The front every run shares: the conversation its thread id names, the model
+	 * this turn runs on, the turn's prompt saved as the conversation's title, and
+	 * the prompt admitted to pi.
+	 *
+	 * `beforeSubmit` runs once the conversation and its model are settled and
+	 * before the prompt is admitted; `POST /run` attaches its watch and opens the
+	 * generation there, so nothing the client is to see can happen first. The
+	 * title is saved even earlier — the thread list names the conversation while
+	 * the answer is still coming — and the store keeps the first title, so a later
+	 * turn's prompt cannot rename a conversation. `ctx.run` (`runForExtension`)
+	 * goes through the same front, so an extension's conversation is titled too.
+	 */
+	private async beginTurn(input: {
+		readonly threadId: string;
+		/** The user's own words, the first of which becomes the title. */
+		readonly title: string | undefined;
+		/** What pi is given; AG-UI folds its context into this, not into the title. */
+		readonly prompt: string;
+		readonly model?: string;
+		readonly beforeSubmit?: (turn: {
+			readonly conversation: AgentConversation;
+			readonly model: string;
+		}) => Promise<void>;
+	}): Promise<{ conversation: AgentConversation; model: string; operationId: string }> {
+		const conversation = await this.conversationForThread(input.threadId);
+		const model = await this.useModel(conversation, input.model);
+		await this.rememberTitle(input.threadId, input.title);
+		await input.beforeSubmit?.({ conversation, model });
+		const receipt = await conversation.submit(input.prompt);
+		return { conversation, model, operationId: receipt.operationId };
 	}
 
 	/**

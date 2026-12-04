@@ -5,6 +5,7 @@
 //  - 두 번째 질문은 이미 있는 title 을 덮어쓰지 않는다 (저장소가 첫 제목을 지킨다).
 //  - GET /threads 는 제목을 threads 에서 한 번에 읽고, 기록은 읽지 않는다(제목이 없는 옛 대화는 빈 제목).
 //  - Firestore 스레드 표가 제목을 저장하고 한 번에 읽는다.
+//  - ctx.run(확장 실행)도 첫 질문을 제목으로 저장하고, 뒤의 메시지가 덮어쓰지 않는다.
 //  - 채팅 페이지는 title 만 보여 주고, 없는 대화는 New conversation 이다.
 import { Agent } from "../src/agent/core.ts";
 import { GEMINI_MODELS } from "../src/agent/models.ts";
@@ -48,6 +49,8 @@ function world() {
 	const titles = new Map();
 	const entriesCalls = new Map();
 	const titleSaves = [];
+	/** 제목이 언제 저장됐는지 보려고, submit 이 불린 순간의 제목을 적는다. */
+	const titlesAtSubmit = [];
 	let created = 0;
 
 	function open(id) {
@@ -75,6 +78,7 @@ function world() {
 			watch: async () => ({ start: async () => undefined, stop: async () => undefined }),
 			submit: async (text) => {
 				conversation.submitted.push(text);
+				titlesAtSubmit.push({ conversation: id, titles: new Map(titles) });
 				return { operationId: `op-${conversation.submitted.length}` };
 			},
 			wait: async () => ({ status: "done", text: "알겠습니다" })
@@ -135,7 +139,7 @@ function world() {
 		}
 	};
 
-	return { conversations: conversationsApi, threads, conversation, titles, titleSaves, entriesCalls };
+	return { conversations: conversationsApi, threads, conversation, titles, titleSaves, titlesAtSubmit, entriesCalls };
 }
 
 /** One AG-UI run against `agent`, with the events it emits collected. */
@@ -243,6 +247,51 @@ check(
 	"대화 id 로 온 실행의 제목도 목록에 보인다",
 	relisted.get("4")?.title === "옛 대화의 질문",
 	JSON.stringify(relisted.get("4"))
+);
+
+// ── ctx.run (확장 실행) ────────────────────────────────────────────────
+// 확장이 ctx.run 으로 연 대화도 POST /run 과 같은 앞단을 지나 첫 질문이 제목이 된다.
+const ext = world();
+const extAgent = new Agent({
+	conversations: ext.conversations,
+	threads: ext.threads,
+	models: GEMINI_MODELS,
+	switchable,
+	defaultModel: DEFAULT_MODEL,
+	systemPrompt: ""
+});
+
+const hooked = await extAgent.runForExtension({ threadId: "ext-1", message: "슬랙  요약해 줘\n고마워" });
+check("ctx.run 이 스레드의 답을 돌려준다", hooked.status === "done" && hooked.text === "알겠습니다", JSON.stringify(hooked));
+const hookedConversation = ext.conversation("1");
+check("ctx.run 의 첫 질문이 제목이 된다", ext.titles.get("ext-1") === "슬랙 요약해 줘 고마워", JSON.stringify([...ext.titles]));
+check(
+	"ctx.run 은 메시지를 그대로 프롬프트로 보낸다",
+	hookedConversation.submitted[0] === "슬랙  요약해 줘\n고마워",
+	JSON.stringify(hookedConversation.submitted)
+);
+check(
+	"ctx.run 은 제목을 모델이 답하기 전에 저장한다",
+	ext.titlesAtSubmit.at(-1)?.titles.get("ext-1") === "슬랙 요약해 줘 고마워",
+	JSON.stringify(ext.titlesAtSubmit.at(-1))
+);
+
+await extAgent.runForExtension({ threadId: "ext-1", message: "두 번째 메시지" });
+check("ctx.run 의 두 번째 메시지는 제목을 덮어쓰지 않는다", ext.titles.get("ext-1") === "슬랙 요약해 줘 고마워", ext.titles.get("ext-1"));
+check(
+	"ctx.run 의 두 번째 저장도 저장소가 무시한다",
+	ext.titleSaves.filter((save) => save.threadId === "ext-1" && save.title === "두 번째 메시지").length === 1 &&
+		ext.titles.get("ext-1") === "슬랙 요약해 줘 고마워",
+	JSON.stringify(ext.titleSaves)
+);
+
+// POST /run 이 먼저 연 대화에 확장이 이어서 말해도 그 대화의 첫 제목이 남는다.
+await run(extAgent, request("ext-2", "r-ext-1", "웹에서 온 첫 질문"));
+await extAgent.runForExtension({ threadId: "ext-2", message: "확장에서 온 메시지" });
+check(
+	"ctx.run 은 POST /run 이 저장한 제목을 지킨다",
+	ext.titles.get("ext-2") === "웹에서 온 첫 질문",
+	JSON.stringify([...ext.titles])
 );
 
 // ── Firestore 스레드 표 ────────────────────────────────────────────────
