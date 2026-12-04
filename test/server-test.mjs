@@ -2,7 +2,7 @@
 // Node 서버 시험 (`dist/node-server.mjs` 를 띄운다):
 //   node test/server-test.mjs
 //  - SQLite 모드: 한 파일(`data/agent.sqlite`)만 생기고, pi 의 `pi_*` 테이블과 서버
-//    자신의 `agui_*`·`mcp_servers` 테이블이 그 파일에 함께 있다. 복원한 대화가
+//    자신의 `agui_threads`·`mcp_servers` 테이블이 그 파일에 함께 있다. 복원한 대화가
 //  재시작 뒤에도 남는다.
 //  - HTTP 로 옮기기: A 에서 /_export → B 에 /_import → B 의 /threads 에 그 대화가 보인다.
 //  - 메모리 모드(npm run dev): 디스크에 아무것도 남기지 않고, 다시 띄우면 비어 있다.
@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { openSqliteRuntime } from "../src/runtimes/node-server.ts";
 
 let passed = 0;
 const failures = [];
@@ -60,6 +61,8 @@ function snapshot() {
 		submissions: [],
 		documents: [],
 		threads: [],
+		// 대화의 제목: 첫 질문(첫 사용자 기록과 같은 글).
+		titles: [{ conversationId: "2", title: "안녕, 내 에이전트" }],
 		mcp: []
 	};
 }
@@ -163,7 +166,11 @@ try {
 	check("/_import 가 대화를 복원한다", imported.ok && importedBody.conversations === 1, JSON.stringify(importedBody));
 	const threads = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
 	check("복원한 대화가 /threads 에 보인다", threads.threads.length === 1 && threads.threads[0].id === "2", JSON.stringify(threads));
-	check("마지막 답을 읽어 보여 준다", threads.threads[0].lastAnswer === undefined || typeof threads.threads[0].lastAnswer === "string");
+	check(
+		"제목이 있으면 첫 질문을 제목으로 준다",
+		threads.threads[0].title === "안녕, 내 에이전트",
+		JSON.stringify(threads.threads[0])
+	);
 
 	// One conversation read back whole: the request the chat page opens a
 	// saved conversation with, over the real store.
@@ -187,10 +194,11 @@ try {
 	const absent = await fetch(`${a.url}/threads/999`, { headers: auth });
 	check("history: an unknown thread is 404", absent.status === 404, String(absent.status));
 	const afterMiss = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
-	check("history: a miss leaves no session behind", afterMiss.threads.length === 1, JSON.stringify(afterMiss));
+	check("history: a miss leaves no conversation behind", afterMiss.threads.length === 1, JSON.stringify(afterMiss));
 
 	const exported = await (await fetch(`${a.url}/_export`, { headers: auth })).json();
 	check("/_export 가 복원한 기록을 그대로 준다", exported.entries.length === 1 && exported.conversations.length === 1, JSON.stringify(exported.conversations));
+	check("/_export 가 대화 제목을 담는다", exported.titles?.length === 1 && exported.titles[0].title === "안녕, 내 에이전트", JSON.stringify(exported.titles));
 
 	const removedAsk = await fetch(`${a.url}/ask`, { method: "POST", headers: json, body: JSON.stringify({ prompt: "안녕" }) });
 	check("없어진 /ask 는 404", removedAsk.status === 404, String(removedAsk.status));
@@ -205,16 +213,42 @@ try {
 		tables.join(", ")
 	);
 	check(
-		"서버 자신의 표(agui_threads·agui_state·mcp_servers)가 같은 파일에 공존한다",
-		["agui_threads", "agui_state", "mcp_servers"].every((name) => tables.includes(name)),
+		"서버 자신의 표(agui_threads·mcp_servers)가 같은 파일에 공존한다",
+		["agui_threads", "mcp_servers"].every((name) => tables.includes(name)),
+		tables.join(", ")
+	);
+	check(
+		"스레드의 상태·제목은 agui_threads 한 표에 있다",
+		!["agui_state", "agui_titles"].some((name) => tables.includes(name)),
 		tables.join(", ")
 	);
 	check("pi 의 표에 접두사 없는 사본이 없다", !tables.includes("conversations") && !tables.includes("entries"), tables.join(", "));
+
+	// 예전 모양의 파일(이 변경 전 배포)을 열면 링크는 지키고 새 칸을 더한다.
+	const legacyDir = mkdtempSync(join(tmpdir(), "ownagent-legacy-"));
+	const legacy = new DatabaseSync(join(legacyDir, "agent.sqlite"));
+	legacy.exec("CREATE TABLE agui_threads (thread_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL)");
+	legacy.prepare("INSERT INTO agui_threads (thread_id, conversation_id) VALUES (?, ?)").run("thr-old", "3");
+	legacy.close();
+	const legacyRuntime = await openSqliteRuntime(legacyDir);
+	check("예전 파일의 링크는 그대로다", (await legacyRuntime.threads.conversation("thr-old")) === "3");
+	await legacyRuntime.threads.saveState("thr-old", { kept: true });
+	await legacyRuntime.threads.saveTitle("thr-old", "예전 대화");
+	const legacyState = await legacyRuntime.threads.state("thr-old");
+	check(
+		"예전 파일에 상태·제목을 쓴다",
+		JSON.stringify(legacyState) === '{"kept":true}' &&
+			(await legacyRuntime.threads.titles(["thr-old"])).get("thr-old") === "예전 대화",
+		JSON.stringify(legacyState)
+	);
+	await legacyRuntime.close();
+	rmSync(legacyDir, { recursive: true, force: true });
 
 	a = start(dataA, "sqlite");
 	check("다시 띄워도 뜬다", await a.ready());
 	const kept = await (await fetch(`${a.url}/threads`, { headers: auth })).json();
 	check("재시작 뒤에도 대화가 남아 있다 (SQLite)", kept.threads.length === 1, JSON.stringify(kept));
+	check("재시작 뒤에도 제목이 남아 있다 (SQLite)", kept.threads[0].title === "안녕, 내 에이전트", JSON.stringify(kept.threads[0]));
 	const reopened = tablesIn(join(dataA, "data", "agent.sqlite"));
 	check(
 		"재오픈 뒤에도 대화가 pi_conversations 에 있다",
@@ -230,6 +264,7 @@ try {
 	check("대상이 스냅샷을 받는다", moved.ok, String(moved.status));
 	const targetThreads = await (await fetch(`${b.url}/threads`, { headers: auth })).json();
 	check("옮긴 대화가 대상의 /threads 에 보인다", targetThreads.threads.length === 1 && targetThreads.threads[0].id === "2", JSON.stringify(targetThreads));
+	check("옮긴 대화의 제목도 따라간다", targetThreads.threads[0].title === "안녕, 내 에이전트", JSON.stringify(targetThreads.threads[0]));
 	await b.stop();
 	await a.stop();
 
@@ -242,6 +277,7 @@ try {
 	check("메모리 모드도 /_import 를 받는다", memoryImport.ok, String(memoryImport.status));
 	const memoryThreads = await (await fetch(`${c.url}/threads`, { headers: auth })).json();
 	check("메모리 모드 안에서는 대화가 보인다", memoryThreads.threads.length === 1, JSON.stringify(memoryThreads));
+	check("메모리 모드에서도 제목이 보인다", memoryThreads.threads[0].title === "안녕, 내 에이전트", JSON.stringify(memoryThreads.threads[0]));
 	await c.stop();
 	c = start(dataC, "memory");
 	check("메모리 모드를 다시 띄운다", await c.ready());
@@ -288,13 +324,18 @@ try {
 		!runStream.includes("Dynamic require of"),
 		`Dynamic require of ${runStream.match(/Dynamic require of \\?"([^"\\]*)/)?.[1] ?? "?"}`
 	);
-	// /run 은 시작하자마자 threadId 를 대화에 묶어 두므로, 모델 호출이 실패해도
-	// /threads 는 그 대화를 session id 가 아니라 그 threadId 로 보여 준다.
-	const namedThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
+	// 실제 실행 한 번이 대화를 만들고, /run 이 시작하자마자 묶은 threadId 로 그 대화를
+	// 보여 주며 첫 질문을 제목으로 남긴다 (모델은 가짜 열쇠로 실패해도).
+	const runThreads = await (await fetch(`${d.url}/threads`, { headers: auth })).json();
 	check(
 		"POST /run 의 threadId 가 /threads 에 그대로 보인다",
-		namedThreads.threads.some((info) => info.id === "bundle-regression"),
-		JSON.stringify(namedThreads)
+		runThreads.threads.some((info) => info.id === "bundle-regression"),
+		JSON.stringify(runThreads)
+	);
+	check(
+		"첫 실행의 질문이 대화 제목으로 남는다",
+		runThreads.threads.some((thread) => thread.title === "안녕"),
+		JSON.stringify(runThreads)
 	);
 	// ── 비동기 실행(202)과 구독: 실제 번들에서 ─────────────────────────────
 	// `POST /run` 을 `Accept: application/json` 으로 보내면 202 가 먼저 오고,

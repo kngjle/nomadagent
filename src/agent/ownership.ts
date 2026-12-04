@@ -10,10 +10,10 @@
  *
  * The snapshot is pi's own records — conversations, entries, tasks,
  * submissions, documents — plus the agent's own tables beside them (AG-UI
- * threads, remote MCP servers, and which bundled extensions are switched on).
- * Restoring writes them back through `Storage.commit()`, the one write path
- * every backend implements, so the target runtime needs no knowledge of where
- * the state came from.
+ * threads and their titles, remote MCP servers, and which bundled extensions
+ * are switched on). Restoring writes them back through `Storage.commit()`, the
+ * one write path every backend implements, so the target runtime needs no
+ * knowledge of where the state came from.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -47,11 +47,18 @@ export interface SnapshotDocument {
 	readonly value: JsonObject;
 }
 
-/** One AG-UI thread: the session it is linked to and its state document. */
+/** One AG-UI thread: the conversation it is linked to and its state document. */
 export interface SnapshotThread {
 	readonly threadId: string;
-	readonly sessionId: string;
+	readonly conversationId: string;
 	readonly state: JsonObject;
+}
+
+/** One conversation's saved title: the first prompt it was given. */
+export interface SnapshotTitle {
+	/** The numeric conversation id pi keeps the conversation under. */
+	readonly conversationId: string;
+	readonly title: string;
 }
 
 /** What `GET /_export` answers: everything that makes this agent itself. */
@@ -68,6 +75,11 @@ export interface Snapshot {
 	readonly submissions: readonly SubmissionRecord[];
 	readonly documents: readonly SnapshotDocument[];
 	readonly threads: readonly SnapshotThread[];
+	/**
+	 * Each conversation's saved title, the first prompt it was given. A build
+	 * before titles leaves this out, and an import then simply has none.
+	 */
+	readonly titles: readonly SnapshotTitle[];
 	readonly mcp: readonly McpRow[];
 	/** The bundled extensions' switches; left out by a build that carries none. */
 	readonly extensions?: readonly ExtensionRow[];
@@ -100,6 +112,7 @@ export interface ImportResult {
 	submissions: number;
 	documents: number;
 	threads: number;
+	titles: number;
 	mcp: number;
 	/** Bundled extension switches carried over. */
 	extensions: number;
@@ -162,7 +175,8 @@ export async function exportSnapshot(
 		state.storage.scanSubmissions({ order: "ascending" }, SCAN_PAGE, cursor, context)
 	);
 
-	// A document lives in one scope: the session, one conversation, or one task.
+	// A document lives in one scope: the agent-wide "session" scope, one
+	// conversation, or one task.
 	const scopes: DocumentRecord["scope"][] = [{ kind: "session" }];
 	for (const conversation of conversations) {
 		scopes.push({ kind: "conversation", conversationId: conversation.id });
@@ -182,25 +196,45 @@ export async function exportSnapshot(
 		}
 	}
 
-	// The agent's own tables: which session each AG-UI thread continues, and the
+	// The agent's own tables: which conversation each AG-UI thread continues, and the
 	// remote MCP servers it was given. They are not pi records, so they are read
 	// through the stores that keep them.
 	const threadIds = await state.threads.list();
 	const threads: SnapshotThread[] = [];
 	for (const threadId of threadIds) {
-		const sessionId = await state.threads.session(threadId);
-		if (sessionId === undefined) continue;
+		const conversationId = await state.threads.conversation(threadId);
+		if (conversationId === undefined) continue;
 		threads.push({
 			threadId,
-			sessionId,
+			conversationId,
 			state: (await state.threads.state(threadId)) as JsonObject
 		});
 	}
 
 	const mcp = await state.mcp.list();
+
+	// A conversation's title is saved on the thread that names it (its thread id),
+	// or on its own conversation id when no thread names it.
+	const threadByConversation = new Map<string, string>();
+	for (const thread of threads) {
+		if (!threadByConversation.has(thread.conversationId)) threadByConversation.set(thread.conversationId, thread.threadId);
+	}
+	const nameOf = (conversationId: string): string => threadByConversation.get(conversationId) ?? conversationId;
+	const savedTitles = await state.threads.titles(
+		conversations.map((conversation) => nameOf(String(conversation.id)))
+	);
+	const titles: SnapshotTitle[] = [];
+	for (const conversation of conversations) {
+		const conversationId = String(conversation.id);
+		const title = savedTitles.get(nameOf(conversationId));
+		if (title !== undefined) titles.push({ conversationId, title });
+	}
+	titles.sort((left, right) => Number(left.conversationId) - Number(right.conversationId));
+
 	// The package extensions' switches are the same kind of row: read through
 	// the store that keeps them, and left out by a runtime that has none.
 	const extensions = state.extensions === undefined ? undefined : await state.extensions.list();
+
 	return {
 		format: SNAPSHOT_FORMAT,
 		version: SNAPSHOT_VERSION,
@@ -212,6 +246,7 @@ export async function exportSnapshot(
 		submissions,
 		documents,
 		threads,
+		titles,
 		mcp,
 		...(extensions === undefined ? {} : { extensions })
 	};
@@ -277,6 +312,7 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 		submissions: 0,
 		documents: 0,
 		threads: 0,
+		titles: 0,
 		mcp: 0,
 		extensions: 0,
 		skipped: 0
@@ -357,13 +393,33 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 	}
 
 	for (const thread of snapshot.threads) {
-		if ((await state.threads.session(thread.threadId)) !== undefined) {
+		if ((await state.threads.conversation(thread.threadId)) !== undefined) {
 			result.skipped += 1;
 			continue;
 		}
-		await state.threads.link(thread.threadId, thread.sessionId);
+		await state.threads.link(thread.threadId, thread.conversationId);
 		await state.threads.saveState(thread.threadId, thread.state);
 		result.threads += 1;
+	}
+
+	// Titles last: they name conversations the commits above brought in. A title
+	// the target already has is left as it is, like every other record. A title
+	// is saved on the thread that names its conversation, the way a run saves it; a
+	// conversation no thread names is titled under its own id.
+	const titles = snapshot.titles ?? [];
+	const threadOfConversation = new Map<string, string>();
+	for (const thread of snapshot.threads) {
+		if (!threadOfConversation.has(thread.conversationId)) threadOfConversation.set(thread.conversationId, thread.threadId);
+	}
+	const nameOf = (conversationId: string): string => threadOfConversation.get(conversationId) ?? conversationId;
+	const heldTitles = await state.threads.titles(titles.map((entry) => nameOf(entry.conversationId)));
+	for (const entry of titles) {
+		if (heldTitles.has(nameOf(entry.conversationId))) {
+			result.skipped += 1;
+			continue;
+		}
+		await state.threads.saveTitle(nameOf(entry.conversationId), entry.title);
+		result.titles += 1;
 	}
 
 	for (const server of snapshot.mcp) {

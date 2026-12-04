@@ -1,6 +1,6 @@
 /**
  * AG-UI 1.0 for pi-durable: the run input this agent accepts, the events it
- * emits, and `AgUiStream`, which turns pi's live view of a session into them.
+ * emits, and `AgUiStream`, which turns pi's live view of a conversation into them.
  *
  * Both runtimes share this file: the Cloudflare Worker (`src/index.ts`) and
  * the Node server (`src/server.ts`) stream the same events for the same run.
@@ -14,10 +14,10 @@ import { findModel, type ModelInfo } from "./models.ts";
 const PROTOCOL_VERSION = "1.0";
 
 /**
- * A `sessionId` is the id pi gave a session: the number it numbers its
- * conversations with, as a string. Anything else names no session.
+ * A `conversationId` is the id pi gave a conversation: the number it numbers its
+ * conversations with, as a string. Anything else names no conversation.
  */
-export const SESSION_ID = /^[1-9][0-9]*$/;
+export const CONVERSATION_ID = /^[1-9][0-9]*$/;
 
 /** One `context` pair of an AG-UI `RunAgentInput`, as the agent reads it. */
 interface AgUiContext {
@@ -95,6 +95,12 @@ export interface AgentRun {
 	whenBusy?: AgentWhenBusy;
 	/** The prompt the run submits: the last user text, plus `context` and `resume` when given. */
 	prompt: string;
+	/**
+	 * The last user message's own text, before `context` and `resume` are folded
+	 * into `prompt`; `""` for a run that only answers an interrupt. This is what
+	 * a conversation's title is taken from.
+	 */
+	userText: string;
 	/** The model this turn runs on, when the client picked one in `forwardedProps.model`. */
 	model?: string;
 	/** The client's state document, kept per thread and echoed as `STATE_SNAPSHOT`. */
@@ -210,6 +216,7 @@ export function runAgentInput(body: unknown, models: readonly ModelInfo[]): Agen
 		threadId: input.threadId,
 		runId: input.runId,
 		prompt: promptFor(text, context, resume),
+		userText: text,
 		context,
 		resume
 	};
@@ -286,7 +293,7 @@ function toolList(value: unknown): AgUiTool[] {
 /**
  * The text a run submits to pi: the client's context pairs, then the answers
  * to an earlier run's interrupts, then the user's message. pi keeps one
- * transcript per session, so this is how AG-UI's per-run fields reach the
+ * transcript per conversation, so this is how AG-UI's per-run fields reach the
  * model; an empty prompt with `resume` is a continuation of the earlier run.
  */
 function promptFor(text: string, context: readonly AgUiContext[], resume: readonly AgUiResume[]): string {
@@ -382,7 +389,7 @@ export function usageOf(entries: readonly EntryRecord[]): AgUiUsage | undefined 
 
 /**
  * A transcript as AG-UI messages: one per model message, newest window of the
- * session. IDs are stable per entry, so a client can reconcile a snapshot with
+ * conversation. IDs are stable per entry, so a client can reconcile a snapshot with
  * what it already shows.
  */
 export function agUiMessages(entries: readonly EntryRecord[]): AgUiMessage[] {

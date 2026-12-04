@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // 에이전트 코어 시험:
 //   node test/core-test.mjs
-//  - `GET /threads`(Agent.listThreads)가 pi 의 session id 대신 `/run` 이 받은
-//    threadId 를 준다. threadId 가 없는 대화만 session id 로 남는다.
+//  - `GET /threads`(Agent.listThreads)가 pi 의 conversation id 대신 `/run` 이 받은
+//    threadId 를 준다. threadId 가 없는 대화만 conversation id 로 남는다.
 //  - parent 도 같은 규칙으로 이름이 바뀌고, 목록은 최근 10개를 오래된 것부터 준다.
 //  - 웹 UI 는 그 순서를 그대로 뒤집어 최신 대화를 위에 두고, threadId 를 숫자로
 //    정렬하지 않는다(threadId 는 UUID 다). 생성된 페이지의 `renderThreads` 를
@@ -23,39 +23,45 @@ function check(name, condition, detail) {
 	console.log(`  FAIL ${name}${detail === undefined ? "" : ` — ${detail}`}`);
 }
 
-/** A session list as a runtime hands it over: one row per conversation. */
-function fakeSessions(rows) {
+/** A conversation list as a runtime hands it over: one row per conversation. */
+function fakeConversations(rows) {
 	return {
 		create: async () => {
 			throw new Error("listThreads 는 대화를 만들지 않는다");
 		},
 		get(id) {
-			const row = rows.find((item) => item.id === id);
-			return {
-				id,
-				exists: async () => row !== undefined,
-				entries: async () => ({ items: row?.entries ?? [] })
-			};
+			throw new Error(`listThreads 는 기록을 읽지 않는다 (conversation ${id})`);
 		},
 		list: async () => rows.map((row) => ({ id: row.id, parent: row.parent, busy: row.busy ?? false }))
 	};
 }
 
-/** The thread store, from its `threadId -> sessionId` pairs. */
-function fakeThreads(links) {
+/** The thread store, from its `threadId -> conversationId` pairs and the titles each thread saved. */
+function fakeThreads(links, savedTitles = []) {
 	const map = new Map(links);
+	const titled = new Map(savedTitles);
 	return {
-		session: async (threadId) => map.get(threadId),
-		link: async (threadId, sessionId) => void map.set(threadId, sessionId),
+		conversation: async (threadId) => map.get(threadId),
+		link: async (threadId, conversationId) => void map.set(threadId, conversationId),
 		list: async () => [...map.keys()],
 		state: async () => ({}),
-		saveState: async () => {}
+		saveState: async () => {},
+		titles: async (threadIds) => {
+			const found = new Map();
+			for (const threadId of threadIds) {
+				if (titled.has(threadId)) found.set(threadId, titled.get(threadId));
+			}
+			return found;
+		},
+		saveTitle: async (threadId, title) => {
+			if (!titled.has(threadId)) titled.set(threadId, title);
+		}
 	};
 }
 
-function agentWith({ sessions, threads }) {
+function agentWith({ conversations, threads }) {
 	return new Agent({
-		sessions,
+		conversations,
 		threads,
 		models: GEMINI_MODELS,
 		switchable: new Map(),
@@ -64,32 +70,14 @@ function agentWith({ sessions, threads }) {
 	});
 }
 
-/** One assistant entry, the way `lastAnswer` reads an answer. */
-function answer(text) {
-	return {
-		id: 1,
-		conversationId: 1,
-		kind: "assistant",
-		model: [{ role: "assistant", content: [{ type: "text", text }], timestamp: 1 }]
-	};
-}
-
 const A = "6f2b1c4e-9a10-4c2b-9f00-7b3a1e2d4c55";
 const B = "1d8e7f60-2b3c-4a5d-8e9f-0a1b2c3d4e5f";
 const C = "c4a5b6d7-e8f9-4a0b-9c1d-2e3f4a5b6c7d";
 
 // ── threadId 로 이름 붙이기 ─────────────────────────────────────────────
 const agent = agentWith({
-	sessions: fakeSessions([
-		{ id: "1" },
-		{ id: "2", entries: [answer("두 번째 대화의 답")] },
-		{ id: "3", parent: "2" }
-	]),
-	threads: fakeThreads([
-		[A, "1"],
-		[B, "2"],
-		[C, "3"]
-	])
+	conversations: fakeConversations([{ id: "1" }, { id: "2" }, { id: "3", parent: "2" }]),
+	threads: fakeThreads([[A, "1"], [B, "2"], [C, "3"]], [[B, "두 번째 대화의 제목"]])
 });
 const threads = await agent.listThreads();
 check(
@@ -98,27 +86,45 @@ check(
 	JSON.stringify(threads)
 );
 check(
-	"pi 의 session id 는 목록에 나오지 않는다",
+	"pi 의 conversation id 는 목록에 나오지 않는다",
 	!threads.some((info) => /^\d+$/.test(info.id)),
 	threads.map((info) => info.id).join(",")
 );
 check("parent 도 threadId 로 바뀐다", threads[2]?.parent === B, JSON.stringify(threads[2]));
-check("마지막 답은 그대로 온다", threads[1]?.lastAnswer === "두 번째 대화의 답", JSON.stringify(threads[1]));
+check("저장된 제목이 그대로 온다", threads[1]?.title === "두 번째 대화의 제목", JSON.stringify(threads[1]));
+check("제목이 없는 대화는 빈 제목으로 온다", threads[0]?.title === "" && threads[2]?.title === "", JSON.stringify(threads));
+
+// ── 저장된 제목이 있으면 그 대화는 기록을 읽지 않는다 ────────────────────
+const titledAgent = agentWith({
+	conversations: fakeConversations([{ id: "1" }, { id: "2" }]),
+	threads: fakeThreads([[A, "1"], [B, "2"]], [[B, "첫 질문으로 붙인 제목"]])
+});
+const titled = await titledAgent.listThreads();
+check("제목이 있으면 그 제목으로 부른다", titled[1]?.title === "첫 질문으로 붙인 제목", JSON.stringify(titled[1]));
+check("제목이 없는 대화도 빈 제목일 뿐 기록을 읽지 않는다", titled[0]?.title === "", JSON.stringify(titled[0]));
 
 // ── 이름이 없을 때 ──────────────────────────────────────────────────────
-const orphan = agentWith({ sessions: fakeSessions([{ id: "7", entries: [answer("혼자 남은 대화")] }]), threads: fakeThreads([]) });
-const orphaned = await orphan.listThreads();
-check("threadId 가 없으면 session id 로 남는다", orphaned[0]?.id === "7", JSON.stringify(orphaned));
+// 숫자 threadId 는 pi 의 conversation id 다: 링크가 없어도 그 id 의 제목을 찾는다.
+const selfNamed = agentWith({
+	conversations: fakeConversations([{ id: "7" }]),
+	threads: fakeThreads([], [["7", "숫자 id 로 붙인 제목"]])
+});
+const named = await selfNamed.listThreads();
+check("스레드가 없는 대화는 conversation id 로 제목을 찾는다", named[0]?.title === "숫자 id 로 붙인 제목", JSON.stringify(named));
 
-// 숫자 threadId 는 pi 의 session id 다. 다른 세션의 이름으로 돌려주면
-// 그 대화를 열었을 때 엉뚱한 세션이 이어진다.
+const orphan = agentWith({ conversations: fakeConversations([{ id: "7" }]), threads: fakeThreads([]) });
+const orphaned = await orphan.listThreads();
+check("threadId 가 없으면 conversation id 로 남는다", orphaned[0]?.id === "7", JSON.stringify(orphaned));
+
+// 숫자 threadId 는 pi 의 conversation id 다. 다른 대화의 이름으로 돌려주면
+// 그 대화를 열었을 때 엉뚱한 대화가 이어진다.
 const clash = agentWith({
-	sessions: fakeSessions([{ id: "5" }, { id: "9" }]),
+	conversations: fakeConversations([{ id: "5" }, { id: "9" }]),
 	threads: fakeThreads([["9", "5"]])
 });
 const clashed = await clash.listThreads();
 check(
-	"다른 세션 번호와 겹치는 threadId 는 이름으로 쓰지 않는다",
+	"다른 대화 번호와 겹치는 threadId 는 이름으로 쓰지 않는다",
 	clashed
 		.map((info) => info.id)
 		.sort()
@@ -128,7 +134,7 @@ check(
 
 // ── 최근 10개 ───────────────────────────────────────────────────────────
 const many = agentWith({
-	sessions: fakeSessions(Array.from({ length: 12 }, (_, index) => ({ id: String(index + 1) }))),
+	conversations: fakeConversations(Array.from({ length: 12 }, (_, index) => ({ id: String(index + 1) }))),
 	threads: fakeThreads([])
 });
 const recent = (await many.listThreads()).map((info) => info.id);
@@ -192,18 +198,21 @@ function drawSidebar(list, current) {
 
 const drawn = drawSidebar(
 	[
-		{ id: A, busy: false, lastAnswer: "" },
-		{ id: B, busy: true, lastAnswer: "두 번째 대화의 답" }
+		{ id: A, busy: false, title: "" },
+		{ id: B, busy: true, title: "두 번째 대화의 제목" }
 	],
 	B
 );
-check("웹 UI 는 최신 대화를 위에 그린다", drawn[0]?.label === "두 번째 대화의 답", JSON.stringify(drawn));
-check("답이 없는 대화는 New conversation 으로 나온다", drawn[1]?.label === "New conversation", JSON.stringify(drawn));
+check("웹 UI 는 최신 대화를 위에 그린다", drawn[0]?.label === "두 번째 대화의 제목", JSON.stringify(drawn));
+check("제목이 없는 대화는 New conversation 으로 나온다", drawn[1]?.label === "New conversation", JSON.stringify(drawn));
 check(
 	"항목은 id 대신 돌고 있을 때만 running 을 붙인다",
 	drawn[0]?.meta === "running" && drawn[1]?.meta === undefined,
 	JSON.stringify(drawn)
 );
+
+const titledDrawing = drawSidebar([{ id: B, busy: false, title: "첫 질문" }], B);
+check("웹 UI 는 저장된 제목을 그대로 쓴다", titledDrawing[0]?.label === "첫 질문", JSON.stringify(titledDrawing));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

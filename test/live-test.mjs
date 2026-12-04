@@ -85,6 +85,8 @@ function entry(id, role, text) {
 function slowDeployment() {
 	const entries = [];
 	const submitted = [];
+	/** Every title the run saved, in order: `rememberTitle` writes one per turn. */
+	const titles = [];
 	let listener;
 	let finished;
 	const done = new Promise((resolve) => {
@@ -92,7 +94,7 @@ function slowDeployment() {
 	});
 	const partialSent = [];
 	const view = (docs = {}) => ({ conversation: { id: 2 }, entries: [...entries], docs });
-	const session = {
+	const conversation = {
 		id: "2",
 		exists: async () => true,
 		settings: async () => ({}),
@@ -129,13 +131,17 @@ function slowDeployment() {
 	};
 
 	const agent = new Agent({
-		sessions: { create: async () => session, get: () => session, list: async () => [{ id: "2", busy: false }] },
+		conversations: { create: async () => conversation, get: () => conversation, list: async () => [{ id: "2", busy: false }] },
 		threads: {
-			session: async (threadId) => (threadId === "thr-live" ? "2" : undefined),
+			conversation: async (threadId) => (threadId === "thr-live" ? "2" : undefined),
 			link: async () => undefined,
 			list: async () => ["thr-live"],
 			state: async () => ({ count: 1 }),
-			saveState: async () => undefined
+			saveState: async () => undefined,
+			titles: async () => new Map(),
+			saveTitle: async (threadId, title) => {
+				titles.push({ threadId, title });
+			}
 		},
 		models: GEMINI_MODELS,
 		switchable: new Map(),
@@ -146,6 +152,7 @@ function slowDeployment() {
 	return {
 		agent,
 		submitted,
+		titles,
 		partials: () => partialSent.length,
 		/** End the turn: the final answer is in the transcript and the wait resolves. */
 		async finish(text) {
@@ -235,6 +242,11 @@ function frames(response) {
 	await tick();
 	check("턴이 실행 중이다 (진행 중인 답이 나왔다)", deployment.partials() === 1, String(deployment.partials()));
 	check("submit 은 받은 operationId 와 whenBusy 를 쓴다", deployment.submitted[0]?.options?.operationId === accepted.operationId && deployment.submitted[0]?.options?.whenBusy === "steer", JSON.stringify(deployment.submitted[0]?.options));
+	check(
+		"202 로 접수한 턴도 첫 질문을 제목으로 저장한다",
+		deployment.titles.some((saved) => saved.threadId === "thr-live" && saved.title === "시작"),
+		JSON.stringify(deployment.titles)
+	);
 
 	// A client joining mid-answer: the transcript, then the turn as far as it got.
 	const live = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));

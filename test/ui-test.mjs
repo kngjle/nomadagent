@@ -244,7 +244,7 @@ function fetch(path, options = {}) {
 	requests.push(url);
 	const accept = String(options.headers?.accept ?? "");
 	if (url === "/models") return Promise.resolve(json({ default: "m1", models: [{ id: "m1", label: "Model 1" }] }));
-	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, lastAnswer: "예전 답 둘" }] }));
+	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, title: "예전 질문 둘" }] }));
 	if (url.startsWith("/threads/") && accept.includes("text/event-stream")) {
 		const id = decodeURIComponent(url.slice("/threads/".length));
 		opened.push(id);
@@ -356,6 +356,11 @@ check("첫 실행은 whenBusy 를 싣지 않는다", runs[0] && !runs[0].forward
 // ── 기록이 있는 대화를 열고 한 번 더 ─────────────────────────────────────
 const item = created.filter((el) => el.className.includes("thread-item")).at(-1);
 check("사이드바에 대화가 그려진다", Boolean(item), `${created.length}개 요소`);
+check(
+	"사이드바는 대화를 첫 질문(제목)으로 그린다",
+	item?.children[0]?.textContent === "예전 질문 둘",
+	JSON.stringify(item?.children.map((child) => child.textContent))
+);
 item?.dispatch("click");
 await flush();
 check("대화를 열면 스트림으로 한 번에 받는다", requests.includes("/threads/7") && opened.at(-1) === "7", requests.join(","));

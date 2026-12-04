@@ -1020,11 +1020,12 @@ function renderThreads(){
     var item=document.createElement("button");item.type="button";item.className="thread-item";
     if(info.id===threadId)item.classList.add("active");
     var label=document.createElement("span");label.className="t-label";
-    var title=(info.lastAnswer||"").replace(/\\s+/g," ").trim();
+    var title=(info.title||"").replace(/\\s+/g," ").trim();
     label.textContent=title||"New conversation";
     item.appendChild(label);
-    /* The sidebar names a conversation by its last answer, never by its id. The
-       only second line it ever shows is that the run is still going. */
+    /* The sidebar names a conversation by its first prompt, and one from before
+       titles were saved has none to show, never by its id. The only second line
+       it ever shows is that the run is still going. */
     if(info.busy){
       var meta=document.createElement("span");meta.className="t-meta";
       meta.textContent="running";
@@ -1513,7 +1514,7 @@ function livePanel(){
 
 /* ── One run ─────────────────────────────────────────────────────────── */
 /* AG-UI has no model field, so the picker rides in forwardedProps: the server
-   switches this thread's session to it before the turn, keeping the context.
+   switches this thread's conversation to it before the turn, keeping the context.
 
    Only the message just submitted rides along: the conversation itself lives
    in the agent's pi-durable storage, so the page never sends the transcript
