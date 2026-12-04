@@ -30,6 +30,8 @@ export interface ModelInfo {
 	label: string;
 	/** The provider that runs it; the picker groups models by it. */
 	provider: string;
+	/** True for a saved custom default: no provider's catalog lists this id. */
+	custom?: boolean;
 }
 
 export { PROVIDER_IDS, type ProviderId };

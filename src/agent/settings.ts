@@ -39,6 +39,15 @@ export const EMPTY_SETTINGS: AgentSettings = { providers: {}, defaultModel: "" }
 export const NO_MODEL_MESSAGE =
 	"No provider is set up yet. Open Settings (the gear in the web UI) and save an API key, then pick a model.";
 
+/**
+ * What a turn says when it names a model this deployment cannot run: the
+ * provider the id names is switched off (or has no key). Answering on another
+ * model instead would run something the caller did not ask for.
+ */
+export function modelUnavailableMessage(model: string): string {
+	return `Model ${JSON.stringify(model)} cannot run here: switch on the provider that runs it in Settings and save its key, or pick another model.`;
+}
+
 /** How long a saved key may be: an API key, not a document. */
 const MAX_KEY_LENGTH = 4096;
 

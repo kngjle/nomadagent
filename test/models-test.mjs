@@ -147,12 +147,14 @@ const listed = catalog.resolve("gemini-2.5-pro");
 check("목록의 id 가 그 모델로 풀린다", listed?.provider === "google" && listed?.id === "gemini-2.5-pro", JSON.stringify(listed?.id));
 check("레지스트리도 같은 모델을 찾는다", catalog.registry.getModel("google", "gemini-2.5-pro")?.id === "gemini-2.5-pro");
 
-// 목록에 있는 id 가 먼저다. `openai/gpt-5.4-mini` 는 OpenRouter 목록에는 없지만
-// OpenRouter 카탈로그에는 있으므로, 그 id 는 OpenRouter 것으로 풀린다 (큐레이션 밖
-// 모델도 커스텀 id 로 쓸 수 있다는 뜻이다). OpenAI 의 것은 id 그대로 고른다.
+// 목록에 없어도 `<provider>/<id>` 는 그 프로바이더의 것이다. `openai/gpt-5.4-mini`
+// 는 OpenRouter 카탈로그에도 있지만 앞의 openai 가 켜져 있으므로 OpenAI 의 것으로
+// 풀린다 (OpenRouter 로 보내려면 `openrouter/openai/…` 처럼 명시한다).
 check(
-	"OpenRouter 카탈로그의 vendor/model id 는 OpenRouter 로 풀린다",
-	catalog.resolve("openai/gpt-5.4-mini")?.provider === "openrouter"
+	"<provider>/<id> 는 그 프로바이더의 모델로 풀린다 (다른 프로바이더의 같은 모양 id 보다 먼저)",
+	catalog.resolve("openai/gpt-5.4-mini")?.provider === "openai" &&
+		catalog.resolve("openai/gpt-5.4-mini")?.id === "gpt-5.4-mini",
+	JSON.stringify({ provider: catalog.resolve("openai/gpt-5.4-mini")?.provider, id: catalog.resolve("openai/gpt-5.4-mini")?.id })
 );
 const outside = catalog.resolve("gemini-3.8-flash");
 check(
@@ -160,16 +162,50 @@ check(
 	outside?.provider === "google" && outside?.id === "gemini-3.8-flash",
 	JSON.stringify(outside?.id)
 );
-const prefixed = catalog.resolve("anthropic/claude-sonnet-5-5");
+const prefixed = catalog.resolve("openrouter/anthropic/claude-sonnet-5-5");
 check(
 	"목록에 없는 `<provider>/<id>` 는 그 프로바이더의 커스텀 모델로 풀린다",
 	prefixed?.provider === "openrouter" && prefixed?.id === "anthropic/claude-sonnet-5-5",
 	JSON.stringify({ provider: prefixed?.provider, id: prefixed?.id })
 );
+
+// 꺼진 프로바이더를 이름에 붙인 id 는 다른 프로바이더로 넘어가지 않는다.
+// 이것이 `openai/gpt-6-luna` 가 Workers AI 로 가서 엉뚱한 과금 오류를 내던 길이다.
 const googleOnly = new ModelCatalog([{ id: "google", provider: googleProvider() }]);
 check(
-	"키 없는 프로바이더 이름이 붙은 id 는 첫 프로바이더의 커스텀 모델이 된다",
-	googleOnly.resolve("anthropic/claude-sonnet-5-5")?.provider === "google"
+	"꺼진 프로바이더를 이름에 붙인 id 는 해석되지 않는다 (첫 프로바이더로 넘어가지 않는다)",
+	googleOnly.resolve("anthropic/claude-sonnet-5-5") === undefined,
+	JSON.stringify(googleOnly.resolve("anthropic/claude-sonnet-5-5")?.provider)
+);
+check(
+	"꺼진 openai 를 이름에 붙인 커스텀 id 도 해석되지 않는다",
+	googleOnly.resolve("openai/gpt-6-luna") === undefined,
+	JSON.stringify(googleOnly.resolve("openai/gpt-6-luna")?.provider)
+);
+check(
+	"꺼진 Workers AI 의 @cf/ id 도 해석되지 않는다",
+	googleOnly.resolve("@cf/meta/llama-9") === undefined,
+	JSON.stringify(googleOnly.resolve("@cf/meta/llama-9")?.provider)
+);
+check(
+	"꺼진 OpenRouter 모양(vendor/model) id 도 해석되지 않는다",
+	googleOnly.resolve("x-ai/grok-9") === undefined,
+	JSON.stringify(googleOnly.resolve("x-ai/grok-9")?.provider)
+);
+const withoutOpenai = new ModelCatalog([
+	{ id: "google", provider: googleProvider() },
+	{ id: "openrouter", provider: openrouterProvider() }
+]);
+check(
+	"openai 가 꺼져 있으면 openai/… 커스텀 id 는 OpenRouter 로 우회하지 않는다",
+	withoutOpenai.resolve("openai/gpt-6-luna") === undefined,
+	JSON.stringify(withoutOpenai.resolve("openai/gpt-6-luna")?.provider)
+);
+check(
+	"같은 배포에서도 openrouter/… 는 OpenRouter 의 커스텀 모델로 풀린다",
+	withoutOpenai.resolve("openrouter/openai/gpt-6-luna")?.provider === "openrouter" &&
+		withoutOpenai.resolve("openrouter/openai/gpt-6-luna")?.id === "openai/gpt-6-luna",
+	JSON.stringify(withoutOpenai.resolve("openrouter/openai/gpt-6-luna")?.provider)
 );
 
 // 커스텀 id: 카탈로그에 없어도 그 프로바이더의 transport 로 만들고, 레지스트리에 등록해
@@ -179,6 +215,12 @@ check(
 	"카탈로그에 없는 커스텀 id 도 OpenA​I 로 풀린다",
 	custom !== undefined && custom.provider === "openai" && custom.id === "gpt-9-ultra",
 	JSON.stringify({ provider: custom?.provider, id: custom?.id })
+);
+check(
+	"켜진 프로바이더를 이름에 붙인 커스텀 id 는 그 프로바이더로 풀린다",
+	catalog.resolve("openai/gpt-6-luna")?.provider === "openai" &&
+		catalog.resolve("openai/gpt-6-luna")?.id === "gpt-6-luna",
+	JSON.stringify(catalog.resolve("openai/gpt-6-luna")?.provider)
 );
 check(
 	"커스텀 모델은 레지스트리에 등록되어 pi-durable 이 다시 찾는다",
@@ -217,6 +259,16 @@ check(
 	"커스텀 기본 모델도 /models 목록에 들어 있다",
 	withCustomDefault.modelList().models.some((model) => model.id === "gpt-9-ultra" && model.provider === "openai"),
 	JSON.stringify(withCustomDefault.modelList().models.slice(-2))
+);
+check(
+	"커스텀 기본 모델은 custom 표시로 들어 있다 (picker 가 Custom… 으로 그린다)",
+	withCustomDefault.modelList().models.find((model) => model.id === "gpt-9-ultra")?.custom === true,
+	JSON.stringify(withCustomDefault.modelList().models.find((model) => model.id === "gpt-9-ultra"))
+);
+check(
+	"카탈로그가 실제로 가진 모델에는 custom 표시가 없다",
+	withCustomDefault.modelList().models.every((model) => model.custom !== true || model.id === "gpt-9-ultra"),
+	JSON.stringify(withCustomDefault.modelList().models.filter((model) => model.custom === true).map((model) => model.id))
 );
 
 const prefixedDefault = new ModelCatalog(sources, { defaultModel: "openrouter/anthropic/claude-sonnet-5.5" });
@@ -373,6 +425,20 @@ check(
 	"ctx.run 은 웹 UI 에서 저장한 기본 모델로 답한다",
 	ran.status === "done" && ran.model === "faux-1" && ran.text === "settings answered",
 	JSON.stringify(ran)
+);
+
+// 명시한 모델을 이 배포가 돌릴 수 없으면(그 프로바이더가 꺼져 있으면) 기본 모델로
+// 답하지 않는다. 조용히 다른 모델로 답하면 부른 쪽은 자기가 고른 모델의 답으로 안다.
+let refused = null;
+try {
+	await settingsAgent.runForExtension({ threadId: "thr-refused", message: "안녕", model: "openai/gpt-6-luna" });
+} catch (error) {
+	refused = error;
+}
+check(
+	"꺼진 프로바이더를 명시한 실행은 기본 모델 대신 그 모델을 이름으로 거부한다",
+	refused instanceof Error && refused.message.includes("openai/gpt-6-luna") && refused.message.includes("cannot run"),
+	refused && refused.message
 );
 
 // ── Workers AI: 런타임이 주는 프로바이더를 끄면 꺼진 채로 남는다 ──────────

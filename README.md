@@ -176,7 +176,8 @@ Settings button in the sidebar):
 - pick the model from that provider's list — the choice is saved as the deployment's default model,
   so a new chat and any caller without a model of its own (`ctx.run` from an extension, Slack) start
   on it;
-- a custom model id can still be typed (`Custom model…`), for a model newer than this build.
+- each provider's group ends with `Custom…`: type the model id alone (the group supplies the
+  provider) for a model newer than this build, or one outside the short list.
 
 Keys are not read from the shell. `create` and `upgrade` never ask for one and never pass one, so a
 `GEMINI_API_KEY` exported in a laptop's shell for something else cannot end up in an agent. A `move`
@@ -192,17 +193,16 @@ being set up again.
 | OpenRouter | `OPENROUTER_API_KEY` saved in Settings | yes | yes |
 
 The lists are `@earendil-works/pi-ai`'s own catalogs, installed with the agent — no provider API is
-called to build the picker, and a pi-ai upgrade brings new models along. Each provider leads with
-one representative model, and the rest follow newest first, with previews and old dated snapshots
-below the stable models:
+called to build the picker. Each provider offers five curated chat models, its representative
+first; a model outside those five is still reachable as a custom id:
 
 | Provider | Representative | Models |
 |---|---|---|
-| Google | `gemini-3.5-flash-lite` | every Gemini chat model in pi-ai's catalog |
-| Anthropic | `claude-sonnet-4-6` | every Claude chat model |
-| OpenAI | `gpt-5.4` | every GPT/o-series chat model |
-| Workers AI | `@cf/google/gemma-4-26b-a4b-it` | the `@cf/…` chat models pi-ai's catalog lists |
-| OpenRouter | `anthropic/claude-sonnet-5.5` | its catalog, minus pi-ai's `~…-latest` aliases |
+| Google | `gemini-3.5-flash-lite` | five Gemini chat models |
+| Anthropic | `claude-sonnet-4-6` | five Claude models |
+| OpenAI | `gpt-5.4` | five GPT/o-series models |
+| Workers AI | `@cf/google/gemma-4-26b-a4b-it` | five `@cf/…` chat models |
+| OpenRouter | `anthropic/claude-sonnet-5.5` | five chat models |
 
 The representative of the first provider you switch on becomes the default model. `GET /models`
 lists only the providers that are switched on (and Workers AI on `cf`), each model with the provider
@@ -223,7 +223,9 @@ each take:
   A listed id wins, so the picker always resolves to the model it shows;
 - `<provider>/<model-id>` — `openai/gpt-5.4`, `openrouter/x-ai/grok-4.7`, `google/gemini-4-neon`;
 - anything else as a custom id — a model newer than this build. It runs on the provider it names, on
-  OpenRouter for a `vendor/model` shape, and otherwise on the deployment's default provider.
+  OpenRouter for a `vendor/model` shape, and otherwise on the deployment's default provider. A
+  provider the id names but that is switched off is refused; the id is never quietly sent to
+  another provider.
 
 A custom id keeps the provider's own transport but gets limits this build cannot know (128k context,
 8k output), zero cost and no reasoning options, so it runs without a release and without claiming a

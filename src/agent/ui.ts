@@ -414,7 +414,7 @@ details[open]>summary{margin-bottom:8px}
    <h1>__NAME__</h1>
    <select id="model" aria-label="Select model"></select>
    <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-    aria-label="Custom model id" placeholder="provider/model-id">
+    aria-label="Custom model id" placeholder="model-id">
    <button id="settings-gear" type="button" class="icon" aria-label="Settings" title="Model &amp; providers">&#9881;</button>
   </header>
   <div id="log" role="log" aria-live="polite">
@@ -1149,28 +1149,64 @@ function showWelcome(){
 }
 
 /* The model picker: GET /models fills it, grouped by provider, with the models
-   this deployment has a key for and the default selected first. The last entry
-   is "Custom model…", which takes any id the provider answers for — a model
-   newer than the build, or an OpenRouter one outside the short list. */
+   this deployment has a key for and the default selected first. Each provider's
+   group ends with "Custom…", which takes any id that provider answers for — a
+   model newer than the build, or an OpenRouter one outside the short list. The
+   group supplies the provider, so the id typed is the model id alone. */
 var PROVIDERS={ "cloudflare-workers-ai":"Workers AI", google:"Google", openai:"OpenAI",
   anthropic:"Anthropic", openrouter:"OpenRouter" };
-var CUSTOM_MODEL="__custom__";
+/* The provider ids in pi-ai's own order: the order a full id's prefix is
+   matched in, and the order an id with no shape of its own falls back to. */
+var PROVIDER_ORDER=["cloudflare-workers-ai","google","openai","anthropic","openrouter"];
+/* Each provider's group ends with this entry. Choosing it says which provider
+   the model runs on, so the id typed into the field is the model id alone — no
+   provider prefix to remember, and no way to name a provider that is off. */
+var CUSTOM_PREFIX="__custom__:";
+var CUSTOM_HINT={"cloudflare-workers-ai":"@cf/...",openrouter:"vendor/model-id"};
+/* The provider whose id the custom field currently holds. */
+var customFor="";
+function customValue(provider){return CUSTOM_PREFIX+provider}
+function isCustomValue(value){return String(value||"").indexOf(CUSTOM_PREFIX)===0}
+function customProviderOf(value){return isCustomValue(value)?String(value).slice(CUSTOM_PREFIX.length):""}
 function groupModels(list){
   var groups=[],byProvider={};
   list.forEach(function(model){
     var provider=model.provider||"";
     var group=byProvider[provider];
     if(!group){
-      group={label:PROVIDERS[provider]||provider,items:[]};
+      group={provider:provider,label:PROVIDERS[provider]||provider,items:[]};
       byProvider[provider]=group;groups.push(group);
     }
     group.items.push(model);
   });
   return groups;
 }
-function showCustom(on,focus){
+function showCustom(on,focus,provider){
+  if(on)customModel.placeholder=CUSTOM_HINT[provider]||"model-id";
   customModel.classList.toggle("on",on);
   if(on&&focus)customModel.focus();
+}
+/* Which provider an id belongs to, read the way the agent reads it: the
+   provider a listed id came from, our own prefix, an @cf/ id, OpenRouter's
+   vendor/model shape, and finally the first provider on offer. */
+var knownProviders={};
+function providerOfModel(id,list){
+  if(knownProviders[id])return knownProviders[id];
+  for(var i=0;i<PROVIDER_ORDER.length;i++){
+    if(id.indexOf(PROVIDER_ORDER[i]+"/")===0)return PROVIDER_ORDER[i];
+  }
+  if(id.indexOf("@cf/")===0)return "cloudflare-workers-ai";
+  if(id.indexOf("/")>=0)return "openrouter";
+  return list.length&&list[0].provider?list[0].provider:"";
+}
+function offersProvider(list,provider){
+  if(!provider)return false;
+  for(var i=0;i<list.length;i++)if(list[i].provider===provider)return true;
+  return false;
+}
+/* An id without the provider's own prefix, as the custom field holds it. */
+function withoutProvider(id,provider){
+  return id.indexOf(provider+"/")===0?id.slice(provider.length+1):id;
 }
 function loadModels(){
   return fetch("/models",{headers:headers()}).then(function(r){
@@ -1180,10 +1216,23 @@ function loadModels(){
     }
     if(!r.ok)return;
     return r.json().then(function(data){
-      var keep=modelSelect.value==CUSTOM_MODEL?customModel.value:modelSelect.value;
+      /* What the picker holds now, read before its options are rebuilt. */
+      var keptCustom=isCustomValue(modelSelect.value);
+      var keptProvider=keptCustom?customProviderOf(modelSelect.value):"";
+      var keptRaw=keptCustom?customModel.value.trim():"";
+      var keptModel=keptCustom?"":modelSelect.value;
       var list=data.models||[];
+      /* A saved custom default is in /models too, marked custom because no
+         provider's catalog lists it. It belongs in its provider's Custom…
+         entry, not as a model the provider lists. */
+      var customDefault={};
+      list.forEach(function(model){
+        if(model.id&&model.provider)knownProviders[model.id]=model.provider;
+        if(model.id&&model.custom===true)customDefault[model.id]=model.provider;
+      });
+      var curated=list.filter(function(model){return !customDefault[model.id]});
       modelSelect.textContent="";
-      groupModels(list).forEach(function(group){
+      groupModels(curated).forEach(function(group){
         var optgroup=document.createElement("optgroup");
         optgroup.label=group.label;
         group.items.forEach(function(model){
@@ -1191,41 +1240,77 @@ function loadModels(){
           option.value=model.id;option.textContent=model.label||model.id;
           optgroup.appendChild(option);
         });
+        var custom=document.createElement("option");
+        custom.value=customValue(group.provider);custom.textContent="Custom\u2026";
+        optgroup.appendChild(custom);
         modelSelect.appendChild(optgroup);
       });
-      var custom=document.createElement("option");
-      custom.value=CUSTOM_MODEL;custom.textContent="Custom model\u2026";
-      modelSelect.appendChild(custom);
       /* Nothing is switched on: there is no model to hold. The id the picker
          had a moment ago belongs to a provider that is off now, so it must not
          come back as a custom model — the setup hint is all that is shown. */
       if(list.length===0){
-        customModel.value="";showCustom(false,false);modelSelect.value="";
+        customModel.value="";customFor="";showCustom(false,false);modelSelect.value="";
         setupHint.hidden=false;
         return;
       }
-      var wanted=keep||data.default||"";
-      var listed=wanted!==""&&list.some(function(model){return model.id===wanted});
-      modelSelect.value=listed?wanted:"";
-      /* A default (or a model chosen earlier) this list does not carry is shown
-         as the custom id it is, so the picker never claims another model. */
-      if(wanted!==""&&!listed){
-        customModel.value=wanted;modelSelect.value=CUSTOM_MODEL;showCustom(true,false);
+      var fallback=data.default&&curated.some(function(model){return model.id===data.default})?data.default:"";
+      /* A custom id picked here stays picked — with the provider it was typed
+         for — for as long as that provider is still on. */
+      if(keptCustom&&keptRaw!==""&&offersProvider(curated,keptProvider)){
+        customFor=keptProvider;customModel.value=keptRaw;
+        modelSelect.value=customValue(keptProvider);
+        showCustom(true,false,keptProvider);
+        setupHint.hidden=true;
+        return;
       }
-      setupHint.hidden=list.length>0;
+      var wanted=keptModel||data.default||"";
+      var listed=wanted!==""&&curated.some(function(model){return model.id===wanted});
+      if(listed){
+        customModel.value="";showCustom(false,false);modelSelect.value=wanted;
+      }else if(wanted!==""){
+        /* A default (or a model chosen earlier) this list does not carry is
+           shown as the custom id it is, under the group of the provider that
+           owns it. One whose provider is off is cleared rather than read as
+           another provider's model. */
+        var provider=providerOfModel(wanted,curated);
+        if(offersProvider(curated,provider)){
+          customFor=provider;customModel.value=withoutProvider(wanted,provider);
+          modelSelect.value=customValue(provider);
+          showCustom(true,false,provider);
+        }else{
+          customModel.value="";showCustom(false,false);modelSelect.value=fallback;
+        }
+      }else{
+        customModel.value="";showCustom(false,false);modelSelect.value=fallback;
+      }
+      setupHint.hidden=true;
     });
   }).catch(function(){});
 }
 modelSelect.addEventListener("change",function(){
-  showCustom(modelSelect.value===CUSTOM_MODEL,true);
-  saveModel(pickedModel());
+  if(isCustomValue(modelSelect.value)){
+    var provider=customProviderOf(modelSelect.value);
+    /* The field belongs to one provider: an id typed for another is not
+       carried over as this one's, and an empty field saves nothing. */
+    if(customFor!==provider)customModel.value="";
+    customFor=provider;
+    showCustom(true,true,provider);
+  }else{
+    showCustom(false,false);
+  }
+  saveModel(selectedModel());
 });
 customModel.addEventListener("change",function(){
-  if(modelSelect.value===CUSTOM_MODEL)saveModel(pickedModel());
+  if(isCustomValue(modelSelect.value))saveModel(selectedModel());
 });
-/* The model the picker holds now: a custom id when that entry is chosen. */
-function pickedModel(){
-  return modelSelect.value===CUSTOM_MODEL?customModel.value.trim():modelSelect.value;
+/* The model the picker holds now: a listed id as it is, or a custom id with
+   its provider in front — the form the agent resolves (openai/gpt-6-luna).
+   The typed id may already carry that prefix; it is never doubled. */
+function selectedModel(){
+  if(!isCustomValue(modelSelect.value))return modelSelect.value;
+  var provider=customProviderOf(modelSelect.value),raw=customModel.value.trim();
+  if(provider===""||raw==="")return "";
+  return raw.indexOf(provider+"/")===0?raw:provider+"/"+raw;
 }
 /* Remember the pick as this deployment's default, so a new chat and every
    caller without a model of its own (an extension, Slack) start on it. */
@@ -1950,7 +2035,7 @@ function submit(){
   userTurn(text);
   unsynced.push(text);
   var payload={threadId:threadId,runId:uuid(),messages:[{id:uuid(),role:"user",content:text}],state:state};
-  var model=modelSelect.value===CUSTOM_MODEL?customModel.value.trim():modelSelect.value;
+  var model=selectedModel();
   if(model)payload.forwardedProps={model:model};
   /* While a turn runs the message interrupts it: messenger style, where what
      was just typed is the thing to answer now. */

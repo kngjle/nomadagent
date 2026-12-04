@@ -34,7 +34,13 @@ import {
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
-import { NO_MODEL_MESSAGE, type ModelSettings, type ProviderChange, type SettingsView } from "./settings.ts";
+import {
+	NO_MODEL_MESSAGE,
+	modelUnavailableMessage,
+	type ModelSettings,
+	type ProviderChange,
+	type SettingsView
+} from "./settings.ts";
 import { LiveThreads, PublishingTurns } from "./live.ts";
 import {
 	SSE_HEADERS,
@@ -923,19 +929,25 @@ export class Agent {
 	 * conversation on the provider and model it was switched to. The exception
 	 * is a stored model this deployment can no longer run — an older deploy left
 	 * conversations on a provider whose key is gone — which goes back to the
-	 * default.
+	 * default. A request that names such a model is refused rather than answered
+	 * on the default.
 	 *
 	 * Read the stored settings and write only when they differ: `setModel` is a
 	 * commit, and doing it on every turn would grow pi's log for nothing.
 	 */
 	private async useModel(conversation: AgentConversation, requested?: string): Promise<string> {
 		const current = (await conversation.settings()).model;
+		const named = requested?.trim() ?? "";
 		const resolved =
-			requested === undefined
+			named === ""
 				? current === undefined
 					? undefined
 					: this.options.resolveModel(current)
-				: this.options.resolveModel(requested);
+				: this.options.resolveModel(named);
+		// A request that names a model nothing here can run — its provider is off,
+		// or the id has no provider of its own — is refused. Answering it on the
+		// default model would be a model the caller never asked for.
+		if (named !== "" && resolved === undefined) throw new Error(modelUnavailableMessage(named));
 		const active = resolved ?? this.defaultNow();
 		// A deployment nobody set up has no model at all: the turn says how to fix
 		// that instead of failing somewhere inside pi.

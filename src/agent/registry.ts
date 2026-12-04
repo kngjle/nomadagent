@@ -147,7 +147,8 @@ export class ModelCatalog {
 	 * (`openai/gpt-5.4-mini`, `openrouter/x-ai/grok-4.7`), a stored session's
 	 * `{ provider, modelId }`, or a custom id — which runs on the provider it
 	 * names, on OpenRouter for a `vendor/model` id, and otherwise on the
-	 * deployment's default provider.
+	 * deployment's default provider. A provider the id names but the owner has
+	 * switched off is refused, never replaced by another provider.
 	 */
 	resolve(value: string | { provider: string; modelId: string }): Model<Api> | undefined {
 		if (typeof value !== "string") {
@@ -168,7 +169,7 @@ export class ModelCatalog {
 		// A custom default (an id this build does not list) is still on offer: it is
 		// what a new session runs on, so the picker has to show it.
 		if (chosen !== undefined && !models.some((model) => model.id === chosen.id)) {
-			models.push({ id: chosen.id, label: chosen.id, provider: this.publicIdOf(chosen) });
+			models.push({ id: chosen.id, label: chosen.id, provider: this.publicIdOf(chosen), custom: true });
 		}
 		return models;
 	}
@@ -203,24 +204,31 @@ export class ModelCatalog {
 			const source = this.sources.get(listed.provider as ProviderId);
 			if (source !== undefined) return this.modelIn(source, listed.id);
 		}
-		for (const source of this.sources.values()) {
-			if (source.base.getModels().some((model) => model.id === id)) return this.modelIn(source, id);
-		}
 
+		// A `<provider>/<id>` names that provider and only that provider. When
+		// the owner has switched it off, the id is refused — never handed to
+		// OpenRouter, Workers AI or the default provider for an id that provider
+		// never listed. That fallback is what once turned `openai/gpt-6-luna`
+		// into a Workers AI request and an unclear gateway billing error.
 		const named = providerOf(id);
 		if (named !== undefined) {
 			const source = this.sources.get(named.provider);
-			if (source !== undefined) return this.modelIn(source, named.id);
+			return source === undefined ? undefined : this.modelIn(source, named.id);
 		}
+		// `@cf/…` is Workers AI's id and a bare `vendor/model` is OpenRouter's:
+		// the same rule holds for both when that provider is off.
 		if (id.startsWith("@cf/")) {
 			const source = this.sources.get("cloudflare-workers-ai");
-			if (source !== undefined) return this.modelIn(source, id);
+			return source === undefined ? undefined : this.modelIn(source, id);
 		}
-		// OpenRouter ids are `<vendor>/<model>`: with no provider prefix of ours,
-		// that shape is OpenRouter's, not a Workers AI or Google model id.
 		if (id.includes("/")) {
 			const source = this.sources.get("openrouter");
-			if (source !== undefined) return this.modelIn(source, id);
+			return source === undefined ? undefined : this.modelIn(source, id);
+		}
+		// An id with no shape of its own: a provider's own catalog id if one
+		// lists it, otherwise a custom id on the fallback provider.
+		for (const source of this.sources.values()) {
+			if (source.base.getModels().some((model) => model.id === id)) return this.modelIn(source, id);
 		}
 		return this.modelIn(fallback, id);
 	}

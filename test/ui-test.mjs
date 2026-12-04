@@ -255,6 +255,17 @@ const settingsSaves = [];
 const modelsSaved = [];
 /** When true, `GET /models` answers an agent with no provider switched on. */
 let noModels = false;
+/** What `GET /models` answers: models of three providers, so the picker has three groups. */
+let modelsReply = {
+	default: "m1",
+	models: [
+		{ id: "m1", label: "Model 1", provider: "google" },
+		{ id: "m2", label: "Model 2", provider: "google" },
+		{ id: "w1", label: "Llama", provider: "cloudflare-workers-ai" },
+		{ id: "o1", label: "GPT", provider: "openai" },
+		{ id: "o4-mini", label: "o4-mini", provider: "openai" }
+	]
+};
 /** The transcript the fake server holds: a run's user message is admitted into it, as pi does. */
 const transcript = [...HISTORY];
 
@@ -264,7 +275,7 @@ function fetch(path, options = {}) {
 	const accept = String(options.headers?.accept ?? "");
 	if (url === "/models") {
 		if (noModels) return Promise.resolve(json({ default: "", models: [] }));
-		return Promise.resolve(json({ default: "m1", models: [{ id: "m1", label: "Model 1" }] }));
+		return Promise.resolve(json(modelsReply));
 	}
 	if (url === "/threads") return Promise.resolve(json({ threads: [{ id: "7", busy: false, title: "예전 질문 둘" }] }));
 	if (url.startsWith("/threads/") && accept.includes("text/event-stream")) {
@@ -650,20 +661,156 @@ modelPicker.dispatch("change");
 await flush();
 check("고른 모델을 POST /settings/model 로 기억한다", modelsSaved.includes("m1"), JSON.stringify(modelsSaved));
 
+// ── 프로바이더별 Custom… ────────────────────────────────────────────────
+// 각 프로바이더 그룹의 마지막 항목이 그 프로바이더의 Custom… 이다. 맨 아래의
+// 단일 Custom model 항목은 없어졌고, 입력한 모델 id 에는 그 프로바이더가 붙는다.
+const customField = element("custom-model");
+await context.loadModels();
+await flush();
+const groups = modelPicker.children;
+check(
+	"모델 드롭다운은 프로바이더별 optgroup 이다",
+	groups.length === 3 && groups.every((group) => group.tagName === "OPTGROUP"),
+	groups.map((group) => group.tagName).join(",")
+);
+check("맨 아래에 따로 붙던 단일 Custom 항목은 없다", groups.every((group) => group.tagName === "OPTGROUP"));
+const groupFor = (label) => groups.find((group) => group.label === label);
+const lastOption = (group) => group?.children.at(-1);
+const googleGroup = groupFor("Google");
+const workersGroup = groupFor("Workers AI");
+const openaiGroup = groupFor("OpenAI");
+check(
+	"Google 그룹의 마지막은 그 프로바이더의 Custom… 이다",
+	lastOption(googleGroup)?.value === "__custom__:google" && lastOption(googleGroup)?.textContent === "Custom…",
+	JSON.stringify({ value: lastOption(googleGroup)?.value, text: lastOption(googleGroup)?.textContent })
+);
+check(
+	"Workers AI 그룹의 마지막도 그 프로바이더의 Custom… 이다",
+	lastOption(workersGroup)?.value === "__custom__:cloudflare-workers-ai",
+	JSON.stringify(lastOption(workersGroup)?.value)
+);
+check(
+	"OpenAI 그룹의 마지막도 그 프로바이더의 Custom… 이다",
+	lastOption(openaiGroup)?.value === "__custom__:openai",
+	JSON.stringify(lastOption(openaiGroup)?.value)
+);
+check(
+	"Custom… 은 그 그룹의 모델들 아래에 있다",
+	googleGroup?.children.length === 3 && googleGroup?.children[0].value === "m1",
+	JSON.stringify(googleGroup?.children.map((child) => child.value))
+);
+check(
+	"이름이 id 와 같은 카탈로그 모델(o4-mini)도 목록에 그린다",
+	openaiGroup?.children.some((child) => child.value === "o4-mini"),
+	JSON.stringify(openaiGroup?.children.map((child) => child.value))
+);
+
+modelPicker.value = "__custom__:openai";
+modelPicker.dispatch("change");
+await flush();
+check("프로바이더의 Custom… 을 고르면 입력칸을 연다", customField.classList.contains("on"));
+check("placeholder 는 그 프로바이더의 모델 id 를 안내한다", customField.placeholder === "model-id", customField.placeholder);
+customField.value = "gpt-6-luna";
+customField.dispatch("change");
+await flush();
+check(
+	"접두사 없이 입력하면 그 프로바이더를 붙여 기억한다",
+	modelsSaved.at(-1) === "openai/gpt-6-luna",
+	JSON.stringify(modelsSaved)
+);
+customField.value = "openai/gpt-6-luna";
+customField.dispatch("change");
+await flush();
+check(
+	"이미 붙은 접두사는 중복되지 않는다",
+	modelsSaved.at(-1) === "openai/gpt-6-luna" && !modelsSaved.includes("openai/openai/gpt-6-luna"),
+	JSON.stringify(modelsSaved)
+);
+modelPicker.value = "__custom__:openrouter";
+modelPicker.dispatch("change");
+await flush();
+check("프로바이더를 바꾸면 이전 프로바이더의 입력은 남지 않는다", customField.value === "", JSON.stringify(customField.value));
+check("OpenRouter 의 placeholder 는 vendor/model-id", customField.placeholder === "vendor/model-id", customField.placeholder);
+customField.value = "anthropic/claude-sonnet-5.5";
+customField.dispatch("change");
+await flush();
+check(
+	"OpenRouter 의 vendor/model id 에도 openrouter/ 를 붙인다",
+	modelsSaved.at(-1) === "openrouter/anthropic/claude-sonnet-5.5",
+	JSON.stringify(modelsSaved)
+);
+modelPicker.value = "__custom__:cloudflare-workers-ai";
+modelPicker.dispatch("change");
+await flush();
+check("Workers AI 의 placeholder 는 @cf/...", customField.placeholder === "@cf/...", customField.placeholder);
+customField.value = "@cf/meta/llama-9";
+customField.dispatch("change");
+await flush();
+await send("커스텀 모델로");
+check(
+	"보낼 때 그 프로바이더를 붙인 커스텀 id 를 forwardedProps 로 싣는다",
+	runs.at(-1)?.forwardedProps?.model === "cloudflare-workers-ai/@cf/meta/llama-9",
+	JSON.stringify(runs.at(-1)?.forwardedProps)
+);
+
+// 복원: 목록에 없는 커스텀 기본 모델은 그 프로바이더의 Custom… 칸으로 돌아온다.
+modelsReply = {
+	default: "openai/gpt-6-luna",
+	models: [
+		{ id: "m1", label: "Model 1", provider: "google" },
+		{ id: "o1", label: "GPT", provider: "openai" }
+	]
+};
+await context.loadModels();
+await flush();
+check("목록에 없는 기본 모델은 그 프로바이더의 Custom… 으로 복원한다", modelPicker.value === "__custom__:openai", JSON.stringify(modelPicker.value));
+check("복원한 커스텀 id 는 provider/ 접두사를 뗀 순수 id 다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
+check("복원한 Custom 칸도 열려 있다", customField.classList.contains("on"));
+
+// 서버는 저장한 커스텀 기본 모델을 자기 id 를 라벨로 단 항목으로 /models 에 넣는다.
+// 그 항목도 목록의 모델이 아니라 그 프로바이더의 Custom… 으로 복원한다.
+modelsReply = {
+	default: "gpt-6-luna",
+	models: [
+		{ id: "m1", label: "Model 1", provider: "google" },
+		{ id: "o1", label: "GPT", provider: "openai" },
+		{ id: "gpt-6-luna", label: "gpt-6-luna", provider: "openai", custom: true }
+	]
+};
+await context.loadModels();
+await flush();
+check("저장한 커스텀 기본 모델도 그 프로바이더의 Custom… 으로 복원한다", modelPicker.value === "__custom__:openai", JSON.stringify(modelPicker.value));
+check("커스텀 기본 모델은 목록에 별도 항목으로 또 그리지 않는다", groupFor("OpenAI")?.children.map((child) => child.value).join(",") === "o1,__custom__:openai", JSON.stringify(groupFor("OpenAI")?.children.map((child) => child.value)));
+check("복원한 순수 id 도 그대로다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
+
+// 프로바이더가 꺼져 있으면 그 커스텀 id 는 칸에 남지 않는다 (다른 프로바이더의
+// 모델로 읽히게 두지 않는다).
+modelsReply = {
+	default: "m1",
+	models: [{ id: "m1", label: "Model 1", provider: "google" }]
+};
+await context.loadModels();
+await flush();
+check(
+	"꺼진 프로바이더의 커스텀 id 는 Custom 칸에 남지 않는다",
+	customField.value === "" && !customField.classList.contains("on"),
+	JSON.stringify(customField.value)
+);
+check("그때는 남아 있는 기본 모델을 고른다", modelPicker.value === "m1", JSON.stringify(modelPicker.value));
+
 // ── 프로바이더가 모두 꺼진 뒤 ─────────────────────────────────────────────
 // `/models` 가 빈 목록이면 고를 모델이 없다. 방금까지 고른 모델 id 가 커스텀
 // 입력칸으로 되살아나면, 꺼 둔 프로바이더의 모델을 쓰는 것처럼 보인다.
 noModels = true;
 await context.loadModels();
 await flush();
-const customField = element("custom-model");
 check("모델이 하나도 없으면 Custom model 칸을 열지 않는다", !customField.classList.contains("on"), JSON.stringify(customField.className));
 check("모델이 하나도 없으면 이전 모델 id 를 채우지 않는다", customField.value === "", JSON.stringify(customField.value));
 check("모델이 하나도 없으면 고른 모델도 비운다", modelPicker.value === "", JSON.stringify(modelPicker.value));
 check("모델이 하나도 없으면 설정 안내만 보여 준다", element("setup-hint").hidden === false);
 check(
-	"모델이 하나도 없으면 이전 모델 목록도 남기지 않는다 (Custom model 항목만)",
-	modelPicker.children.length === 1,
+	"모델이 하나도 없으면 드롭다운에 항목도 남기지 않는다",
+	modelPicker.children.length === 0,
 	`${modelPicker.children.length}개`
 );
 
