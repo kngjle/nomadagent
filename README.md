@@ -184,9 +184,9 @@ Do not do that on a public address.
 | `GET /` | The single-page web chat. Enter `AUTH_TOKEN` once and the browser remembers it. |
 | `GET /health` | Liveness — no token needed |
 | `GET /models` | Models this deployment can use, with its default |
-| `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out |
+| `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out (with `Accept: application/json`, `202 { threadId, runId, operationId }` and the run continues in the background) |
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and with its last answer |
-| `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500 |
+| `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread, then every event of a run on it, live |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
 | `GET /extensions` | Built-in and package extensions plus MCP servers as one list, with the registry's tool names and a package's settings (a secret only as "saved", never its value) |
@@ -197,6 +197,34 @@ Do not do that on a public address.
 | `POST /mcp/:id/toggle` · `POST /mcp/:id/refresh` · `DELETE /mcp/:id` | Enable or disable, reconnect, remove an MCP server |
 
 Everything except `/`, `/health` and `/ext/<name>/*` needs `Authorization: Bearer <AUTH_TOKEN>`.
+
+### Following a run instead of holding one
+
+`POST /run` has two answers, chosen by `Accept`:
+
+```
+POST /run                       Accept: text/event-stream (the default)
+→ 200, the run's AG-UI events as they happen, until it ends
+
+POST /run                       Accept: application/json
+→ 202 { "threadId": "…", "runId": "…", "operationId": "…" }, Location: /threads/<threadId>
+GET /threads/<threadId>         Accept: text/event-stream
+→ MESSAGES_SNAPSHOT, STATE_SNAPSHOT, then the run's events
+```
+
+With the JSON answer the turn runs on the agent, not on the request: the platform keeps it alive
+(`ctx.waitUntil` in the Durable Object, the server's background set on Node), the model is called and
+the answer is committed to the conversation whether or not the client is still connected. A client
+follows it on `GET /threads/:id`, which opens with the stored transcript and state, replays the turn
+in flight (the text and tool calls not committed yet), and then streams what happens next — so a
+client that reconnects mid-answer continues where it stopped. A `threadId` nothing has run on opens
+with empty snapshots rather than a 404, so a client can subscribe before it starts the conversation.
+A prompt sent while the thread is running rides in `forwardedProps.whenBusy`: `steer` joins the
+running turn, `followUp` (the default) is answered as the next one.
+
+On Cloud Run with request-based billing the CPU is throttled once the `202` has gone out, so a long
+background turn can stall between events: run the service with CPU always allocated
+(`--no-cpu-throttling`) when the JSON answer is what clients use.
 
 ## Extensions
 
