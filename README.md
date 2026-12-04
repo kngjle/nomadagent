@@ -177,7 +177,8 @@ Settings button in the sidebar):
   is switched on, and the choice is saved as the deployment's default model, so a new chat and any
   caller without a model of its own (`ctx.run` from an extension, Slack) start on it;
 - a provider's model list ends with `Custom…`: type the model id alone (the provider select supplies
-  the provider) for a model newer than this build, or one outside the short list.
+  the provider) for a model newer than this build, or one outside the short list. The field takes the
+  list's place in the header; its `×` (or Escape) puts the list back on that provider's first model.
 
 Keys are not read from the shell. `create` and `upgrade` never ask for one and never pass one, so a
 `GEMINI_API_KEY` exported in a laptop's shell for something else cannot end up in an agent. A `move`

@@ -138,10 +138,21 @@ button{font:inherit;color:inherit}
  cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #provider:hover,#model:hover{color:var(--fg)}
 #provider:disabled,#model:disabled{opacity:.5;cursor:default}
-#custom-model{flex:none;width:30vw;max-width:240px;display:none;font:inherit;font-size:13px;
- color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:8px;padding:5px 7px}
-#custom-model.on{display:block}
+/* 'Custom…' swaps the model select for this field in the same slot: the
+   select hides and the field takes its place, with a small × inside its right
+   edge that goes back to the list. */
+#model[hidden]{display:none}
+#custom-box{display:none;flex:0 1 auto;min-width:0;max-width:30vw;position:relative;align-items:center}
+#custom-box.on{display:flex;width:30vw;max-width:240px}
+#custom-model{flex:1;min-width:0;width:100%;font:inherit;font-size:13px;color:var(--fg);
+ background:transparent;border:1px solid var(--line);border-radius:8px;padding:5px 28px 5px 7px}
+#custom-model:focus{outline:2px solid var(--link);outline-offset:-1px}
 #custom-model::placeholder{color:var(--dim)}
+#custom-back{position:absolute;right:3px;top:50%;transform:translateY(-50%);display:flex;
+ align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;
+ border-radius:6px;background:transparent;color:var(--dim);font:inherit;font-size:15px;
+ line-height:1;cursor:pointer}
+#custom-back:hover{background:var(--hover);color:var(--fg)}
 #log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 .column{max-width:760px;margin:0 auto;padding:16px 16px 28px;display:flex;flex-direction:column;
  gap:22px;min-height:100%}
@@ -394,15 +405,17 @@ details[open]>summary{margin-bottom:8px}
  body.sb-collapsed #sidebar{display:none}
  .sheet{align-items:center}
 }
-/* On a phone the menu, the two selects and the gear share one line, so the
-   agent's name gives up its space; a custom model field takes a line of its
-   own instead of squeezing them. */
+/* On a phone the menu, the two picker slots and the gear share one line, so
+   the agent's name gives up its space. The custom field now stands in the
+   model select's slot instead of taking a line of its own, so the bar is
+   always provider plus one slot — no third field to wrap. */
 @media (max-width:600px){
  #topbar{flex-wrap:wrap;height:auto;min-height:calc(52px + env(safe-area-inset-top));
   gap:6px;padding:0 8px 4px;padding-top:env(safe-area-inset-top)}
  #topbar h1{display:none}
- #provider,#model{flex:1 1 0;max-width:40vw}
- #custom-model.on{flex:1 1 100%;width:auto;max-width:none;margin-bottom:6px}
+ #provider,#model,#custom-box.on{flex:1 1 0;max-width:40vw}
+ #custom-box.on{width:auto}
+ #custom-back{width:26px;height:26px}
 }
 </style>
 </head>
@@ -428,8 +441,11 @@ details[open]>summary{margin-bottom:8px}
    <h1>__NAME__</h1>
    <select id="provider" aria-label="Select provider"></select>
    <select id="model" aria-label="Select model"></select>
-   <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-    aria-label="Custom model id" placeholder="model-id">
+   <div id="custom-box">
+    <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+     aria-label="Custom model id" placeholder="model-id">
+    <button id="custom-back" type="button" aria-label="Back to model list" title="Back to model list">&#215;</button>
+   </div>
    <button id="settings-gear" type="button" class="icon" aria-label="Settings" title="Model &amp; providers">&#9881;</button>
   </header>
   <div id="log" role="log" aria-live="polite">
@@ -515,6 +531,7 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     input=document.getElementById("text"),sendButton=document.getElementById("send"),
     providerSelect=document.getElementById("provider"),
     modelSelect=document.getElementById("model"),customModel=document.getElementById("custom-model"),
+    customBox=document.getElementById("custom-box"),customBack=document.getElementById("custom-back"),
     settingsOpen=document.getElementById("settings-open"),
     settingsGear=document.getElementById("settings-gear"),
     settingsSheet=document.getElementById("settings-sheet"),
@@ -1164,12 +1181,14 @@ function showWelcome(){
   input.focus();
 }
 
-/* The model picker is two selects: '#provider' names the providers this
+/* The model picker is two slots: '#provider' names the providers this
    deployment can run right now — 'GET /models' lists one only while it is
    switched on and has a key — and '#model' offers that provider's curated
    models, flat, with 'Custom…' last. A provider change refills '#model' with
-   its first (representative) model; 'Custom…' opens the field under the
-   selects, and the id typed there travels as 'provider/id'. */
+   its first (representative) model; 'Custom…' swaps '#model' for '#custom-box'
+   in the same slot, and the id typed there travels as 'provider/id'. The ×
+   button in that box, or Escape, swaps the list back in on the representative
+   model. */
 var PROVIDERS={ "cloudflare-workers-ai":"Workers AI", google:"Google", openai:"OpenAI",
   anthropic:"Anthropic", openrouter:"OpenRouter" };
 /* The provider ids in pi-ai's own order: the order a full id's prefix is
@@ -1195,7 +1214,8 @@ function offersProvider(provider){
 }
 function showCustom(on,focus,provider){
   if(on)customModel.placeholder=CUSTOM_HINT[provider]||"model-id";
-  customModel.classList.toggle("on",on);
+  customBox.classList.toggle("on",on);
+  modelSelect.hidden=on;
   if(on&&focus)customModel.focus();
 }
 function isCustomValue(){return modelSelect.value===CUSTOM_VALUE}
@@ -1320,6 +1340,27 @@ providerSelect.addEventListener("change",function(){
   showCustom(false,false,provider);
   setupHint.hidden=true;
   saveModel(selectedModel());
+});
+/* Back to the list from the custom field: the typed id goes, the select
+   returns in the same slot on the provider's representative model, and that
+   model is remembered. The × button and Escape both land here. */
+function backToModels(){
+  var provider=providerSelect.value;
+  if(!provider)return;
+  fillModels(provider);
+  customModel.value="";
+  showCustom(false,false,provider);
+  modelSelect.value=firstModelOf(provider);
+  modelSelect.focus();
+  setupHint.hidden=true;
+  saveModel(selectedModel());
+}
+customBack.addEventListener("click",backToModels);
+customModel.addEventListener("keydown",function(ev){
+  if(ev&&ev.key==="Escape"){
+    ev.preventDefault();
+    backToModels();
+  }
 });
 modelSelect.addEventListener("change",function(){
   var provider=providerSelect.value;
