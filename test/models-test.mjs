@@ -5,6 +5,12 @@
 //  - 설정된 프로바이더만 목록에 들어간다 (키가 있는 것 + 타깃이 기본으로 가진 것).
 //  - 모델 id 해석: 목록의 id, `<provider>/<id>`, OpenRouter 의 `vendor/model`,
 //    그 밖의 커스텀 id — 모두 같은 레지스트리에서 실제 Model 로 풀린다 (pi-durable 이 찾을 수 있게).
+//  - 런타임이 주는 builtIn 프로바이더(Workers AI)를 끄면 그 "끔"이 저장·재로드·
+//    move 뒤에도 남는다 (미설정 = 기본 켜짐과 구분된다).
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
@@ -14,7 +20,13 @@ import { KEYED_PROVIDERS, PROVIDERS, modelsFor, providerOf } from "../src/agent/
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { Agent } from "../src/agent/core.ts";
 import { ModelCatalog } from "../src/agent/registry.ts";
-import { MemorySettingsStore, ModelSettings } from "../src/agent/settings.ts";
+import {
+	MemorySettingsStore,
+	ModelSettings,
+	SqlSettingsStore,
+	defaultEnabled,
+	normalizeSettings
+} from "../src/agent/settings.ts";
 
 let passed = 0;
 const failures = [];
@@ -333,6 +345,123 @@ check(
 	ran.status === "done" && ran.model === "faux-1" && ran.text === "settings answered",
 	JSON.stringify(ran)
 );
+
+// ── Workers AI: 런타임이 주는 프로바이더를 끄면 꺼진 채로 남는다 ──────────
+// Workers AI 는 키 없이 `AI` 바인딩으로 도는 builtIn 프로바이더라 설정 전에도
+// 켜져 있다. 주인이 Settings 에서 끄면 그 "끔"은 미설정(기본 켜짐)과 구분돼야
+// 하고, 저장·재로드·move 뒤에도 꺼진 채여야 한다.
+const workersFaux = fauxProvider({
+	provider: "cloudflare-workers-ai",
+	api: "faux",
+	models: [{ id: "faux-1" }]
+});
+
+function workersSettings(store) {
+	const catalog = new ModelCatalog();
+	const settings = new ModelSettings({
+		store,
+		catalog,
+		available: ["cloudflare-workers-ai"],
+		runtimeProvider: () => workersFaux.provider
+	});
+	return { catalog, settings };
+}
+
+check(
+	"builtIn 프로바이더만 설정 전에 켜져 있다",
+	defaultEnabled("cloudflare-workers-ai") && !defaultEnabled("google") && !defaultEnabled("openrouter")
+);
+check(
+	"끈 builtIn 레코드는 normalizeSettings 가 남긴다",
+	normalizeSettings({ providers: { "cloudflare-workers-ai": { enabled: false, apiKey: "" } } }).providers[
+		"cloudflare-workers-ai"
+	]?.enabled === false
+);
+check(
+	"키 없는 keyed 프로바이더의 빈 레코드는 기존처럼 버린다",
+	normalizeSettings({ providers: { google: { enabled: false, apiKey: "" } } }).providers.google === undefined
+);
+
+const memoryStore = new MemorySettingsStore();
+const memory = workersSettings(memoryStore);
+await memory.settings.load();
+check(
+	"Workers AI 는 설정 전에도 켜져 있다",
+	memory.settings.view().providers[0]?.enabled === true && memory.catalog.modelList().models.length > 0,
+	JSON.stringify(memory.settings.view().providers)
+);
+const offView = await memory.settings.setProvider("cloudflare-workers-ai", { enabled: false });
+check(
+	"POST /settings/providers/cloudflare-workers-ai { enabled: false } 가 끈다",
+	offView.providers[0]?.enabled === false,
+	JSON.stringify(offView.providers)
+);
+check(
+	"끈 프로바이더의 모델은 /models 에서 빠진다",
+	memory.catalog.modelList().models.length === 0,
+	String(memory.catalog.modelList().models.length)
+);
+check(
+	"저장소에도 끈 레코드가 남는다 (미설정과 구분)",
+	(await memoryStore.read()).providers["cloudflare-workers-ai"]?.enabled === false,
+	JSON.stringify(await memoryStore.read())
+);
+await memory.settings.reload();
+check(
+	"재로드 뒤에도 꺼져 있다",
+	memory.settings.view().providers[0]?.enabled === false && memory.catalog.modelList().models.length === 0,
+	JSON.stringify(memory.settings.view().providers)
+);
+const onView = await memory.settings.setProvider("cloudflare-workers-ai", { enabled: true });
+check(
+	"다시 켤 수 있고 모델 목록도 돌아온다",
+	onView.providers[0]?.enabled === true && memory.catalog.modelList().models.length > 0,
+	JSON.stringify(onView.providers)
+);
+
+// SQLite(`agent_settings`)에 저장한 뒤 새 인스턴스가 시작하는 것 = 재시작·재로드.
+function sqlOver(db) {
+	return {
+		exec(query, ...bindings) {
+			const statement = db.prepare(query);
+			if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query)) {
+				const rows = statement.all(...bindings);
+				return { toArray: () => rows };
+			}
+			statement.run(...bindings);
+			return { toArray: () => [] };
+		}
+	};
+}
+
+const settingsDir = mkdtempSync(join(tmpdir(), "ownagent-settings-"));
+const settingsDb = new DatabaseSync(join(settingsDir, "settings.db"));
+const saved = workersSettings(new SqlSettingsStore(sqlOver(settingsDb)));
+await saved.settings.load();
+await saved.settings.setProvider("cloudflare-workers-ai", { enabled: false });
+const restarted = workersSettings(new SqlSettingsStore(sqlOver(settingsDb)));
+await restarted.settings.load();
+check(
+	"SQLite 에 저장한 끈 상태가 새 인스턴스 시작에도 유지된다",
+	restarted.settings.view().providers[0]?.enabled === false && restarted.catalog.modelList().models.length === 0,
+	JSON.stringify(restarted.settings.view().providers)
+);
+const snapshot = saved.settings.exported();
+check(
+	"_export 스냅샷이 끈 상태를 담는다",
+	snapshot.providers["cloudflare-workers-ai"]?.enabled === false,
+	JSON.stringify(snapshot)
+);
+const moved = workersSettings(new MemorySettingsStore());
+await moved.settings.load();
+await moved.settings.adopt(snapshot);
+check(
+	"move(adopt) 뒤에도 꺼져 있다",
+	moved.settings.view().providers[0]?.enabled === false && moved.catalog.modelList().models.length === 0,
+	JSON.stringify(moved.settings.view().providers)
+);
+settingsDb.close();
+rmSync(settingsDir, { recursive: true, force: true });
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

@@ -48,6 +48,15 @@ export interface SettingsStore {
 	write(settings: AgentSettings): Promise<void>;
 }
 
+/**
+ * Whether `id` runs before the owner touches it: a provider the runtime brings
+ * itself needs no key (`env === ""`, Workers AI on a Cloudflare deployment), so
+ * it starts on; every keyed one starts off until a key is saved.
+ */
+export function defaultEnabled(id: ProviderId): boolean {
+	return providerInfo(id).env === "";
+}
+
 /** `value` as settings this build understands, dropping anything else. */
 export function normalizeSettings(value: unknown): AgentSettings {
 	const record = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -62,7 +71,12 @@ export function normalizeSettings(value: unknown): AgentSettings {
 		const row = entry as Record<string, unknown>;
 		const apiKey = typeof row.apiKey === "string" ? row.apiKey.trim().slice(0, MAX_KEY_LENGTH) : "";
 		const enabled = row.enabled === true;
-		if (apiKey === "" && !enabled) continue;
+		// A keyed provider with no key is safe to forget: it starts off anyway.
+		// One the runtime brings starts ON, so the owner's "off" is a state of
+		// its own — dropped here, the missing record would read as untouched and
+		// the provider would come back on at the next view, reload or move.
+		const turnedOff = row.enabled === false && defaultEnabled(provider.id);
+		if (apiKey === "" && !enabled && !turnedOff) continue;
 		providers[provider.id] = { enabled, apiKey };
 	}
 	const defaultModel = typeof record.defaultModel === "string" ? record.defaultModel.trim() : "";
@@ -210,7 +224,7 @@ export class ModelSettings {
 				label: info.label,
 				env: info.env,
 				keyUrl: info.keyUrl,
-				enabled: record?.enabled ?? id === "cloudflare-workers-ai",
+				enabled: record?.enabled ?? defaultEnabled(id),
 				hasKey: (record?.apiKey ?? "") !== "",
 				builtIn: info.env === ""
 			};
@@ -234,7 +248,7 @@ export class ModelSettings {
 		// A provider that needs a key needs one to be on: a switch with none saved
 		// stays off, and saving a key switches it on unless this change said off.
 		const needsKey = info.env !== "";
-		const enabled = change.enabled ?? (apiKey !== "" ? true : (record?.enabled ?? !needsKey));
+		const enabled = change.enabled ?? (apiKey !== "" ? true : (record?.enabled ?? defaultEnabled(provider)));
 		const next: ProviderRecord = { enabled: needsKey && apiKey === "" ? false : enabled, apiKey };
 		await this.save({
 			providers: { ...this.current.providers, [provider]: next },
@@ -296,7 +310,7 @@ export class ModelSettings {
 		for (const id of this.options.available) {
 			const info = providerInfo(id);
 			const record = this.current.providers[id];
-			const enabled = record?.enabled ?? id === "cloudflare-workers-ai";
+			const enabled = record?.enabled ?? defaultEnabled(id);
 			if (!enabled) continue;
 			const provider = isKeyedProvider(id) ? this.keyedProvider(id, record?.apiKey ?? "") : this.options.runtimeProvider?.(id);
 			if (provider === undefined) continue;
