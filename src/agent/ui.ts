@@ -131,9 +131,13 @@ button{font:inherit;color:inherit}
  height:calc(52px + env(safe-area-inset-top));padding-top:env(safe-area-inset-top)}
 #topbar h1{flex:1;min-width:0;margin:0;font-size:15px;font-weight:600;white-space:nowrap;
  overflow:hidden;text-overflow:ellipsis}
-#model{flex:none;max-width:46vw;font-size:13px;color:var(--dim);background:transparent;
- border:1px solid var(--line);border-radius:8px;padding:5px 7px;cursor:pointer}
-#model:hover{color:var(--fg)}
+/* The two-step model picker: the provider a deployment can run, then that
+   provider's models. Both give up width before the name does. */
+#provider,#model{flex:0 1 auto;min-width:0;max-width:30vw;font-size:13px;color:var(--dim);
+ background:transparent;border:1px solid var(--line);border-radius:8px;padding:5px 7px;
+ cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#provider:hover,#model:hover{color:var(--fg)}
+#provider:disabled,#model:disabled{opacity:.5;cursor:default}
 #custom-model{flex:none;width:30vw;max-width:240px;display:none;font:inherit;font-size:13px;
  color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:8px;padding:5px 7px}
 #custom-model.on{display:block}
@@ -390,6 +394,16 @@ details[open]>summary{margin-bottom:8px}
  body.sb-collapsed #sidebar{display:none}
  .sheet{align-items:center}
 }
+/* On a phone the menu, the two selects and the gear share one line, so the
+   agent's name gives up its space; a custom model field takes a line of its
+   own instead of squeezing them. */
+@media (max-width:600px){
+ #topbar{flex-wrap:wrap;height:auto;min-height:calc(52px + env(safe-area-inset-top));
+  gap:6px;padding:0 8px 4px;padding-top:env(safe-area-inset-top)}
+ #topbar h1{display:none}
+ #provider,#model{flex:1 1 0;max-width:40vw}
+ #custom-model.on{flex:1 1 100%;width:auto;max-width:none;margin-bottom:6px}
+}
 </style>
 </head>
 <body>
@@ -412,6 +426,7 @@ details[open]>summary{margin-bottom:8px}
   <header id="topbar">
    <button id="sb-toggle" type="button" class="icon" aria-label="Toggle sidebar" title="Toggle sidebar">&#9776;</button>
    <h1>__NAME__</h1>
+   <select id="provider" aria-label="Select provider"></select>
    <select id="model" aria-label="Select model"></select>
    <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
     aria-label="Custom model id" placeholder="model-id">
@@ -498,6 +513,7 @@ details[open]>summary{margin-bottom:8px}
 var column=document.getElementById("column"),logEl=document.getElementById("log"),
     welcome=document.getElementById("welcome"),form=document.getElementById("form"),
     input=document.getElementById("text"),sendButton=document.getElementById("send"),
+    providerSelect=document.getElementById("provider"),
     modelSelect=document.getElementById("model"),customModel=document.getElementById("custom-model"),
     settingsOpen=document.getElementById("settings-open"),
     settingsGear=document.getElementById("settings-gear"),
@@ -1148,65 +1164,120 @@ function showWelcome(){
   input.focus();
 }
 
-/* The model picker: GET /models fills it, grouped by provider, with the models
-   this deployment has a key for and the default selected first. Each provider's
-   group ends with "Custom…", which takes any id that provider answers for — a
-   model newer than the build, or an OpenRouter one outside the short list. The
-   group supplies the provider, so the id typed is the model id alone. */
+/* The model picker is two selects: '#provider' names the providers this
+   deployment can run right now — 'GET /models' lists one only while it is
+   switched on and has a key — and '#model' offers that provider's curated
+   models, flat, with 'Custom…' last. A provider change refills '#model' with
+   its first (representative) model; 'Custom…' opens the field under the
+   selects, and the id typed there travels as 'provider/id'. */
 var PROVIDERS={ "cloudflare-workers-ai":"Workers AI", google:"Google", openai:"OpenAI",
   anthropic:"Anthropic", openrouter:"OpenRouter" };
 /* The provider ids in pi-ai's own order: the order a full id's prefix is
    matched in, and the order an id with no shape of its own falls back to. */
 var PROVIDER_ORDER=["cloudflare-workers-ai","google","openai","anthropic","openrouter"];
-/* Each provider's group ends with this entry. Choosing it says which provider
-   the model runs on, so the id typed into the field is the model id alone — no
-   provider prefix to remember, and no way to name a provider that is off. */
-var CUSTOM_PREFIX="__custom__:";
+/* The last entry of every '#model' list: the id typed into '#custom-model'
+   runs on the provider '#provider' holds. */
+var CUSTOM_VALUE="__custom__";
 var CUSTOM_HINT={"cloudflare-workers-ai":"@cf/...",openrouter:"vendor/model-id"};
-/* The provider whose id the custom field currently holds. */
-var customFor="";
-function customValue(provider){return CUSTOM_PREFIX+provider}
-function isCustomValue(value){return String(value||"").indexOf(CUSTOM_PREFIX)===0}
-function customProviderOf(value){return isCustomValue(value)?String(value).slice(CUSTOM_PREFIX.length):""}
-function groupModels(list){
-  var groups=[],byProvider={};
-  list.forEach(function(model){
-    var provider=model.provider||"";
-    var group=byProvider[provider];
-    if(!group){
-      group={provider:provider,label:PROVIDERS[provider]||provider,items:[]};
-      byProvider[provider]=group;groups.push(group);
-    }
-    group.items.push(model);
-  });
-  return groups;
+/* What 'GET /models' last said: every entry it carried (a saved custom
+   default included), the curated models the picker offers, and the providers
+   among them. */
+var listedModels=[],curatedModels=[],enabledProviders=[];
+function modelsOf(provider){
+  return curatedModels.filter(function(model){return model.provider===provider});
+}
+function firstModelOf(provider){
+  var models=modelsOf(provider);
+  return models.length?models[0].id:"";
+}
+function offersProvider(provider){
+  return provider!==""&&enabledProviders.indexOf(provider)!==-1;
 }
 function showCustom(on,focus,provider){
   if(on)customModel.placeholder=CUSTOM_HINT[provider]||"model-id";
   customModel.classList.toggle("on",on);
   if(on&&focus)customModel.focus();
 }
-/* Which provider an id belongs to, read the way the agent reads it: the
-   provider a listed id came from, our own prefix, an @cf/ id, OpenRouter's
-   vendor/model shape, and finally the first provider on offer. */
-var knownProviders={};
-function providerOfModel(id,list){
-  if(knownProviders[id])return knownProviders[id];
-  for(var i=0;i<PROVIDER_ORDER.length;i++){
-    if(id.indexOf(PROVIDER_ORDER[i]+"/")===0)return PROVIDER_ORDER[i];
+function isCustomValue(){return modelSelect.value===CUSTOM_VALUE}
+/* The provider an id belongs to, read the way the agent reads it: a model
+   '/models' lists (a saved custom default included), our own prefix, an
+   '@cf/' id, OpenRouter's 'vendor/model' shape, and finally the first
+   provider on offer. */
+function ownerOfModel(id){
+  for(var i=0;i<listedModels.length;i++){
+    if(listedModels[i].id===id&&listedModels[i].provider)return listedModels[i].provider;
+  }
+  for(var j=0;j<PROVIDER_ORDER.length;j++){
+    if(id.indexOf(PROVIDER_ORDER[j]+"/")===0)return PROVIDER_ORDER[j];
   }
   if(id.indexOf("@cf/")===0)return "cloudflare-workers-ai";
   if(id.indexOf("/")>=0)return "openrouter";
-  return list.length&&list[0].provider?list[0].provider:"";
-}
-function offersProvider(list,provider){
-  if(!provider)return false;
-  for(var i=0;i<list.length;i++)if(list[i].provider===provider)return true;
-  return false;
+  return enabledProviders.length?enabledProviders[0]:"";
 }
 /* An id without the provider's own prefix, as the custom field holds it. */
 function withoutProvider(id,provider){
   return id.indexOf(provider+"/")===0?id.slice(provider.length+1):id;
+}
+function fillProviders(){
+  providerSelect.textContent="";
+  enabledProviders.forEach(function(provider){
+    var option=document.createElement("option");
+    option.value=provider;option.textContent=PROVIDERS[provider]||provider;
+    providerSelect.appendChild(option);
+  });
+  providerSelect.disabled=enabledProviders.length===0;
+}
+/* The chosen provider's models, flat, and 'Custom…' last. */
+function fillModels(provider){
+  modelSelect.textContent="";
+  modelsOf(provider).forEach(function(model){
+    var option=document.createElement("option");
+    option.value=model.id;option.textContent=model.label||model.id;
+    modelSelect.appendChild(option);
+  });
+  var custom=document.createElement("option");
+  custom.value=CUSTOM_VALUE;custom.textContent="Custom\u2026";
+  modelSelect.appendChild(custom);
+  modelSelect.disabled=provider==="";
+}
+/* Nothing to pick: no provider is switched on. The picker holds nothing and
+   the welcome says where to turn one on. */
+function clearPicker(){
+  providerSelect.textContent="";
+  modelSelect.textContent="";
+  providerSelect.value="";modelSelect.value="";
+  providerSelect.disabled=true;modelSelect.disabled=true;
+  customModel.value="";showCustom(false,false,"");
+  setupHint.hidden=false;
+}
+/* Show 'id' where the picker can: its provider's '#model' when that provider
+   is on and names the id, its provider's 'Custom…' when the id is one the
+   provider does not list, and the first provider's representative when the id
+   belongs to a provider that is off (or there is no id at all). The custom
+   field holds the id without the provider's prefix. */
+function setModel(id){
+  id=String(id==null?"":id).trim();
+  if(!enabledProviders.length){clearPicker();return}
+  var owner=id===""?"":ownerOfModel(id);
+  if(offersProvider(owner)){
+    providerSelect.value=owner;
+    fillModels(owner);
+    var listed=curatedModels.some(function(model){return model.id===id&&model.provider===owner});
+    if(listed){
+      modelSelect.value=id;customModel.value="";showCustom(false,false,owner);
+    }else{
+      modelSelect.value=CUSTOM_VALUE;customModel.value=withoutProvider(id,owner);
+      showCustom(true,false,owner);
+    }
+    setupHint.hidden=true;
+    return;
+  }
+  var provider=enabledProviders[0];
+  providerSelect.value=provider;
+  fillModels(provider);
+  modelSelect.value=firstModelOf(provider);
+  customModel.value="";showCustom(false,false,provider);
+  setupHint.hidden=true;
 }
 function loadModels(){
   return fetch("/models",{headers:headers()}).then(function(r){
@@ -1216,100 +1287,58 @@ function loadModels(){
     }
     if(!r.ok)return;
     return r.json().then(function(data){
-      /* What the picker holds now, read before its options are rebuilt. */
-      var keptCustom=isCustomValue(modelSelect.value);
-      var keptProvider=keptCustom?customProviderOf(modelSelect.value):"";
+      /* What the picker holds now, read before its options are rebuilt: the
+         chosen model, or — for Custom… — the provider and the typed id. */
+      var keptCustom=isCustomValue();
+      var keptProvider=providerSelect.value;
       var keptRaw=keptCustom?customModel.value.trim():"";
       var keptModel=keptCustom?"":modelSelect.value;
-      var list=data.models||[];
-      /* A saved custom default is in /models too, marked custom because no
-         provider's catalog lists it. It belongs in its provider's Custom…
-         entry, not as a model the provider lists. */
-      var customDefault={};
-      list.forEach(function(model){
-        if(model.id&&model.provider)knownProviders[model.id]=model.provider;
-        if(model.id&&model.custom===true)customDefault[model.id]=model.provider;
+      listedModels=data.models||[];
+      /* True for a saved custom default: no provider's catalog lists this id,
+         so it belongs in its provider's Custom… entry, not in its list. */
+      curatedModels=listedModels.filter(function(model){return model.custom!==true});
+      enabledProviders=[];
+      curatedModels.forEach(function(model){
+        if(model.provider&&enabledProviders.indexOf(model.provider)===-1)enabledProviders.push(model.provider);
       });
-      var curated=list.filter(function(model){return !customDefault[model.id]});
-      modelSelect.textContent="";
-      groupModels(curated).forEach(function(group){
-        var optgroup=document.createElement("optgroup");
-        optgroup.label=group.label;
-        group.items.forEach(function(model){
-          var option=document.createElement("option");
-          option.value=model.id;option.textContent=model.label||model.id;
-          optgroup.appendChild(option);
-        });
-        var custom=document.createElement("option");
-        custom.value=customValue(group.provider);custom.textContent="Custom\u2026";
-        optgroup.appendChild(custom);
-        modelSelect.appendChild(optgroup);
-      });
-      /* Nothing is switched on: there is no model to hold. The id the picker
-         had a moment ago belongs to a provider that is off now, so it must not
-         come back as a custom model — the setup hint is all that is shown. */
-      if(list.length===0){
-        customModel.value="";customFor="";showCustom(false,false);modelSelect.value="";
-        setupHint.hidden=false;
-        return;
-      }
-      var fallback=data.default&&curated.some(function(model){return model.id===data.default})?data.default:"";
+      fillProviders();
+      if(!enabledProviders.length){clearPicker();return}
+      setupHint.hidden=true;
       /* A custom id picked here stays picked — with the provider it was typed
          for — for as long as that provider is still on. */
-      if(keptCustom&&keptRaw!==""&&offersProvider(curated,keptProvider)){
-        customFor=keptProvider;customModel.value=keptRaw;
-        modelSelect.value=customValue(keptProvider);
-        showCustom(true,false,keptProvider);
-        setupHint.hidden=true;
-        return;
-      }
       var wanted=keptModel||data.default||"";
-      var listed=wanted!==""&&curated.some(function(model){return model.id===wanted});
-      if(listed){
-        customModel.value="";showCustom(false,false);modelSelect.value=wanted;
-      }else if(wanted!==""){
-        /* A default (or a model chosen earlier) this list does not carry is
-           shown as the custom id it is, under the group of the provider that
-           owns it. One whose provider is off is cleared rather than read as
-           another provider's model. */
-        var provider=providerOfModel(wanted,curated);
-        if(offersProvider(curated,provider)){
-          customFor=provider;customModel.value=withoutProvider(wanted,provider);
-          modelSelect.value=customValue(provider);
-          showCustom(true,false,provider);
-        }else{
-          customModel.value="";showCustom(false,false);modelSelect.value=fallback;
-        }
-      }else{
-        customModel.value="";showCustom(false,false);modelSelect.value=fallback;
-      }
-      setupHint.hidden=true;
+      if(keptCustom&&keptRaw!=="")wanted=keptRaw.indexOf(keptProvider+"/")===0?keptRaw:keptProvider+"/"+keptRaw;
+      setModel(wanted);
     });
   }).catch(function(){});
 }
+providerSelect.addEventListener("change",function(){
+  var provider=providerSelect.value;
+  fillModels(provider);
+  modelSelect.value=firstModelOf(provider);
+  customModel.value="";
+  showCustom(false,false,provider);
+  setupHint.hidden=true;
+  saveModel(selectedModel());
+});
 modelSelect.addEventListener("change",function(){
-  if(isCustomValue(modelSelect.value)){
-    var provider=customProviderOf(modelSelect.value);
-    /* The field belongs to one provider: an id typed for another is not
-       carried over as this one's, and an empty field saves nothing. */
-    if(customFor!==provider)customModel.value="";
-    customFor=provider;
-    showCustom(true,true,provider);
-  }else{
-    showCustom(false,false);
-  }
+  var provider=providerSelect.value;
+  if(isCustomValue())showCustom(true,true,provider);
+  else showCustom(false,false,provider);
   saveModel(selectedModel());
 });
 customModel.addEventListener("change",function(){
-  if(isCustomValue(modelSelect.value))saveModel(selectedModel());
+  if(isCustomValue())saveModel(selectedModel());
 });
-/* The model the picker holds now: a listed id as it is, or a custom id with
+/* The model the picker holds now: a listed id as it is, or the typed id with
    its provider in front — the form the agent resolves (openai/gpt-6-luna).
    The typed id may already carry that prefix; it is never doubled. */
 function selectedModel(){
-  if(!isCustomValue(modelSelect.value))return modelSelect.value;
-  var provider=customProviderOf(modelSelect.value),raw=customModel.value.trim();
-  if(provider===""||raw==="")return "";
+  var provider=providerSelect.value;
+  if(!provider)return "";
+  if(!isCustomValue())return modelSelect.value;
+  var raw=customModel.value.trim();
+  if(raw==="")return "";
   return raw.indexOf(provider+"/")===0?raw:provider+"/"+raw;
 }
 /* Remember the pick as this deployment's default, so a new chat and every
