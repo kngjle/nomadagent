@@ -1561,6 +1561,9 @@ function submit(){
   if(modelSelect.value)payload.forwardedProps={model:modelSelect.value};
   if(busy)payload.forwardedProps=Object.assign(payload.forwardedProps||{},{whenBusy:"steer"});
   var out=livePanel();
+  /* A message that joins the running turn goes above the answer it steers: the
+     turn keeps drawing under the message just sent, not above it. */
+  if(busy)column.appendChild(out.el);
   setStatus(out,"Working\\u2026");
   busyNow(true);
   send(payload,out).catch(function(err){

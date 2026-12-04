@@ -10,6 +10,8 @@
 //    불러온 뒤에도(앞선 기록이 여러 개 있어도) 그런지 본다.
 //  - 실행이 그 대화(threadId)와 그 대화의 state 로 가는지도 함께 본다.
 //  - 실행 중에 보낸 메시지는 `forwardedProps.whenBusy: "steer"` 로 그 턴에 합쳐진다.
+//    그 턴이 그리는 패널은 방금 보낸 메시지 아래로 가서, 이어지는 답도 그 아래에
+//    그려지고 패널이 갈라지지 않는다.
 //  - 스트림이 끊기면 조용히 다시 붙고, 다시 받은 스냅샷에 아직 없는 방금 보낸
 //    메시지는 화면에 남는다.
 import vm from "node:vm";
@@ -105,6 +107,13 @@ class El {
 		this.text = "";
 	}
 	appendChild(node) {
+		// As in the DOM, appending a node that is already attached moves it.
+		if (node.parentNode === this) {
+			const at = this.children.indexOf(node);
+			if (at >= 0) this.children.splice(at, 1);
+		} else if (node.parentNode) {
+			node.parentNode.removeChild(node);
+		}
 		node.parentNode = this;
 		this.children.push(node);
 		return node;
@@ -324,6 +333,21 @@ function drawn() {
 }
 const seen = () => drawn().join("\u0000");
 const times = (text) => seen().split(text).length - 1;
+/** Where in the column the user's turn with `text` sits. */
+const atBubble = (text) =>
+	column.children.findIndex((node) => node.className === "turn user" && node.children.some((bubble) => bubble.text === text));
+/** Whether a turn is a live panel: an AI turn with a status line (busy or not). */
+const isPanel = (node) =>
+	node.className === "turn ai" &&
+	node.children.some((content) => content.children.some((child) => child.classList.contains("status")));
+/** Where the live panel — the last AI turn with a status line — sits. */
+const atPanel = () =>
+	column.children
+		.map((node, at) => (isPanel(node) ? at : -1))
+		.filter((at) => at >= 0)
+		.at(-1);
+/** The panels the live stream draws into. */
+const panels = () => column.children.filter(isPanel).length;
 
 // ── 새 대화에서 두 번 ───────────────────────────────────────────────────
 await send("첫 번째");
@@ -397,6 +421,7 @@ check("RUN_FINISHED 뒤에는 실행 중이 아니다 (버튼이 Send)", element
 // ── 실행 중에 보내면 그 턴에 합쳐진다 ────────────────────────────────────
 live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-2", protocolVersion: "1.0" });
 await flush();
+const panelsBefore = panels();
 await send("도중에 한마디");
 const steered = runs.at(-1);
 check(
@@ -409,6 +434,21 @@ check(
 	steered && steered.threadId === "7" && steered.messages[0].content === "도중에 한마디",
 	JSON.stringify(steered)
 );
+check(
+	"실행 중 보낸 메시지 아래로 그 턴의 패널이 이어진다",
+	atBubble("도중에 한마디") >= 0 && atBubble("도중에 한마디") < atPanel(),
+	`${atBubble("도중에 한마디")} < ${atPanel()}`
+);
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-2", role: "assistant" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-2", delta: "이어지는 조각" });
+await flush();
+check(
+	"합쳐진 턴의 답도 보낸 메시지 아래에서 이어진다",
+	seen().indexOf("도중에 한마디") < seen().indexOf("이어지는 조각"),
+	drawn().join(" | ")
+);
+check("합쳐진 턴은 패널을 더 만들지 않는다", panels() === panelsBefore, `${panelsBefore} → ${panels()}`);
+live.push({ type: "TEXT_MESSAGE_END", messageId: "m-2" });
 live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-2", outcome: { type: "success" } });
 await flush();
 

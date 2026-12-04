@@ -8,12 +8,16 @@
 //  - `Agent.subscribe`: MESSAGES_SNAPSHOT·STATE_SNAPSHOT 뒤에 실행 중인 턴을
 //    재생하고, 그 뒤의 이벤트를 이어서 준다. 중간에 끊었다가 다시 붙어도 텍스트가
 //    겹치거나 빠지지 않는다. 없는 스레드는 404 가 아니라 빈 스냅샷으로 열린다.
+//  - 한 스레드의 두 번째 실행: 실행 중에 들어온 steer/followUp 은 watch 를 더 열지
+//    않고, 앞 턴이 끝난 뒤에 한 번씩만 이벤트를 낸다. 그 턴이 take 한 steer 는
+//    실행을 새로 시작하지 않고 로그를 비운다.
+//  - `PublishingTurns`: 스레드를 한 턴씩 넘기고, release 뒤에 다음 턴이 온다.
 //  - 라우트: `POST /run` 은 Accept 에 따라 SSE(기존) / 202(JSON), `GET /threads/:id`
 //    도 Accept 에 따라 JSON / text/event-stream 이다.
 import { Agent } from "../src/agent/core.ts";
 import { handle } from "../src/agent/routes.ts";
 import { runAgentInput } from "../src/agent/agui.ts";
-import { LiveThreads } from "../src/agent/live.ts";
+import { LiveThreads, PublishingTurns } from "../src/agent/live.ts";
 import { GEMINI_MODELS } from "../src/agent/models.ts";
 
 let passed = 0;
@@ -66,6 +70,32 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 	live.end("thr", "r2");
 	late.close();
 	before.close();
+}
+
+// ── PublishingTurns: 한 스레드에 한 번에 한 턴 ─────────────────────────
+{
+	const turns = new PublishingTurns();
+	check("빈 스레드에는 쓰는 턴이 없다", turns.writes("thr") === false);
+
+	const first = await turns.enter("thr");
+	check("첫 턴은 기다리지 않는다", first.waited === false && turns.writes("thr"));
+
+	let second;
+	const waiting = turns.enter("thr").then((turn) => {
+		second = turn;
+		return turn;
+	});
+	await tick();
+	check("앞 턴이 끝나기 전에는 다음 턴이 오지 않는다", second === undefined);
+
+	first.release();
+	const secondTurn = await waiting;
+	check("앞 턴이 끝나면 다음 턴이 온다", secondTurn.waited === true && turns.writes("thr"));
+
+	secondTurn.release();
+	check("마지막 턴이 끝나면 스레드가 빈다", turns.writes("thr") === false);
+	secondTurn.release();
+	check("release 를 두 번 불러도 한 번만 센다", turns.writes("thr") === false);
 }
 
 // ── Unanswered model, one turn at a time ───────────────────────────────
@@ -306,6 +336,271 @@ function frames(response) {
 	// 끝내야 배경 턴이 정리된다 (테스트에서만 있는 손잡이).
 	await deployment.finish("끝");
 	await Promise.allSettled(background);
+}
+
+// ── 한 스레드의 두 번째 acceptedRun ──────────────────────────────────
+/**
+ * A deployment whose conversation streams like pi does: every value a run
+ * produces goes to every watch attached to the conversation, `submit()` adds
+ * the prompt and publishes the turn's first partial, and `answer()` ends the
+ * running turn and places what queued behind it.
+ *
+ * The two runs a test starts here share one conversation, so a second watch —
+ * a second `acceptedRun()` opening one of its own — would hand the same events
+ * to a second stream, and the client would draw one answer twice.
+ */
+function streamingDeployment() {
+	const entries = [];
+	const submitted = [];
+	const background = [];
+	const listeners = new Set();
+	const settled = new Map();
+	const waiters = new Map();
+	/** Prompts a busy conversation queued: placed at the end of the running turn. */
+	const queued = [];
+	/** The turn running now: what it answers and the generation it streams. */
+	let turn;
+	let stamp = 90;
+	const watches = { opened: 0, now: 0, most: 0 };
+
+	const line = (id, role, text, timestamp) => {
+		const message = { role, content: [{ type: "text", text }], timestamp: timestamp ?? id };
+		if (role === "assistant") message.usage = { input: 1, output: 1, totalTokens: 2 };
+		return { id, conversationId: 2, kind: role, model: [message] };
+	};
+	const view = () => ({
+		conversation: { id: 2 },
+		entries: [...entries],
+		docs: turn?.generation === undefined ? {} : { "pi.live": { generation: { message: turn.generation } } }
+	});
+	/** One value, handed to every watch: this is what a second watch makes duplicate. */
+	const publish = () => {
+		const value = { kind: "value", value: view(), ops: [], retired: false };
+		for (const listener of [...listeners]) void listener(value, undefined);
+	};
+	const startPartial = (text) => {
+		turn.generation = {
+			role: "assistant",
+			timestamp: (stamp += 1),
+			usage: { input: 1, output: 1, totalTokens: 2 },
+			content: [{ type: "text", text }]
+		};
+		publish();
+	};
+	const startTurn = (operationId, input, partial) => {
+		turn = { inputs: [operationId], generation: undefined };
+		entries.push(line(entries.length + 1, "user", input));
+		publish();
+		startPartial(partial);
+	};
+
+	const conversation = {
+		id: "2",
+		exists: async () => true,
+		settings: async () => ({}),
+		configure: async () => undefined,
+		setModel: async () => undefined,
+		messages: async () => [...entries],
+		entries: async () => ({ items: [...entries] }),
+		watch: async () => {
+			watches.opened += 1;
+			watches.now += 1;
+			watches.most = Math.max(watches.most, watches.now);
+			let listener;
+			let open = true;
+			return {
+				start(fn) {
+					listener = fn;
+					listeners.add(fn);
+				},
+				stop: async () => {
+					if (!open) return { kind: "stopped" };
+					open = false;
+					watches.now -= 1;
+					listeners.delete(listener);
+					return { kind: "stopped" };
+				}
+			};
+		},
+		async submit(input, options) {
+			const operationId = options?.operationId ?? `op-${submitted.length + 1}`;
+			submitted.push({ input, options });
+			if (turn === undefined) {
+				startTurn(operationId, input, submitted.length === 1 ? "하나" : "둘");
+				return { operationId };
+			}
+			// Busy: a steer and a follow-up both wait in pi's queue for the
+			// boundary that places them.
+			queued.push({ operationId, input });
+			return { operationId };
+		},
+		async wait(operationId) {
+			const done = settled.get(operationId);
+			if (done !== undefined) return done;
+			return new Promise((resolve) => waiters.set(operationId, resolve));
+		}
+	};
+
+	const agent = new Agent({
+		conversations: { create: async () => conversation, get: () => conversation, list: async () => [{ id: "2", busy: false }] },
+		threads: {
+			conversation: async (threadId) => (threadId === "thr-live" ? "2" : undefined),
+			link: async () => undefined,
+			list: async () => ["thr-live"],
+			state: async () => ({}),
+			saveState: async () => undefined,
+			titles: async () => new Map(),
+			saveTitle: async () => undefined
+		},
+		models: GEMINI_MODELS,
+		switchable: new Map(),
+		defaultModel: { provider: "fake", id: GEMINI_MODELS[0].id },
+		systemPrompt: ""
+	});
+
+	const settle = (operationId, text) => {
+		const done = { status: "done", text };
+		settled.set(operationId, done);
+		const resolve = waiters.get(operationId);
+		waiters.delete(operationId);
+		resolve?.(done);
+	};
+
+	return {
+		agent,
+		submitted,
+		watches,
+		queued: () => queued.length,
+		/** `POST /run` answered `202`, as the runtime hands it over. */
+		run(runId, text, whenBusy) {
+			return agent.acceptedRun(
+				{
+					threadId: "thr-live",
+					runId,
+					prompt: text,
+					userText: text,
+					...(whenBusy === undefined ? {} : { whenBusy })
+				},
+				(work) => background.push(work)
+			);
+		},
+		/** The turn reaches a boundary with a queued steer: pi places it into the turn. */
+		placeSteer() {
+			const item = queued.shift();
+			if (item === undefined) throw new Error("no queued prompt");
+			turn.inputs.push(item.operationId);
+			entries.push(line(entries.length + 1, "user", item.input));
+			startPartial("합친");
+		},
+		/**
+		 * The turn answers: its inputs settle, and the prompt queued behind it — if
+		 * any — is placed into the next turn, whose generation starts a moment later
+		 * (the same commits pi makes).
+		 */
+		async answer(text, nextPartial = "다음") {
+			const answering = turn;
+			if (answering === undefined) throw new Error("no turn to answer");
+			entries.push(line(entries.length + 1, "assistant", text, answering.generation?.timestamp));
+			turn = undefined;
+			for (const id of answering.inputs) settle(id, text);
+			await tick();
+			const next = queued.shift();
+			if (next === undefined) return;
+			turn = { inputs: [next.operationId], generation: undefined };
+			entries.push(line(entries.length + 1, "user", next.input));
+			await tick();
+			startPartial(nextPartial);
+		},
+		background
+	};
+}
+
+/** Every text delta of one subscription's events, in order. */
+const streamed = (events) =>
+	events.filter((event) => event.type === "TEXT_MESSAGE_CONTENT").map((event) => event.delta).join("");
+
+/**
+ * Two runs of one thread, the second admitted while the first answers. Whether
+ * the second is a `steer` placed into the next turn or a `followUp`, it
+ * publishes after the first run ends — once, and never alongside it.
+ */
+async function sequentialRuns(whenBusy) {
+	const deployment = streamingDeployment();
+	deployment.run("run-1", "첫 질문");
+	await tick();
+
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until((events) => events.some((event) => event.type === "TEXT_MESSAGE_CONTENT"));
+
+	const second = deployment.run("run-2", "도중에 한마디", whenBusy);
+	await tick();
+	await tick();
+	check(`${whenBusy}: 실행 중 두 번째 실행은 watch 를 새로 열지 않는다`, deployment.watches.most === 1, `watch ${deployment.watches.opened}회, 동시 ${deployment.watches.most}개`);
+	check(`${whenBusy}: 그 실행은 ${whenBusy} 로 접수된다`, deployment.submitted[1]?.options?.whenBusy === whenBusy, JSON.stringify(deployment.submitted[1]?.options));
+	check(`${whenBusy}: 앞 턴이 끝나기 전에는 이벤트를 내지 않는다`, deployment.submitted[1]?.options?.operationId !== undefined && watching.events.filter((event) => event.runId === "run-2").length === 0, watching.types().join(","));
+
+	await deployment.answer("하나 끝", "둘");
+	await watching.until((events) => events.some((event) => event.runId === "run-2" && event.type === "RUN_STARTED"));
+	await deployment.answer("둘 끝");
+	await watching.until((events) => events.filter((event) => event.type === "RUN_FINISHED").length >= 2);
+	await Promise.allSettled(deployment.background);
+	await watching.cancel();
+
+	const started = watching.events.map((event, at) => ({ ...event, at })).filter((event) => event.type === "RUN_STARTED");
+	const finished = watching.events.filter((event) => event.type === "RUN_FINISHED");
+	check(`${whenBusy}: 두 턴이 각각 한 번씩 시작한다`, started.length === 2 && started[0].runId === "run-1" && started[1].runId === "run-2", JSON.stringify(started.map((event) => event.runId)));
+	check(
+		`${whenBusy}: 앞 턴이 끝난 뒤에 다음 턴이 시작한다`,
+		watching.events.findIndex((event) => event.type === "RUN_FINISHED" && event.runId === "run-1") < watching.events.findIndex((event) => event.type === "RUN_STARTED" && event.runId === "run-2"),
+		watching.types().join(",")
+	);
+	check(`${whenBusy}: 두 턴이 각각 한 번씩 끝난다`, finished.length === 2 && finished[0].runId === "run-1" && finished[1].runId === "run-2", JSON.stringify(finished.map((event) => event.runId)));
+	check(
+		`${whenBusy}: 답이 겹치지 않고 한 번씩만 온다`,
+		streamed(watching.events) === "하나 끝둘 끝",
+		JSON.stringify(streamed(watching.events))
+	);
+	check(`${whenBusy}: 턴마다 watch 를 하나씩만 열고 동시에 둘은 없다`, deployment.watches.opened === 2 && deployment.watches.most === 1, `${deployment.watches.opened}회, 동시 ${deployment.watches.most}개`);
+	const after = await deployment.agent.subscribe("thr-live", new AbortController().signal);
+	const replay = frames(after);
+	await replay.until((events) => events.length >= 2);
+	check(`${whenBusy}: 끝난 두 턴은 로그에 남지 않는다`, replay.events.slice(2).length === 0, JSON.stringify(replay.types()));
+	await replay.cancel();
+	check(
+		`${whenBusy}: 두 번째 실행도 자기 operationId 로 202 를 받는다`,
+		second.threadId === "thr-live" && second.runId === "run-2" && second.operationId === deployment.submitted[1]?.options?.operationId,
+		JSON.stringify(second)
+	);
+}
+
+{
+	await sequentialRuns("steer");
+	await sequentialRuns("followUp");
+}
+
+// ── 실행 중 턴이 take 한 steer ─────────────────────────────────────
+{
+	const deployment = streamingDeployment();
+	deployment.run("run-1", "첫 질문");
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until((events) => events.some((event) => event.type === "TEXT_MESSAGE_CONTENT"));
+
+	deployment.run("run-2", "아 잠깐만", "steer");
+	await tick();
+	// The turn reaches a boundary and takes the steer: it answers both prompts.
+	deployment.placeSteer();
+	await tick();
+	await deployment.answer("합친 답");
+	await watching.until((events) => events.some((event) => event.type === "RUN_FINISHED"));
+	await Promise.allSettled(deployment.background);
+	await watching.cancel();
+
+	check("턴이 take 한 steer 는 따로 실행을 시작하지 않는다", watching.events.filter((event) => event.type === "RUN_STARTED").length === 1, watching.types().join(","));
+	check("합쳐진 턴은 한 번만 끝난다", watching.events.filter((event) => event.type === "RUN_FINISHED").length === 1, watching.types().join(","));
+	check("합쳐진 턴의 답도 한 번씩만 온다", streamed(watching.events) === "하나합친 답", JSON.stringify(streamed(watching.events)));
+	check("합쳐진 steer 를 위해 watch 를 더 열지 않는다", deployment.watches.opened === 1 && deployment.watches.most === 1, `${deployment.watches.opened}회, 동시 ${deployment.watches.most}개`);
+	check("합쳐진 실행은 202 를 받고 기다린다", deployment.submitted[1]?.options?.whenBusy === "steer" && deployment.queued() === 0, JSON.stringify(deployment.submitted[1]?.options));
 }
 
 // ── 라우트 ─────────────────────────────────────────────────────────────

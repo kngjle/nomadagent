@@ -34,7 +34,7 @@ import {
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
-import { LiveThreads } from "./live.ts";
+import { LiveThreads, PublishingTurns } from "./live.ts";
 import {
 	SSE_HEADERS,
 	SUBSCRIBE_HEADERS,
@@ -57,6 +57,13 @@ export interface ConversationSettled {
 	readonly reason?: string;
 	/** The answer's text, for a run that answered. */
 	readonly text?: string;
+}
+
+/** A run's conversation, the model its turn runs on, and the prompt pi admitted. */
+interface AdmittedTurn {
+	readonly conversation: AgentConversation;
+	readonly model: string;
+	readonly operationId: string;
 }
 
 /** What one prompt may do to a conversation that is already running, in pi's words. */
@@ -186,6 +193,8 @@ export class Agent {
 	private readonly packageExtensions: PackageExtensions | undefined;
 	/** The turns running in this process, and the streams following them. */
 	private readonly live = new LiveThreads();
+	/** Which run of a thread writes its events now: one turn at a time. */
+	private readonly turns = new PublishingTurns();
 
 	constructor(options: AgentOptions) {
 		this.options = options;
@@ -424,6 +433,13 @@ export class Agent {
 	 * whether or not anyone is still connected. A client that is connected reads
 	 * it from the thread's `text/event-stream`; one that left finds it in the
 	 * transcript.
+	 *
+	 * One run of a thread writes the thread's events at a time
+	 * (`PublishingTurns`): a prompt sent while another run of the thread is
+	 * answering joins that turn (`whenBusy: "steer"`) or waits in pi's queue
+	 * behind it (`followUp`), and publishes a turn of its own only once the
+	 * thread comes to it. Either way its prompt is admitted before this answer,
+	 * so the turn survives a client that goes away.
 	 */
 	acceptedRun(input: AgentRun, waitUntil: (work: Promise<unknown>) => void): AcceptedRun {
 		const operationId = input.operationId ?? crypto.randomUUID();
@@ -432,13 +448,160 @@ export class Agent {
 		// right after this answer replays the turn from its `RUN_STARTED`.
 		this.live.begin(run.threadId, run.runId);
 		waitUntil(
-			this.runAgent(run, async (event) => this.live.publish(run.threadId, run.runId, event), new AbortController().signal)
-				.catch((error: unknown) => {
-					console.error("background run failed:", error);
-				})
-				.finally(() => this.live.end(run.threadId, run.runId))
+			this.acceptedTurn(run).catch((error: unknown) => {
+				console.error("background run failed:", error);
+			})
 		);
 		return { threadId: run.threadId, runId: run.runId, operationId };
+	}
+
+	/**
+	 * One `202` run, from its admitted prompt to the end of its log.
+	 *
+	 * A thread has one run writing its events at a time. A run that finds one
+	 * writing admits its prompt at once — pi queues it behind that turn — and
+	 * then waits for the thread to come to it; the other runs take the thread
+	 * before admitting, so the watch listens before pi runs anything the client
+	 * is to see.
+	 *
+	 * A prompt the running turn took (a `steer` that reached it) has nothing of
+	 * its own to publish — that turn writes its answer — so this run only waits
+	 * for its settlement, and leaves its log empty.
+	 */
+	private async acceptedTurn(run: AgentRun): Promise<void> {
+		const publish = async (event: AgUiEvent): Promise<void> => {
+			this.live.publish(run.threadId, run.runId, event);
+		};
+		let release: (() => void) | undefined;
+		try {
+			if (!this.turns.writes(run.threadId)) {
+				const thread = await this.turns.enter(run.threadId);
+				release = thread.release;
+				await this.runAgent(run, publish, new AbortController().signal);
+				return;
+			}
+
+			const turn = await this.beginTurn({
+				threadId: run.threadId,
+				title: run.userText,
+				prompt: run.prompt,
+				...(run.model === undefined ? {} : { model: run.model }),
+				operationId: run.operationId,
+				...(run.whenBusy === undefined ? {} : { whenBusy: run.whenBusy })
+			});
+			// The wait is set up before the turn is taken: a prompt the running turn
+			// took settles with it, and that settlement is what tells this run it has
+			// nothing to publish.
+			const settled = turn.conversation.wait(turn.operationId);
+			const thread = await this.turns.enter(run.threadId);
+			release = thread.release;
+			if (await settledMeanwhile(settled)) return;
+			await this.publishTurn(run, turn, settled, publish);
+		} finally {
+			// The log closes before the thread's next turn writes into it.
+			this.live.end(run.threadId, run.runId);
+			release?.();
+		}
+	}
+
+	/**
+	 * Publish a turn whose prompt was already admitted, on the thread's live log:
+	 * its `RUN_STARTED`, the state it merges, the conversation's watch, and its
+	 * answer, until the turn settles. The caller holds the thread's turn, so this
+	 * is the thread's only watch while it runs.
+	 *
+	 * The watch is attached after the prompt is admitted: its first value is the
+	 * conversation as it is then — a generation that already started included —
+	 * so nothing the model wrote before the turn was taken is lost, and nothing
+	 * it wrote is reported twice.
+	 */
+	private async publishTurn(
+		run: AgentRun,
+		turn: AdmittedTurn,
+		settled: Promise<ConversationSettled>,
+		publish: (event: AgUiEvent) => Promise<void>
+	): Promise<void> {
+		const stream = new AgUiStream(publish);
+		let watch: ConversationWatch | undefined;
+		let merged: Record<string, unknown> = {};
+		// The turn ends with its own settlement: a frame from the watch that
+		// arrives after it is the thread's next turn, which publishes that turn.
+		let writing = true;
+		try {
+			await stream.start(run);
+			const state = await this.options.threads.state(run.threadId);
+			merged = run.state === undefined ? state : { ...state, ...run.state };
+			await stream.snapshot(merged);
+			// The transcript already holds every earlier turn's tool results. Mark
+			// them before the watch is attached, so neither the watch's first window
+			// nor the transcript read at the end reports them again.
+			stream.seedResults(await turn.conversation.messages());
+			watch = await turn.conversation.watch();
+			watch.start(async (call) => {
+				if (call.kind !== "value" || !writing) return;
+				await stream.sync(call.value);
+			});
+			await stream.openGeneration();
+
+			const result = await settled;
+			writing = false;
+			await watch.stop();
+			watch = undefined;
+			await this.finishTurn(run, turn, stream, merged, result);
+		} catch (error) {
+			writing = false;
+			await stream.close().catch(() => undefined);
+			await stream.finish({
+				type: "RUN_ERROR",
+				message: error instanceof Error ? error.message : String(error),
+				code: "runtime_error"
+			});
+		} finally {
+			writing = false;
+			await watch?.stop().catch(() => undefined);
+		}
+	}
+
+	/**
+	 * Close a run with the answer the transcript holds, the thread's state and the
+	 * run's terminal event, in the order AG-UI expects them.
+	 */
+	private async finishTurn(
+		run: AgentRun,
+		turn: AdmittedTurn,
+		stream: AgUiStream,
+		merged: Record<string, unknown>,
+		settled: ConversationSettled
+	): Promise<void> {
+		const entries = await turn.conversation.messages();
+		if (settled.status === "done") {
+			await stream.settle(entries, settled.text ?? "");
+		}
+		await stream.close();
+
+		const next = { ...merged, lastRun: run.runId, model: turn.model };
+		await this.options.threads.saveState(run.threadId, next);
+		await stream.delta(stateDelta(merged, next));
+
+		if (settled.status === "done") {
+			const event: AgUiEvent = {
+				type: "RUN_FINISHED",
+				threadId: run.threadId,
+				runId: run.runId,
+				result: settled.text ?? "",
+				outcome: { type: "success" }
+			};
+			const usage = usageOf(entries);
+			if (usage !== undefined) event.usage = usage;
+			await stream.finish(event);
+			return;
+		}
+
+		await stream.finish({
+			type: "RUN_ERROR",
+			message: failureDetail(entries) ?? settled.reason ?? "run_failed",
+			code: settled.reason ?? "run_failed"
+		});
 	}
 
 	/**
@@ -523,7 +686,6 @@ export class Agent {
 		const stream = new AgUiStream(send);
 		let watch: ConversationWatch | undefined;
 		let merged: Record<string, unknown> = {};
-		let model = this.options.defaultModel.id;
 		try {
 			await stream.start(input);
 
@@ -534,7 +696,7 @@ export class Agent {
 				threadId: input.threadId,
 				title: input.userText,
 				prompt: input.prompt,
-				model: input.model,
+				...(input.model === undefined ? {} : { model: input.model }),
 				...(input.operationId === undefined ? {} : { operationId: input.operationId }),
 				...(input.whenBusy === undefined ? {} : { whenBusy: input.whenBusy }),
 				beforeSubmit: async ({ conversation }) => {
@@ -556,41 +718,11 @@ export class Agent {
 					await stream.openGeneration();
 				}
 			});
-			model = turn.model;
 			// The client hanging up ends only the wait: pi keeps the run going.
 			const settled = await turn.conversation.wait(turn.operationId, signal);
 			await watch?.stop();
 			watch = undefined;
-
-			const entries = await turn.conversation.messages();
-			if (settled.status === "done") {
-				await stream.settle(entries, settled.text ?? "");
-			}
-			await stream.close();
-
-			const next = { ...merged, lastRun: input.runId, model };
-			await this.options.threads.saveState(input.threadId, next);
-			await stream.delta(stateDelta(merged, next));
-
-			if (settled.status === "done") {
-				const event: AgUiEvent = {
-					type: "RUN_FINISHED",
-					threadId: input.threadId,
-					runId: input.runId,
-					result: settled.text ?? "",
-					outcome: { type: "success" }
-				};
-				const usage = usageOf(entries);
-				if (usage !== undefined) event.usage = usage;
-				await stream.finish(event);
-				return;
-			}
-
-			await stream.finish({
-				type: "RUN_ERROR",
-				message: failureDetail(entries) ?? settled.reason ?? "run_failed",
-				code: settled.reason ?? "run_failed"
-			});
+			await this.finishTurn(input, turn, stream, merged, settled);
 		} catch (error) {
 			// A client that hung up is not a run failure: there is nobody to tell.
 			if (signal.aborted) return;
@@ -637,7 +769,7 @@ export class Agent {
 			readonly conversation: AgentConversation;
 			readonly model: string;
 		}) => Promise<void>;
-	}): Promise<{ conversation: AgentConversation; model: string; operationId: string }> {
+	}): Promise<AdmittedTurn> {
 		const conversation = await this.conversationForThread(input.threadId);
 		const model = await this.useModel(conversation, input.model);
 		await this.rememberTitle(input.threadId, input.title);
@@ -745,6 +877,30 @@ export class Agent {
 		if (agent.thinkingLevel === wanted) return;
 		await conversation.configure({ thinkingLevel: wanted });
 	}
+}
+
+/**
+ * Whether `settled` has already resolved.
+ *
+ * The wait of a prompt that joined a running turn resolves with that turn's
+ * end, so by the time the thread comes to the run it has. One turn of the loop
+ * is enough for its waiter to be told — a settled promise's callback runs
+ * before a timer's — and a run of its own cannot answer that fast.
+ */
+async function settledMeanwhile(settled: Promise<ConversationSettled>): Promise<boolean> {
+	let arrived = false;
+	await Promise.race([
+		settled.then(
+			() => {
+				arrived = true;
+			},
+			() => {
+				arrived = true;
+			}
+		),
+		new Promise<void>((resolve) => setTimeout(resolve, 0))
+	]);
+	return arrived;
 }
 
 /**

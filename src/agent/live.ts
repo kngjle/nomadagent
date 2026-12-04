@@ -121,6 +121,69 @@ class Subscriber implements LiveSubscription {
 }
 
 /**
+ * The turns of each thread that write its live events, one at a time.
+ *
+ * `POST /run` answered `202` admits its prompt to pi at once, but a thread's
+ * events have one writer: the run that holds the thread's turn. Two runs that
+ * both wrote — a second `acceptedRun()` opening a watch of its own on the same
+ * conversation, say — would publish every event of the conversation twice, and
+ * a client would draw one answer as two. So a run asks for the turn with
+ * `enter()`, which waits for the turn in progress, and gives it back with
+ * `release()` once it has written its last event.
+ */
+export class PublishingTurns {
+	/** Each thread's queue: the turn last asked for, and how many are in it. */
+	private readonly threads = new Map<string, { tail: Promise<void>; waiting: number }>();
+
+	/** Whether a turn of this thread holds it or waits for it now. */
+	writes(threadId: string): boolean {
+		return (this.threads.get(threadId)?.waiting ?? 0) > 0;
+	}
+
+	/**
+	 * Wait for this thread's earlier turns, then hold it. `waited` says whether
+	 * another turn held the thread when this one asked — a run admitted while
+	 * one was writing. Every call must `release()`, a turn that writes nothing
+	 * included, or the runs behind it wait forever.
+	 */
+	async enter(threadId: string): Promise<PublishingTurn> {
+		const known = this.threads.get(threadId);
+		const entry = known ?? { tail: Promise.resolve(), waiting: 0 };
+		if (known === undefined) this.threads.set(threadId, entry);
+		const waited = entry.waiting > 0;
+		const previous = entry.tail;
+		entry.waiting += 1;
+		let finish!: () => void;
+		const mine = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		// This turn's place in the queue: the next one waits for this one's end.
+		entry.tail = previous.then(() => mine);
+		await previous;
+
+		let held = true;
+		return {
+			waited,
+			release: () => {
+				if (!held) return;
+				held = false;
+				entry.waiting -= 1;
+				finish();
+				if (entry.waiting === 0 && this.threads.get(threadId) === entry) this.threads.delete(threadId);
+			}
+		};
+	}
+}
+
+/** One thread's turn, as `PublishingTurns.enter()` hands it over. */
+export interface PublishingTurn {
+	/** Whether another turn held the thread when this one asked for it. */
+	readonly waited: boolean;
+	/** Give the thread to the turn waiting behind this one. Idempotent. */
+	release(): void;
+}
+
+/**
  * Every thread's live turns, in the one process that runs the agent. One
  * instance per `Agent`: the events of a turn and the streams following it are
  * the same conversation's, and no other deployment's request reaches them.
