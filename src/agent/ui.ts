@@ -11,7 +11,9 @@
  * insets of a notched phone. Light and dark follow the system. Picking a
  * conversation follows it from `GET /threads/:id` with `Accept:
  * text/event-stream`: the stored transcript and state arrive as the stream's
- * first events, and every event of a run on that thread follows as it happens.
+ * first events — the transcript drawn as the conversation, the state kept for
+ * the next run rather than opening a turn — and every event of a run on that
+ * thread follows as it happens.
  *
  * Answers are rendered as escaped markdown — headings, emphasis, inline and
  * fenced code (with a copy button per block), lists, quotes, tables and
@@ -849,6 +851,14 @@ function patch(doc,ops){
   });
   return root;
 }
+/* The thread's state belongs to the page, not to a turn: a snapshot replaces
+   it and a delta patches it, and neither draws anything. It is merged without
+   opening a panel, so the STATE_SNAPSHOT that opens a stored conversation
+   leaves that conversation idle instead of handing the composer a Stop. */
+function mergeState(ev){
+  if(ev.type==="STATE_SNAPSHOT")state=ev.snapshot===undefined?{}:ev.snapshot;
+  else state=patch(state,ev.delta);
+}
 
 function tokens(usage){
   if(!usage)return "";
@@ -927,10 +937,8 @@ function event(ev,out){
     result.result.hidden=!result.result.textContent;
     result.summary.textContent="Tool \\u00b7 "+result.name+" \\u00b7 result";
     bottom();
-  }else if(type==="STATE_SNAPSHOT"){
-    state=ev.snapshot===undefined?{}:ev.snapshot;
-  }else if(type==="STATE_DELTA"){
-    state=patch(state,ev.delta);
+  }else if(type==="STATE_SNAPSHOT"||type==="STATE_DELTA"){
+    mergeState(ev);
   }else if(type==="ACTIVITY_SNAPSHOT"){
     activityBlock(out,ev.messageId,ev.activityType,ev.content,ev.replace);
   }else if(type==="ACTIVITY_DELTA"){
@@ -1509,8 +1517,26 @@ function live(ev,id){
       userTurn(text);return true;
     });
     welcome.hidden=column.children.length>1;
+    /* The snapshot is the conversation as stored, not a turn being received:
+       whatever the page was drawing belongs to the conversation left behind.
+       A turn still running on this thread replays its RUN_STARTED right after
+       the snapshot, and that is what turns the Stop button back on. */
+    busyNow(false);
     return;
   }
+  /* The stored state rides along with the transcript and arrives as
+     STATE_SNAPSHOT, with later changes as STATE_DELTA. Neither is a turn's
+     event, so neither opens a panel: an idle conversation opened from the
+     sidebar keeps its messages and its Send button, not an empty turn and a
+     Stop that has nothing to stop. */
+  if(ev&&(ev.type==="STATE_SNAPSHOT"||ev.type==="STATE_DELTA")){
+    mergeState(ev);
+    return;
+  }
+  /* A turn this page already ended (a stop the agent answered without a
+     RUN_FINISHED, and then that event arriving late): there is no panel to
+     finish and nothing running, so it draws nothing. */
+  if(ev&&ev.type==="RUN_FINISHED"&&!liveOut&&!busy)return;
   var out=livePanel();
   event(ev,out);
   if(ev&&ev.type==="RUN_STARTED")busyNow(true);
@@ -1604,13 +1630,34 @@ function stopRun(id){
 /* Stop: the turn ends where it is and keeps the text it wrote. Its
    RUN_FINISHED arrives on the subscription, which clears the panel and gives
    the composer its Send button back. */
+/* How long a stopped turn's RUN_FINISHED still has to arrive before the page
+   ends the panel itself. */
+var STOP_GRACE=1000;
+/* End a panel whose stop the agent answered with an idle conversation, so no
+   RUN_FINISHED is on its way: the turn it no longer has, a stop that raced the
+   turn's own end, an event that was lost. The panel keeps the answer it wrote
+   and says Stopped when it wrote none, and the composer gets its Send back —
+   unless the page moved on (another conversation, another turn) meanwhile, or
+   RUN_FINISHED ended the panel first. */
+function endStopped(panel,id){
+  setTimeout(function(){
+    if(threadId!==id||stoppedPanel!==panel)return;
+    var current=liveOut===panel;
+    stoppedPanel=null;
+    if(!panel.text&&!panel.failed)line(panel,"note","Stopped");
+    settle(panel);
+    if(current){liveOut=null;busyNow(false);loadThreads()}
+  },STOP_GRACE);
+}
 function stopTurn(){
   if(aborting||!busy)return;
   aborting=true;
-  if(liveOut){stoppedPanel=liveOut;setStatus(liveOut,"Stopping\\u2026")}
+  var panel=liveOut;
+  if(panel){stoppedPanel=panel;setStatus(panel,"Stopping\\u2026")}
   var id=threadId;
   stopRun(id).then(function(){
     aborting=false;
+    if(panel)endStopped(panel,id);
   },function(err){
     /* The turn could not be stopped: it is still running, so its panel keeps
        drawing and the composer keeps its Stop. The failed stop is shown in it. */

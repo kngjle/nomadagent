@@ -15,6 +15,9 @@
 //    방금 보낸 메시지 아래에서 그려진다).
 //  - 스트림이 끊기면 조용히 다시 붙고, 다시 받은 스냅샷에 아직 없는 방금 보낸
 //    메시지는 화면에 남는다.
+//  - 기존(idle) 대화를 열면 MESSAGES_SNAPSHOT 뒤에 오는 STATE_SNAPSHOT 이 턴을
+//    열지 않아 빈 패널도, Stop 버튼도 생기지 않는다. 서버에 끝낼 턴이 없어
+//    RUN_FINISHED 가 오지 않아도 Stop 이 Stopping 에 갇히지 않는다.
 import vm from "node:vm";
 import { page } from "../src/agent/ui.ts";
 
@@ -399,6 +402,25 @@ item?.dispatch("click");
 await flush();
 check("대화를 열면 스트림으로 한 번에 받는다", requests.includes("/threads/7") && opened.at(-1) === "7", requests.join(","));
 check("받은 스냅샷이 기록을 그린다", seen().includes("예전 답 둘") && seen().includes("예전 질문 하나"), drawn().join(" | "));
+// 기존(idle) 대화: MESSAGES_SNAPSHOT 뒤의 STATE_SNAPSHOT 은 턴이 아니다.
+check(
+	"기존 대화를 열면 버튼이 Send — Stop 이 아니다",
+	element("send").getAttribute("aria-label") === "Send",
+	element("send").getAttribute("aria-label")
+);
+check(
+	"기존 대화를 열어도 빈 턴 패널을 만들지 않는다",
+	panels() === 0,
+	`${panels()}개 패널: ${drawn().join(" | ")}`
+);
+check("STATE_SNAPSHOT 만으로는 턴의 상태 줄도 그리지 않는다", !seen().includes("Working"), drawn().join(" | "));
+element("send").dispatch("click");
+await flush();
+check(
+	"idle 대화에서 빈 버튼을 눌러도 abort 를 부르지 않는다",
+	calls.filter((call) => call.startsWith("abort:")).length === 0,
+	calls.join(",")
+);
 
 await send("세 번째");
 const third = runs.at(-1);
@@ -532,6 +554,22 @@ live.push({ type: "TEXT_MESSAGE_END", messageId: "m-3" });
 live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-3", outcome: { type: "success" } });
 await flush();
 check("다시 붙은 스트림의 답도 그려진다", seen().includes("이어지는 답"), drawn().join(" | "));
+
+// ── 서버에 끝낼 턴이 없어 RUN_FINISHED 가 오지 않아도 Stopping 에 갇히지 않는다 ──
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-lost", protocolVersion: "1.0" });
+await flush();
+check("실행 중에는 버튼이 Stop", button.getAttribute("aria-label") === "Stop", button.getAttribute("aria-label"));
+button.dispatch("click");
+await flush();
+check("Stop 을 누르면 Stopping 이라고 보여 준다", seen().includes("Stopping"), drawn().join(" | "));
+await new Promise((resolve) => setTimeout(resolve, 1200));
+check(
+	"RUN_FINISHED 가 없어도 Stopping 에 갇히지 않는다 (버튼이 Send)",
+	button.getAttribute("aria-label") === "Send",
+	button.getAttribute("aria-label")
+);
+check("그 턴은 Stopped 로 남는다", seen().includes("Stopped"), drawn().join(" | "));
+check("Stopping 은 지워진다", !seen().includes("Stopping"), drawn().join(" | "));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
