@@ -163,10 +163,15 @@ function catalogModels(
 	return ordered;
 }
 
-/** The representative model for each provider, in picker order. */
+/**
+ * The representative model for each provider, in picker order. Google and
+ * Workers AI lead with the model a new, free-tier project can call today:
+ * a fresh Gemini project answers 404 for the older 2.5 ids, and Workers AI's
+ * free plan runs Gemma rather than the larger gpt-oss ids.
+ */
 const REPRESENTATIVE: Record<ProviderId, string> = {
-	"cloudflare-workers-ai": "@cf/openai/gpt-oss-120b",
-	google: "gemini-2.5-flash",
+	"cloudflare-workers-ai": "@cf/google/gemma-4-26b-a4b-it",
+	google: "gemini-3.5-flash-lite",
 	openai: "gpt-5.4",
 	anthropic: "claude-sonnet-4-6",
 	openrouter: "anthropic/claude-sonnet-5.5"

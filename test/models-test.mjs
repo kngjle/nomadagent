@@ -43,8 +43,8 @@ check(
 const google = modelsFor(["google"]);
 check("Google 목록은 pi-ai 카탈로그에서 온다 (flash·pro 전체)", google.length >= 15, String(google.length));
 check(
-	"Google 의 대표 모델 gemini-2.5-flash 가 맨 위에 있다",
-	google[0].id === "gemini-2.5-flash" && google[0].label === "Gemini 2.5 Flash",
+	"Google 의 대표 모델 gemini-3.5-flash-lite 가 맨 위에 있다",
+	google[0].id === "gemini-3.5-flash-lite" && google[0].label === "Gemini 3.5 Flash Lite",
 	JSON.stringify(google[0])
 );
 check(
@@ -106,7 +106,7 @@ const sources = [
 const catalog = new ModelCatalog(sources);
 const list = catalog.modelList();
 
-check("기본 모델은 첫 프로바이더의 대표 모델", list.default === "gemini-2.5-flash", list.default);
+check("기본 모델은 첫 프로바이더의 대표 모델", list.default === "gemini-3.5-flash-lite", list.default);
 check("목록은 등록된 프로바이더의 모델을 모두 담는다", list.models.length === modelsFor(["google", "openai", "openrouter"]).length);
 
 const listed = catalog.resolve("gemini-2.5-pro");

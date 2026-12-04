@@ -198,10 +198,10 @@ below the stable models:
 
 | Provider | Representative | Models |
 |---|---|---|
-| Google | `gemini-2.5-flash` | every Gemini chat model in pi-ai's catalog |
+| Google | `gemini-3.5-flash-lite` | every Gemini chat model in pi-ai's catalog |
 | Anthropic | `claude-sonnet-4-6` | every Claude chat model |
 | OpenAI | `gpt-5.4` | every GPT/o-series chat model |
-| Workers AI | `@cf/openai/gpt-oss-120b` | the `@cf/…` chat models pi-ai's catalog lists |
+| Workers AI | `@cf/google/gemma-4-26b-a4b-it` | the `@cf/…` chat models pi-ai's catalog lists |
 | OpenRouter | `anthropic/claude-sonnet-5.5` | its catalog, minus pi-ai's `~…-latest` aliases |
 
 The representative of the first provider you switch on becomes the default model. `GET /models`
@@ -209,9 +209,9 @@ lists only the providers that are switched on (and Workers AI on `cf`), each mod
 that runs it:
 
 ```json
-{ "default": "gemini-2.5-flash",
+{ "default": "gemini-3.5-flash-lite",
   "models": [
-    { "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "provider": "google" },
+    { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite", "provider": "google" },
     { "id": "gemini-4-neon", "label": "Gemini 4 Neon", "provider": "google" }
   ] }
 ```
@@ -219,7 +219,7 @@ that runs it:
 **Any model id runs.** `forwardedProps.model`, a saved default and a conversation's stored model
 each take:
 
-- a listed id — `gemini-2.5-flash`, `@cf/qwen/qwen3.8-27b`, `anthropic/claude-sonnet-5.5`.
+- a listed id — `gemini-3.5-flash-lite`, `@cf/qwen/qwen3.8-27b`, `anthropic/claude-sonnet-5.5`.
   A listed id wins, so the picker always resolves to the model it shows;
 - `<provider>/<model-id>` — `openai/gpt-5.4`, `openrouter/x-ai/grok-4.7`, `google/gemini-4-neon`;
 - anything else as a custom id — a model newer than this build. It runs on the provider it names, on

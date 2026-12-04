@@ -173,7 +173,7 @@ try {
 	check("/_import 가 대화를 복원한다", imported.ok && importedBody.conversations === 1, JSON.stringify(importedBody));
 	check("/_import 가 프로바이더 설정도 복원한다", importedBody.settings === 1, JSON.stringify(importedBody));
 	const models = await (await fetch(`${a.url}/models`, { headers: auth })).json();
-	check("기본 모델은 Google 의 대표 모델 gemini-2.5-flash", models.default === "gemini-2.5-flash", JSON.stringify(models));
+	check("기본 모델은 Google 의 대표 모델 gemini-3.5-flash-lite", models.default === "gemini-3.5-flash-lite", JSON.stringify(models));
 	const settingsAfterImport = await (await fetch(`${a.url}/settings`, { headers: auth })).json();
 	check(
 		"복원한 키는 저장되었다고만 나온다",
