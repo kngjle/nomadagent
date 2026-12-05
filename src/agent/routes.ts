@@ -16,6 +16,7 @@ import { extensionPath, type ExtensionsState } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
 import type { McpState } from "./mcp.ts";
 import { isSnapshot, type ImportResult, type Snapshot } from "./ownership.ts";
+import { NO_MODEL_MESSAGE, type ProviderChange, type SettingsView } from "./settings.ts";
 import { page } from "./ui.ts";
 
 /** One conversation in the agent — one thread, in AG-UI's words — as the thread list shows it. */
@@ -63,7 +64,13 @@ export interface AcceptedRun {
 /** What the routes need from the runtime: the agent, as an HTTP caller sees it. */
 export interface AgentApi {
 	/** The models `GET /models` lists, with this deployment's default. */
-	modelList(): { default: string; models: readonly ModelInfo[] };
+	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
+	/** `GET /settings`: the providers this deployment offers, what is saved, and the models. */
+	providerSettings(): Promise<SettingsView>;
+	/** `POST` or `PUT /settings/providers/:id`: switch a provider on or off, or save its key. */
+	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
+	/** `POST /settings/model`: the model a new conversation starts on. */
+	setDefaultModel(model: string): Promise<SettingsView>;
 	/** `GET /threads`: the newest threads, each with the conversation behind it. */
 	listThreads(): Promise<ThreadInfo[]>;
 	/** `GET /extensions`: the bundled package extensions and the MCP servers, as one list. */
@@ -135,7 +142,7 @@ export interface RouteEnv {
 /** The CORS headers every response carries, so a browser client can call in. */
 export const CORS = {
 	"Access-Control-Allow-Origin": "*",
-	"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+	"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
 	"Access-Control-Allow-Headers": "Content-Type, Accept, Authorization"
 };
 
@@ -282,6 +289,8 @@ export async function handle(
 	// instead of the agent's data.
 	const guarded =
 		(url.pathname === "/models" && request.method === "GET") ||
+		url.pathname === "/settings" ||
+		url.pathname.startsWith("/settings/") ||
 		(url.pathname === "/threads" && request.method === "GET") ||
 		(url.pathname.startsWith("/threads/") && (request.method === "GET" || request.method === "POST")) ||
 		(url.pathname === "/run" && request.method === "POST") ||
@@ -296,7 +305,52 @@ export async function handle(
 	}
 
 	if (url.pathname === "/models" && request.method === "GET") {
-		return Response.json(agent.modelList());
+		return Response.json(await agent.modelList());
+	}
+
+	// What the owner set up: which providers are on, that a key is saved (never
+	// the key), and the models those providers offer. The web UI's settings sheet
+	// reads this and writes it below; nothing about a key comes from an env.
+	if (url.pathname === "/settings" && request.method === "GET") {
+		return Response.json(await agent.providerSettings());
+	}
+
+	const providerRoute = /^\/settings\/providers\/([^/]+)$/.exec(url.pathname);
+	if (providerRoute !== null && (request.method === "POST" || request.method === "PUT")) {
+		const id = decodeURIComponent(providerRoute[1] ?? "");
+		const body = await jsonBody(request);
+		if ("error" in body) return Response.json({ error: body.error }, { status: 400 });
+		const change: { enabled?: boolean; apiKey?: string } = {};
+		if (body.value.enabled !== undefined) {
+			if (typeof body.value.enabled !== "boolean") {
+				return Response.json({ error: "enabled must be a boolean" }, { status: 400 });
+			}
+			change.enabled = body.value.enabled;
+		}
+		if (body.value.apiKey !== undefined) {
+			if (typeof body.value.apiKey !== "string") {
+				return Response.json({ error: "apiKey must be a string" }, { status: 400 });
+			}
+			change.apiKey = body.value.apiKey;
+		}
+		try {
+			return Response.json(await agent.setProvider(id, change));
+		} catch (error) {
+			return Response.json({ error: message(error) }, { status: 400 });
+		}
+	}
+
+	if (url.pathname === "/settings/model" && request.method === "POST") {
+		const body = await jsonBody(request);
+		if ("error" in body) return Response.json({ error: body.error }, { status: 400 });
+		if (typeof body.value.model !== "string") {
+			return Response.json({ error: "model must be a string" }, { status: 400 });
+		}
+		try {
+			return Response.json(await agent.setDefaultModel(body.value.model));
+		} catch (error) {
+			return Response.json({ error: message(error) }, { status: 400 });
+		}
 	}
 
 	// The owner's whole state, and the same state put back. Both are token-guarded
@@ -498,10 +552,16 @@ export async function handle(
 			return Response.json({ error: "body must be JSON" }, { status: 400 });
 		}
 
-		const run = runAgentInput(body, agent.modelList().models);
+		const run = runAgentInput(body);
 		if ("error" in run) {
 			// Nothing ran, so the refusal is a plain 400 instead of a RUN_ERROR on a stream.
 			return Response.json({ error: run.error }, { status: 400 });
+		}
+
+		// A deployment nobody set up has no model to answer with: say so, with what
+		// to do about it, rather than admitting a run that could only fail.
+		if ((await agent.modelList()).models.length === 0) {
+			return negotiatedJson({ error: NO_MODEL_MESSAGE }, { status: 400 });
 		}
 
 		// `Accept: application/json` asks for the turn to run on its own: the

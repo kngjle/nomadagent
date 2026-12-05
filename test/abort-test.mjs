@@ -9,7 +9,13 @@
 //    진짜 모델 오류(`model_error`)는 그대로 `RUN_ERROR` 다.
 import { Agent } from "../src/agent/core.ts";
 import { handle } from "../src/agent/routes.ts";
-import { GEMINI_MODELS } from "../src/agent/models.ts";
+
+/** The models a deployment's picker would offer; the fake provider answers any id. */
+const GEMINI_MODELS = [
+	{ id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", provider: "google" },
+	{ id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", provider: "google" },
+	{ id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "google" }
+];
 
 let passed = 0;
 const failures = [];

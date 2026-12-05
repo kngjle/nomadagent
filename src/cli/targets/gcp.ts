@@ -13,7 +13,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GEMINI_MODELS } from "../../agent/models.ts";
 import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
@@ -41,15 +40,11 @@ import {
 	accessToken,
 	ensureGcloud,
 	ensureGcloudAuth,
-	ensureGeminiKey,
 	gcloudProblem,
 	gcpHint,
 	projectOr,
 	resolveProject
 } from "../lib/gcloud.ts";
-
-/** The Gemini models Cloud Run runs; the first is the default. */
-const MODELS = GEMINI_MODELS.map((model) => model.id);
 
 /** Cloud Build reads this to decide what not to upload. */
 const GCLOUDIGNORE = `# Left out of the Cloud Build upload — the image needs only dist/node-server.mjs, which the Dockerfile copies.
@@ -77,30 +72,40 @@ function databaseOf(ctx: TargetContext): string {
 }
 
 /** The `gcloud run deploy` environment, as YAML a container reads. Values are JSON strings, so a multi-line prompt survives. */
-function envFileText(input: {
+function envFileText(env: Record<string, string>): string {
+	return `${Object.entries(env)
+		.map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+		.join("\n")}\n`;
+}
+
+/** The variables whose value is a secret, so a plan shows `***` instead. */
+const SECRET_VARS: ReadonlySet<string> = new Set(["AUTH_TOKEN"]);
+
+/** `env` with every secret masked, for the plan a person reads. */
+function masked(env: Record<string, string>): Record<string, string> {
+	return Object.fromEntries(Object.entries(env).map(([key, value]) => [key, SECRET_VARS.has(key) ? "***" : value]));
+}
+
+/** The environment a fresh deployment runs with. */
+function createEnv(input: {
 	project: string;
 	database: string;
-	model: string;
 	prompt: string;
 	token: string;
-	geminiKey: string;
 	name: string;
 	/** The `--ext` list as JSON text (`extensionsValue`), or `""` when there are none. */
 	extensions: string;
-	mask?: boolean;
-}): string {
-	const lines = [
-		`STORAGE: "firestore"`,
-		`FIRESTORE_PROJECT_ID: ${JSON.stringify(input.project)}`,
-		`FIRESTORE_DATABASE: ${JSON.stringify(input.database)}`,
-		`GEMINI_API_KEY: ${JSON.stringify(input.mask === true ? "***" : input.geminiKey)}`,
-		`AUTH_TOKEN: ${JSON.stringify(input.mask === true ? "***" : input.token)}`,
-		`DEFAULT_MODEL: ${JSON.stringify(input.model)}`,
-		`AGENT_NAME: ${JSON.stringify(input.name)}`
-	];
-	if (input.extensions !== "") lines.push(`${EXTENSIONS_VAR}: ${JSON.stringify(input.extensions)}`);
-	if (input.prompt !== "") lines.push(`SYSTEM_PROMPT: ${JSON.stringify(input.prompt)}`);
-	return `${lines.join("\n")}\n`;
+}): Record<string, string> {
+	const env: Record<string, string> = {
+		STORAGE: "firestore",
+		FIRESTORE_PROJECT_ID: input.project,
+		FIRESTORE_DATABASE: input.database,
+		AUTH_TOKEN: input.token,
+		AGENT_NAME: input.name
+	};
+	if (input.prompt !== "") env.SYSTEM_PROMPT = input.prompt;
+	if (input.extensions !== "") env[EXTENSIONS_VAR] = input.extensions;
+	return env;
 }
 
 /** The commands a create plans, in the order it runs them. */
@@ -319,14 +324,10 @@ async function runDeploy(
 	input: {
 		project: string;
 		region: string;
-		model: string;
-		prompt: string;
-		token: string;
-		geminiKey: string;
+		/** The environment to deploy with; `undefined` keeps the service's current one (an upgrade). */
+		env?: Record<string, string>;
 		/** The extensions this image bundles, which the service records in `PACKAGE_EXTENSIONS`. */
 		extensions: readonly string[];
-		/** `false` keeps the service's current environment (an upgrade). */
-		withEnv: boolean;
 	}
 ): Promise<string> {
 	await ctx.ensureBundle(ctx.packageRoot, "node-server.mjs");
@@ -363,35 +364,22 @@ async function runDeploy(
 	// An upgrade writes no env file, so the one value this run changes — the
 	// extension list — is updated on its own; every other variable stays as the
 	// service has it.
-	if (!input.withEnv) {
+	if (input.env === undefined) {
 		const recorded = extensionsValue(input.extensions);
 		args.push(recorded === "" ? `--remove-env-vars=${EXTENSIONS_VAR}` : envUpdateArg(EXTENSIONS_VAR, recorded));
 	}
 	let envDir: string | undefined;
 	try {
-		if (input.withEnv) {
+		if (input.env !== undefined) {
 			envDir = mkdtempSync(join(tmpdir(), "ownagent-env-"));
 			const envPath = join(envDir, "env.yaml");
-			writeFileSync(
-				envPath,
-				envFileText({
-					project: input.project,
-					database: databaseIdFor(ctx.name),
-					model: input.model,
-					prompt: input.prompt,
-					token: input.token,
-					geminiKey: input.geminiKey,
-					name: ctx.name,
-					extensions: extensionsValue(input.extensions)
-				}),
-				{ mode: 0o600 }
-			);
+			writeFileSync(envPath, envFileText(input.env), { mode: 0o600 });
 			args.push("--env-vars-file", envPath);
 		}
 		const deployed = await ctx.run(
 			"gcloud",
 			args,
-			`gcloud run deploy ${ctx.name} --source . --region=${input.region} --project=${input.project} --allow-unauthenticated --max-instances=1${input.withEnv ? " --env-vars-file <temp file>" : ""}`,
+			`gcloud run deploy ${ctx.name} --source . --region=${input.region} --project=${input.project} --allow-unauthenticated --max-instances=1${input.env === undefined ? "" : " --env-vars-file <temp file>"}`,
 			undefined,
 			dir
 		);
@@ -418,8 +406,61 @@ async function runDeploy(
 	return url;
 }
 
+/** Every `NAME`/`value` pair in a `gcloud run services describe --format=json` tree. */
+function envPairs(tree: unknown, into: Record<string, string> = {}): Record<string, string> {
+	if (Array.isArray(tree)) {
+		for (const item of tree) envPairs(item, into);
+		return into;
+	}
+	if (typeof tree !== "object" || tree === null) return into;
+	const record = tree as Record<string, unknown>;
+	if (Array.isArray(record.env)) {
+		for (const entry of record.env) {
+			if (typeof entry !== "object" || entry === null) continue;
+			const { name, value } = entry as { name?: unknown; value?: unknown };
+			if (typeof name === "string" && typeof value === "string") into[name] = value;
+		}
+	}
+	for (const value of Object.values(record)) envPairs(value, into);
+	return into;
+}
+
+/** Whether any container env entry comes from a secret reference instead of a plain value. */
+function hasEnvRefs(tree: unknown): boolean {
+	if (Array.isArray(tree)) return tree.some(hasEnvRefs);
+	if (typeof tree !== "object" || tree === null) return false;
+	const record = tree as Record<string, unknown>;
+	if (Array.isArray(record.env)) {
+		for (const entry of record.env) {
+			if (typeof entry === "object" && entry !== null && "valueFrom" in entry) return true;
+		}
+	}
+	return Object.values(record).some(hasEnvRefs);
+}
+
+/** A Cloud Run service's environment as it stands now, or why it cannot be merged as it is. */
+async function serviceEnv(
+	ctx: TargetContext,
+	input: { project: string; region: string }
+): Promise<{ env: Record<string, string>; refs: boolean } | undefined> {
+	const projectArgs = input.project === "" ? [] : [`--project=${input.project}`];
+	const described = await ctx.capture(
+		"gcloud",
+		["run", "services", "describe", ctx.name, `--region=${input.region}`, ...projectArgs, "--format=json"],
+		`gcloud run services describe ${ctx.name} --region=${input.region} --format=json`
+	);
+	if (described.code !== 0) return undefined;
+	const start = described.output.indexOf("{");
+	if (start === -1) return undefined;
+	try {
+		const tree: unknown = JSON.parse(described.output.slice(start));
+		return { env: envPairs(tree), refs: hasEnvRefs(tree) };
+	} catch {
+		return undefined;
+	}
+}
+
 async function deploy(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values, MODELS) ?? MODELS[0];
 	const prompt = ctx.promptText(ctx.values);
 	const { token, generated } = ctx.tokenText(ctx.values);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
@@ -429,10 +470,14 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	if (!ctx.dryRun) await ensureGcloudAuth(ctx);
 	const project = await resolveProject(ctx, ctx.textOf(ctx.values, "project", "--project"));
 	const shownProject = project === "" ? "<gcloud default project>" : project;
-
-	// An empty key means "make one in this project": `ensureGeminiKey` does that
-	// after the plan, so the key itself is never printed.
-	let geminiKey = ctx.geminiKey;
+	const preview = createEnv({
+		project: shownProject,
+		database,
+		prompt,
+		token,
+		name: ctx.name,
+		extensions: extensionsValue(extensions)
+	});
 
 	console.log("\nCloud Run + Firestore deploy plan");
 	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
@@ -441,29 +486,17 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log("  - Isolation: this agent's own database — it never uses (default) or another agent's agent-* database");
 	console.log(`  - Indexes: ${FIRESTORE_INDEXES.length} × __name__ descending in ${database} (only missing ones · asked for before the deploy, READY checked after it)`);
 	console.log("  - Auth: Cloud Run is public, the API is locked with the AUTH_TOKEN bearer");
-	console.log(`  - Default model: ${model}`);
 	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
 	);
 	console.log(`  - Auth token: ${generated ? "generated" : `given (…${token.slice(-4)})`}`);
-	console.log(`  - Gemini key: ${geminiKey === "" ? "issue a new one in the same project (bound to a service account)" : "given (--gemini-key or GEMINI_API_KEY)"}`);
 	console.log("  - Cost: free within Cloud Run and Firestore monthly free tiers, billed only for what exceeds them");
 	console.log("\ngcloud commands to run");
 	for (const line of plannedSteps({ name: ctx.name, project: shownProject, region, database })) console.log(`  ${line}`);
 	console.log("\nEnvironment file (--env-vars-file)");
-	for (const line of envFileText({
-		project: shownProject,
-		database,
-		model,
-		prompt,
-		token,
-		geminiKey,
-		name: ctx.name,
-		extensions: extensionsValue(extensions),
-		mask: true
-	}).split("\n")) {
-		if (line !== "") console.log(`  ${line}`);
+	for (const [key, value] of Object.entries(masked(preview))) {
+		console.log(`  ${key}: ${JSON.stringify(value)}`);
 	}
 
 	if (ctx.dryRun) {
@@ -472,8 +505,8 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	}
 
 	// `create` stops on a service that is already there: deploying would replace
-	// its environment (AUTH_TOKEN, Gemini key, prompt) and start a second line of
-	// data. `upgrade` replaces only the image. This runs before any API is
+	// its environment (AUTH_TOKEN, provider keys, prompt) and start a second line
+	// of data. `upgrade` replaces only the image. This runs before any API is
 	// enabled, any key is issued and any database is created.
 	const existing = await servicePresent(ctx, { project, region });
 	if (existing.present) {
@@ -495,13 +528,13 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 		);
 	}
 
-	if (geminiKey === "") {
-		geminiKey = await ensureGeminiKey(ctx, project);
-		console.log("Issued a Gemini key in the same project and injected it (never printed).");
-	}
-
 	const prepared = await prepareProject(ctx, { project, region, database });
-	const url = await runDeploy(ctx, { project, region, model, prompt, token, geminiKey, extensions, withEnv: true });
+	const url = await runDeploy(ctx, {
+		project,
+		region,
+		env: createEnv({ project, database, prompt, token, name: ctx.name, extensions: extensionsValue(extensions) }),
+		extensions
+	});
 	await finishIndexes(ctx, { project, database, ...prepared });
 
 	console.log(`\nDeployed: ${ctx.name}`);
@@ -513,7 +546,7 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 }
 
 async function upgrade(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values, MODELS);
+	const prompt = ctx.promptText(ctx.values);
 	const region = ctx.textOf(ctx.values, "region", "--region") || DEFAULT_REGION;
 	const database = databaseIdFor(ctx.name);
 	if (databaseIdError(database) !== null) databaseOf(ctx);
@@ -525,6 +558,10 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const read = await readService(ctx, { project, region });
 	const stored = "service" in read ? specsOfValue(envIn(read.service, EXTENSIONS_VAR)) : [];
 	const extensions = carriedSpecs(ctx.values, stored);
+	// Without a flag there is nothing to change in the environment, so the
+	// service keeps it as it is; with one, it is read, merged and written back.
+	// The extension list is the exception: it rides `--update-env-vars` on its own.
+	const changes = prompt !== "";
 	if ("error" in read && ctx.values.ext === undefined && ctx.values["no-ext"] !== true) {
 		const detail = read.error;
 		if (!ctx.dryRun) {
@@ -543,35 +580,54 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	console.log("\nUpgrade plan");
 	console.log("  - Target: gcp (Cloud Run + Firestore)");
 	console.log(`  - Service: ${ctx.name} (${region}, project ${shownProject})`);
-	console.log(`  - Kept: conversations and memory in Firestore database ${database}, the service's environment (AUTH_TOKEN, Gemini key, prompt)`);
+	console.log(`  - Kept: conversations and memory in Firestore database ${database}`);
+	console.log(
+		`  - Environment: ${
+			changes
+				? "read from the service, then written back with this run's changes"
+				: "unchanged (AUTH_TOKEN, provider keys, prompt and model stay as they are)"
+		}`
+	);
 	console.log("  - Replaced: the container image (dist/node-server.mjs)");
-	console.log(`  - Default model: ${model ?? "unchanged"}`);
 	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log("\nCommands to run");
 	console.log(
-		`  gcloud run deploy ${ctx.name} --source . --region=${region} --project=${shownProject} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi`
+		`  gcloud run deploy ${ctx.name} --source . --region=${region} --project=${shownProject} --allow-unauthenticated --max-instances=1 --timeout=3600 --memory=512Mi${changes ? " --env-vars-file <temp file>" : ""}`
 	);
-	if (extensionsValue(extensions) === "") console.log(`  --remove-env-vars=${EXTENSIONS_VAR}`);
-	else console.log(`  ${envUpdateArg(EXTENSIONS_VAR, extensionsValue(extensions))}  (the only environment value this run changes)`);
+	if (!changes) {
+		if (extensionsValue(extensions) === "") console.log(`  --remove-env-vars=${EXTENSIONS_VAR}  (only if the service records a list)`);
+		else console.log(`  ${envUpdateArg(EXTENSIONS_VAR, extensionsValue(extensions))}  (the only environment value this run changes)`);
+	}
 
 	if (ctx.dryRun) {
 		console.log("\nDry run. Nothing was deployed.");
 		return { url: `https://${ctx.name}-<hash>.${region}.run.app` };
 	}
 
-	// No env file: Cloud Run keeps the environment the service already has, so
-	// the token and the Gemini key survive the new image. Only the extension
-	// list is set, because this run may have changed it.
-	const url = await runDeploy(ctx, {
-		project,
-		region,
-		model: model ?? MODELS[0],
-		prompt: "",
-		token: "",
-		geminiKey: "",
-		extensions,
-		withEnv: false
-	});
+	let env: Record<string, string> | undefined;
+	if (changes) {
+		const current = await serviceEnv(ctx, { project, region });
+		if (current === undefined || current.refs) {
+			ctx.fail(
+				(current?.refs === true
+					? "This service's environment takes some values from secret references, which a merge would drop.\n"
+					: "Could not read the service's environment, so nothing was deployed.\n") +
+					"  An upgrade keeps the keys and the token it already has, and writing the environment\n" +
+					"  without reading it would replace them.\n" +
+					`  Check it yourself: gcloud run services describe ${ctx.name} --region=${region}${project === "" ? "" : ` --project=${project}`} --format=json`
+			);
+		}
+		env = { ...current.env };
+		if (prompt !== "") env.SYSTEM_PROMPT = prompt;
+		// The list this image bundles is the one the next upgrade will read back.
+		{
+			const recorded = extensionsValue(extensions);
+			if (recorded === "") delete env[EXTENSIONS_VAR];
+			else env[EXTENSIONS_VAR] = recorded;
+		}
+	}
+
+	const url = await runDeploy(ctx, { project, region, env, extensions });
 	console.log(`\nUpgraded: ${ctx.name}`);
 	console.log(`  - URL: ${url}`);
 	console.log(`  - Check: ${(await waitForHealth(url)) ? "GET /health responded" : "no response yet — check again in 1-2 minutes"}`);
@@ -860,8 +916,9 @@ export const gcp: Target = {
 	title: "GCP Cloud Run + Firestore",
 	detail:
 		"Needs a billing account, and runs serverless within the monthly free tier. Conversations stay in this agent's own Firestore database (agent-<name>).",
-	models: MODELS,
-	needsKey: true,
+	builtIn: [],
+	// A create with no key at all is fine: the target issues a Gemini key in the project itself.
+	requiresKey: false,
 	deploy,
 	upgrade,
 	destroy,

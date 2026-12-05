@@ -28,9 +28,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import type { Api, Model, Provider } from "@earendil-works/pi-ai";
-import { createModels } from "@earendil-works/pi-ai/models";
-import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai/utils/text";
 import {
 	createRegistry,
@@ -69,7 +67,16 @@ import {
 } from "../agent/extensions.ts";
 import { nodeBuiltins } from "../agent/builtins.node.ts";
 import { Mcp, SqlMcpStore, type McpRow, type McpSql, type McpSqlValue, type McpStore } from "../agent/mcp.ts";
-import { GEMINI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
+import { KEYED_PROVIDERS } from "../agent/models.ts";
+import { ModelCatalog } from "../agent/registry.ts";
+import {
+	MemorySettingsStore,
+	ModelSettings,
+	SqlSettingsStore,
+	type ProviderChange,
+	type SettingsStore,
+	type SettingsView
+} from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
 import { CORS, handle, type AgentApi, type ExtensionHttp, type OwnershipApi } from "../agent/routes.ts";
 import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
@@ -81,6 +88,8 @@ import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
 export interface Runtime extends OwnedState {
 	/** Which bundled package extensions are switched on. */
 	readonly extensions: ExtensionStore;
+	/** The owner's provider setup: switched-on providers, saved keys, chosen model. */
+	readonly settings: SettingsStore;
 	/** What the process closes on shutdown — a file close is I/O, so it may be awaited. */
 	close(): void | Promise<void>;
 }
@@ -96,6 +105,7 @@ export function openMemoryRuntime(): Runtime {
 		mcp: new MemoryMcpStore(),
 		threads: new MemoryThreads(),
 		extensions: new MemoryExtensionStore(),
+		settings: new MemorySettingsStore(),
 		close: () => undefined
 	};
 }
@@ -130,6 +140,7 @@ export async function openSqliteRuntime(dataDir: string): Promise<Runtime> {
 		mcp: new SqlMcpStore(new NodeSql(db)),
 		threads: new NodeThreads(db),
 		extensions: new SqlExtensionStore(new NodeSql(db)),
+		settings: new SqlSettingsStore(new NodeSql(db)),
 		close: () => storage.close(BACKGROUND_CONTEXT)
 	};
 }
@@ -145,12 +156,6 @@ const PI_TABLE_PREFIX = "pi_";
 export interface AgentServerOptions {
 	/** Where the agent keeps its conversations. */
 	runtime: Runtime;
-	/** The provider the models run on (Gemini, Workers AI via a local shim, …). */
-	provider: Provider;
-	/** The models this deployment offers, in picker order. */
-	models: readonly ModelInfo[];
-	/** `DEFAULT_MODEL`: the model a new conversation starts on. Unknown keeps `models[0]`. */
-	defaultModel?: string;
 	/** The agent's own instructions; `""` keeps pi's prompt. */
 	systemPrompt: string;
 	/** The bearer token the routes require; `""` leaves them open. */
@@ -178,22 +183,23 @@ export interface AgentServer {
  * is open, or throws if it cannot listen.
  */
 export async function startAgentServer(options: AgentServerOptions): Promise<AgentServer> {
-	const models = createModels();
-	models.setProvider(options.provider);
-
-	const model = (id: string): Model<Api> => {
-		const found = models.getModel(options.provider.id, id);
-		if (found === undefined) throw new Error(`${options.provider.id} has no model ${id}.`);
-		return found;
-	};
-	const defaultModel = model(defaultModelFor(options.defaultModel, options.models).id);
-	const switchable = new Map(options.models.map((entry) => [entry.id, model(entry.id)] as const));
+	// The models come from the owner's setup in the web UI — which providers are
+	// on and the key saved for each — so the catalog starts empty and the settings
+	// below fill it. A session stores its model as provider and id, so each turn
+	// resolves it here and a conversation may move between providers between turns.
+	const catalog = new ModelCatalog();
+	const modelSettings = new ModelSettings({
+		store: options.runtime.settings,
+		catalog,
+		// A plain server has no Workers AI binding: its providers are the keyed ones.
+		available: KEYED_PROVIDERS.map((provider) => provider.id)
+	});
 
 	const registry = createRegistry();
 	const harness = await Harness.open(
 		options.runtime.storage,
 		{
-			models,
+			models: catalog.registry,
 			registry,
 			// The conversation's files and shell, for `coding-tools` (a built-in) and
 			// any `--ext` tool that asks: one environment per working directory, since
@@ -210,13 +216,15 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	void mcp.refreshAll().catch(() => undefined);
 
 	const agent = new Agent({
-		conversations: new NodeConversations(harness, options.runtime.storage, {
-			model: { provider: defaultModel.provider, modelId: defaultModel.id }
+		conversations: new NodeConversations(harness, options.runtime.storage, () => {
+			const model = catalog.defaultModel;
+			return model === undefined ? {} : { model: { provider: model.provider, modelId: model.id } };
 		}),
 		threads: options.runtime.threads,
-		models: options.models,
-		switchable,
-		defaultModel,
+		models: () => catalog.models,
+		resolveModel: (value) => catalog.resolve(value),
+		defaultModel: () => catalog.defaultModel,
+		settings: modelSettings,
 		systemPrompt: options.systemPrompt,
 		extensions: {
 			bundled: options.extensions ?? [],
@@ -228,6 +236,9 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 	// The bundled extensions are installed, with the switch each one was left on,
 	// before the first request: a restart must not bring their tools back on.
 	await agent.restoreExtensions();
+	// ...and the saved provider setup is read before the first request, so the
+	// page opens on the providers its owner already switched on.
+	await agent.restoreSettings();
 
 	// `ctx.waitUntil` on this runtime: background work an extension left behind,
 	// or a `POST /run` answered as JSON, is kept until it settles, its failure
@@ -247,18 +258,20 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 			});
 		background.add(tracked);
 	};
-	const api = nodeApi(agent, mcp, options.models, defaultModel.id, waitUntil);
+	const api = nodeApi(agent, mcp, waitUntil);
 	const ownership: OwnershipApi = {
 		export: () =>
 			exportSnapshot(options.runtime, {
 				...(options.agentName === undefined || options.agentName === "" ? {} : { name: options.agentName }),
-				model: defaultModel.id,
+				...(catalog.defaultModel === undefined ? {} : { model: catalog.defaultModel.id }),
 				source: options.storageLabel
 			}),
-		// A moved agent brings its extension switches: apply them before the next request.
+		// A moved agent brings its extension switches and provider setup: apply them
+		// before the next request.
 		import: async (snapshot) => {
 			const result = await importSnapshot(options.runtime, snapshot);
 			await agent.restoreExtensions();
+			await agent.restoreSettings();
 			return result;
 		}
 	};
@@ -275,7 +288,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 
 	console.log(`OwnAgent (Node ${process.versions.node})`);
 	console.log(`  url:     http://${options.host}:${options.port}`);
-	console.log(`  model:   ${defaultModel.id} (${options.models.map((entry) => entry.id).join(", ")})`);
+	console.log(`  model:   ${catalog.defaultModel === undefined ? "none yet — set a provider up in the web UI" : `${catalog.defaultModel.id} (default) — ${catalog.models.length} models`}`);
 	console.log(`  storage: ${options.storageLabel}`);
 	console.log(
 		options.authToken === ""
@@ -354,13 +367,14 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 function nodeApi(
 	agent: Agent,
 	mcp: Mcp,
-	models: readonly ModelInfo[],
-	defaultModel: string,
 	waitUntil: (work: Promise<unknown>) => void
 ): AgentApi {
 	const extensions = async () => extensionsState(await agent.extensionState(), await mcp.state());
 	return {
-		modelList: () => ({ default: defaultModel, models }),
+		modelList: () => Promise.resolve(agent.modelList()),
+		providerSettings: () => agent.providerSettings(),
+		setProvider: (id: string, change: ProviderChange): Promise<SettingsView> => agent.setProvider(id, change),
+		setDefaultModel: (model: string) => agent.setDefaultModel(model),
 		listThreads: () => agent.listThreads(),
 		extensionsState: extensions,
 		toggleExtension: async (name, enabled) => {
@@ -460,9 +474,9 @@ async function toRequest(request: IncomingMessage, signal: AbortSignal): Promise
 class NodeConversations implements AgentConversations {
 	private readonly harness: Harness;
 	private readonly storage: Storage;
-	private readonly defaults: AgentChange;
+	private readonly defaults: () => AgentChange;
 
-	constructor(harness: Harness, storage: Storage, defaults: AgentChange) {
+	constructor(harness: Harness, storage: Storage, defaults: () => AgentChange) {
 		this.harness = harness;
 		this.storage = storage;
 		this.defaults = defaults;
@@ -474,7 +488,7 @@ class NodeConversations implements AgentConversations {
 
 	async create(): Promise<AgentConversation> {
 		const conversation = await this.harness.createConversation(
-			{ ownership: { kind: "ownerless" }, agent: this.defaults },
+			{ ownership: { kind: "ownerless" }, agent: this.defaults() },
 			BACKGROUND_CONTEXT
 		);
 		return new NodeConversation(this.harness, this.storage, String(conversation.id));
@@ -854,16 +868,9 @@ function storageBackend(): StorageBackend {
 }
 
 async function main(): Promise<void> {
-	const key = (process.env.GEMINI_API_KEY ?? "").trim();
-	if (key === "") {
-		console.error(
-			"\nGEMINI_API_KEY is not set.\n" +
-				"  Create a free key at Google AI Studio (https://aistudio.google.com/apikey),\n" +
-				"  then start with GEMINI_API_KEY=... or let `ownagent create` set it."
-		);
-		process.exit(1);
-	}
-
+	// No provider is asked for here: the agent starts bare, and its owner switches
+	// a provider on and saves a key in the web UI. The key lives in the agent's
+	// own database, not in this process's environment.
 	const backend = storageBackend();
 	const dataDir = resolve(process.env.DATA_DIR?.trim() || "./data");
 	const runtime =
@@ -881,9 +888,6 @@ async function main(): Promise<void> {
 
 	const server = await startAgentServer({
 		runtime,
-		provider: googleProvider(),
-		models: GEMINI_MODELS,
-		defaultModel: process.env.DEFAULT_MODEL,
 		systemPrompt: systemPromptText(),
 		authToken: process.env.AUTH_TOKEN?.trim() ?? "",
 		agentName: process.env.AGENT_NAME?.trim() ?? "",

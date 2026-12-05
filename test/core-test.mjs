@@ -8,7 +8,9 @@
 //    정렬하지 않는다(threadId 는 UUID 다). 생성된 페이지의 `renderThreads` 를
 //    작은 가짜 DOM 위에서 돌려, 그리는 순서와 글자까지 본다.
 import vm from "node:vm";
-import { Agent } from "../src/agent/core.ts";import { GEMINI_MODELS } from "../src/agent/models.ts";
+import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { Agent } from "../src/agent/core.ts";
+import { ModelCatalog } from "../src/agent/registry.ts";
 import { page } from "../src/agent/ui.ts";
 
 let passed = 0;
@@ -59,13 +61,16 @@ function fakeThreads(links, savedTitles = []) {
 	};
 }
 
+/** A deployment's models: one provider, enough for a test that never runs a turn. */
+const catalog = new ModelCatalog([{ id: "google", provider: googleProvider() }]);
+
 function agentWith({ conversations, threads }) {
 	return new Agent({
 		conversations,
 		threads,
-		models: GEMINI_MODELS,
-		switchable: new Map(),
-		defaultModel: GEMINI_MODELS[0],
+		models: catalog.modelList().models,
+		resolveModel: (value) => catalog.resolve(value),
+		defaultModel: catalog.defaultModel,
 		systemPrompt: ""
 	});
 }

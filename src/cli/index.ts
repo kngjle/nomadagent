@@ -31,8 +31,6 @@ import {
 	extensionSpecs,
 	fail,
 	findBinary,
-	geminiKeyFor,
-	modelText,
 	packageRootOf,
 	portOf,
 	promptText,
@@ -206,13 +204,11 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"Targets (--target)",
 		...targets.flatMap((target) => [
 			`  ${target.key.padEnd(7)} ${target.title}`,
-			`          ${target.detail}`,
-			`          Models: ${target.models.join(", ")} (default ${target.models[0]})`
+			`          ${target.detail}`
 		]),
 		"  Without --target, the targets are listed with their descriptions so you can pick one.",
 		"",
 		"Common options",
-		"  --model <id>        Default model for this agent (DEFAULT_MODEL)",
 		"  --ext <pkg|path>    Bundle a pi-durable extension into the agent (repeatable; create, upgrade, ext, move)",
 		"                      A package name or a .ts/.js/.mjs file; switch it on or off in the web UI",
 		"                      create records the list; upgrade keeps it when --ext is left out; --ext replaces it",
@@ -221,10 +217,13 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 		"  --prompt-file <p>   Read the system prompt from a file",
 		"  --token <secret>    Use this value as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)",
 		"  --generate-token    Generate a new AUTH_TOKEN",
-		"  --gemini-key <key>  Gemini API key (gcp, server). Otherwise GEMINI_API_KEY, then a question",
 		"  --dry-run           Print the plan without creating or deleting anything",
 		"  -h, --help          This help",
 		"  -v, --version       Version",
+		"",
+		"Provider keys are not asked for here: every agent is created bare, and its owner switches",
+		"  a provider on and saves the API key in the web UI. The key stays in the agent's own database",
+		"  (and a `move` carries it), never in this shell's environment.",
 		"",
 		"Target options",
 		"  cf       -- (requires a Wrangler login: npx wrangler login)",
@@ -265,14 +264,13 @@ export function usage(targets: readonly Target[] = TARGETS): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** The tools every target is handed; a command adds the agent's name and, if it needs one, the key. */
-function toolsFor(values: Values, geminiKey: string): TargetListContext {
+/** The tools every target is handed; a command adds the agent's name and, if it needs them, the keys. */
+function toolsFor(values: Values): TargetListContext {
 	return {
 		values,
 		dryRun: values["dry-run"] === true,
 		cwd: WORK_DIR,
 		packageRoot: PACKAGE_ROOT,
-		geminiKey,
 		run,
 		runInteractive,
 		capture,
@@ -284,7 +282,6 @@ function toolsFor(values: Values, geminiKey: string): TargetListContext {
 		findBinary,
 		promptText,
 		tokenText,
-		modelText,
 		portOf,
 		textOf,
 		stage,
@@ -296,15 +293,14 @@ function toolsFor(values: Values, geminiKey: string): TargetListContext {
 export function contextFor(
 	target: Target,
 	name: string,
-	values: Values,
-	geminiKey: string
+	values: Values
 ): TargetContext {
-	return { name, ...toolsFor(values, geminiKey) };
+	return { name, ...toolsFor(values) };
 }
 
 /** The context `list` is handed: the same tools, with no single agent to name. */
 export function listContextFor(values: Values): TargetListContext {
-	return toolsFor(values, "");
+	return toolsFor(values);
 }
 
 /** The name, from the positionals or a question. */
@@ -378,8 +374,10 @@ async function create(
 ): Promise<CommandResult> {
 	const name = await nameOf("create", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	const geminiKey = target.needsKey ? await geminiKeyFor(values, values["dry-run"] === true) : "";
-	const result = await target.deploy(contextFor(target, name, values, geminiKey));
+	// No provider, key or model is asked for here: the agent is created bare and
+	// its owner sets one up in the web UI, where the key is kept in the agent's
+	// own database rather than in a shell environment or a deploy secret.
+	const result = await target.deploy(contextFor(target, name, values));
 	announce(name, target, result);
 	return { code: 0, url: result.url, token: result.token };
 }
@@ -391,11 +389,7 @@ async function upgrade(
 ): Promise<CommandResult> {
 	const name = await nameOf("upgrade", positionals);
 	const target = await chooseTarget(targets, values, "deploy");
-	// An upgrade keeps the key the agent already has; only one given on this
-	// command line (--gemini-key) is handed on. Nothing is asked and no key is
-	// issued, so an upgrade never replaces a working key.
-	const givenKey = typeof values["gemini-key"] === "string" ? values["gemini-key"].trim() : "";
-	const result = await target.upgrade(contextFor(target, name, values, givenKey));
+	const result = await target.upgrade(contextFor(target, name, values));
 	announce(name, target, result);
 	return { code: 0, url: result.url };
 }
@@ -407,7 +401,7 @@ async function remove(
 ): Promise<CommandResult> {
 	const name = await nameOf("delete", positionals);
 	const target = await chooseTarget(targets, values, "delete");
-	await target.destroy(contextFor(target, name, values, ""));
+	await target.destroy(contextFor(target, name, values));
 	return { code: 0 };
 }
 
@@ -680,7 +674,7 @@ async function extCommand(
 		return { code: 1 };
 	}
 	const target = await chooseTarget(targets, values, "deploy");
-	const ctx = contextFor(target, name, values, "");
+	const ctx = contextFor(target, name, values);
 	const stored = await storedExtensions(ctx, target);
 	const live = await liveExtensions(ctx, target, values);
 
@@ -738,7 +732,7 @@ async function extCommand(
 	console.log(`  - After:  ${change.next.length === 0 ? "none" : change.next.join(", ")}`);
 	if (live.error !== undefined) console.log(`  - Switches could not be read: ${live.error}`);
 
-	const result = await target.upgrade(contextFor(target, name, nextValues, ""));
+	const result = await target.upgrade(contextFor(target, name, nextValues));
 	if (values["dry-run"] === true) return { code: 0 };
 	announce(name, target, result);
 	return { code: 0, url: result.url };
@@ -995,7 +989,7 @@ async function move(
 	}
 
 	console.log(`\nReading the agent's address from the ${origin.key} target…`);
-	const found = await origin.locate(contextFor(origin, name, values, ""), { token: wantToken });
+	const found = await origin.locate(contextFor(origin, name, values), { token: wantToken });
 	const sourceUrl = found.url.replace(/\/+$/, "");
 	if (wantToken) sourceToken = found.token;
 	if (sourceUrl === "") {
@@ -1015,7 +1009,7 @@ async function move(
 	if (values["no-ext"] === true) carried = [];
 	else if (values.ext !== undefined) carried = extensionSpecs(values);
 	else {
-		const record = await storedExtensions(contextFor(origin, name, values, ""), origin);
+		const record = await storedExtensions(contextFor(origin, name, values), origin);
 		if (record.error !== undefined) {
 			fail(
 				`Could not read the package extensions ${name} was built with on ${origin.key}: ${record.error}\n` +
@@ -1041,10 +1035,14 @@ async function move(
 	delete valuesForTarget.token;
 	delete valuesForTarget.from;
 	delete valuesForTarget.to;
+	// The agent is moved whole, provider setup included: its keys ride in the
+	// snapshot, so the destination needs nothing from this command's flags or
+	// environment.
+	console.log("\nCreating the destination (its provider setup comes from the source's snapshot)…");
+	// Extensions are code, so the destination is built with the list the source recorded.
 	if (carried.length > 0) valuesForTarget.ext = [...carried];
 	else if (values.ext === undefined) delete valuesForTarget.ext;
-	const geminiKey = destination.needsKey ? await geminiKeyFor(valuesForTarget, false) : "";
-	const created = await destination.deploy(contextFor(destination, name, valuesForTarget, geminiKey));
+	const created = await destination.deploy(contextFor(destination, name, valuesForTarget));
 	const destinationToken = created.token ?? "";
 	if (destinationToken === "") {
 		console.log("\nThe destination was created without an AUTH_TOKEN — anyone with its URL can use it.");
@@ -1112,7 +1110,7 @@ async function move(
 	const originValues: Values = { ...values, yes: true };
 	delete originValues.from;
 	delete originValues.to;
-	await origin.destroy(contextFor(origin, name, originValues, ""));
+	await origin.destroy(contextFor(origin, name, originValues));
 	return { code: 0, url: created.url, token: destinationToken };
 }
 

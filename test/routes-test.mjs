@@ -15,7 +15,7 @@ import {
 } from "../src/agent/agui.ts";
 import { Agent } from "../src/agent/core.ts";
 import { handle } from "../src/agent/routes.ts";
-import { GEMINI_MODELS } from "../src/agent/models.ts";
+import { modelsFor } from "../src/agent/models.ts";
 
 let passed = 0;
 const failures = [];
@@ -30,7 +30,9 @@ function check(name, condition, detail) {
 }
 
 // ── 입력 ────────────────────────────────────────────────────────────────
-const models = GEMINI_MODELS;
+// 모델 검사는 더 이상 목록으로 하지 않는다: 목록에 없는 커스텀 id 도 실행되고,
+// 실행할 수 없으면 그 턴이 RUN_ERROR 로 끝난다. 빈 값만 400 이다.
+const models = modelsFor(["google"]);
 check("threadId 가 없으면 거부", "error" in runAgentInput({ runId: "r", messages: [] }, models));
 check("runId 가 없으면 거부", "error" in runAgentInput({ threadId: "t", messages: [] }, models));
 check("messages 가 없으면 거부", "error" in runAgentInput({ threadId: "t", runId: "r" }, models));
@@ -39,12 +41,19 @@ check(
 	"error" in runAgentInput({ threadId: "t", runId: "r", messages: [{ role: "user", content: " " }] }, models)
 );
 check(
-	"모르는 모델은 거부",
+	"목록에 없는 커스텀 모델 id 도 받는다",
+	!("error" in
+		runAgentInput({
+			threadId: "t",
+			runId: "r",
+			messages: [{ role: "user", content: "안녕" }],
+			forwardedProps: { model: "openrouter/x-ai/grok-4.7" }
+		}))
+);
+check(
+	"빈 모델 id 는 거부",
 	"error" in
-		runAgentInput(
-			{ threadId: "t", runId: "r", messages: [{ role: "user", content: "안녕" }], forwardedProps: { model: "nope" } },
-			models
-		)
+		runAgentInput({ threadId: "t", runId: "r", messages: [{ role: "user", content: "안녕" }], forwardedProps: { model: " " } })
 );
 
 const run = runAgentInput(
@@ -60,12 +69,12 @@ const run = runAgentInput(
 		state: { count: 1 },
 		context: [{ description: "위치", value: "수원" }],
 		forwardedProps: { model: "gemini-2.5-flash" }
-	},
-	models
+	}
 );
 check("마지막 사용자 메시지가 프롬프트다", !("error" in run) && run.prompt.includes("나중"), JSON.stringify(run));
 check("context 는 프롬프트에 접힌다", !("error" in run) && run.prompt.includes("위치: 수원"), run.prompt);
 check("모델을 고르면 그 모델이다", !("error" in run) && run.model === "gemini-2.5-flash");
+check("모델 id 는 앞뒤 공백을 지운다", !("error" in runAgentInput({ threadId: "t", runId: "r", messages: [{ role: "user", content: "안녕" }], forwardedProps: { model: " openai/gpt-5.4 " } })) && runAgentInput({ threadId: "t", runId: "r", messages: [{ role: "user", content: "안녕" }], forwardedProps: { model: " openai/gpt-5.4 " } }).model === "openai/gpt-5.4");
 check("state·parentRunId 를 그대로 받는다", !("error" in run) && run.state?.count === 1 && run.parentRunId === "p");
 
 // ── 이벤트 ──────────────────────────────────────────────────────────────
@@ -169,7 +178,7 @@ function fakeAgent(entriesByConversation, mapped, states) {
 			saveState: async () => undefined
 		},
 		models: [],
-		switchable: new Map(),
+		resolveModel: () => undefined,
 		defaultModel: { provider: "fake", id: "fake-model" },
 		systemPrompt: ""
 	});
@@ -351,7 +360,7 @@ const replayAgent = new Agent({
 		saveTitle: async () => undefined
 	},
 	models: [],
-	switchable: new Map(),
+	resolveModel: () => undefined,
 	defaultModel: { provider: "fake", id: "fake-model" },
 	systemPrompt: ""
 });
@@ -392,7 +401,7 @@ check(
 // ── 라우트 ──────────────────────────────────────────────────────────────
 const historyRequests = [];
 const agent = {
-	modelList: () => ({ default: GEMINI_MODELS[0].id, models: GEMINI_MODELS }),
+	modelList: async () => ({ default: models[0].id, models }),
 	listThreads: async () => [{ id: "1", busy: false }],
 	threadHistory: async (id, limit) => {
 		historyRequests.push({ id, limit });
@@ -418,7 +427,17 @@ check("/models 는 토큰 없이 401", models401.status === 401, String(models40
 
 const models200 = await handle(new Request("https://a/models", { headers: auth }), env, agent, ownership);
 const modelBody = await models200.json();
-check("/models 는 기본 모델과 목록을 준다", models200.ok && modelBody.default === GEMINI_MODELS[0].id && modelBody.models.length === 3);
+check(
+	"/models 는 기본 모델과 목록을 준다",
+	models200.ok && modelBody.default === models[0].id && modelBody.models.length === models.length,
+	JSON.stringify(modelBody).slice(0, 120)
+);
+check(
+	"/models 의 모델은 provider 를 함께 준다",
+	modelBody.models.every((model) => typeof model.provider === "string" && model.provider !== "") &&
+		modelBody.models.every((model) => model.provider === "google"),
+	JSON.stringify(modelBody.models[0])
+);
 
 const threads = await handle(new Request("https://a/threads", { headers: auth }), env, agent, ownership);
 check("/threads 는 대화 목록을 `threads` 로 준다", threads.ok && (await threads.json()).threads.length === 1);

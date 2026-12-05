@@ -11,6 +11,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { type ProviderId } from "../agent/provider-ids.ts";
 
 /** One flag's value: what it was given, or `true` when it was given alone. */
 export type Flag = string | boolean;
@@ -333,19 +334,6 @@ export function extensionSpecs(values: Values): string[] {
 	});
 }
 
-/** `--model`, checked against what the target can run. */
-export function modelText(
-	values: Values,
-	models: readonly string[]
-): string | undefined {
-	const model = values.model;
-	if (model === undefined) return undefined;
-	if (typeof model !== "string" || !models.includes(model)) {
-		fail(`Unsupported model: ${String(model)}\nAvailable models:\n  ${models.join("\n  ")}`);
-	}
-	return model;
-}
-
 /** `--port`: 1 to 65535. */
 export function portOf(
 	values: Values,
@@ -381,8 +369,6 @@ export interface TargetContext {
 	cwd: string;
 	/** This package's root: the bundles in `dist/` are what a target uploads. */
 	packageRoot: string;
-	/** The Gemini API key the target should inject, when it needs one. */
-	geminiKey: string;
 	run: typeof run;
 	/** `run` with the terminal attached, for a program that asks its own questions. */
 	runInteractive: typeof runInteractive;
@@ -395,7 +381,6 @@ export interface TargetContext {
 	findBinary: typeof findBinary;
 	promptText: typeof promptText;
 	tokenText: typeof tokenText;
-	modelText: typeof modelText;
 	portOf: typeof portOf;
 	textOf: typeof textOf;
 	stage: typeof stage;
@@ -486,10 +471,10 @@ export interface Target {
 	key: string;
 	title: string;
 	detail: string;
-	/** The models this target can run, first one the default. */
-	models: readonly string[];
-	/** Whether `create` needs a Gemini API key for this target. */
-	needsKey: boolean;
+	/** The providers this target runs with no key at all, such as Workers AI on cf. */
+	builtIn: readonly ProviderId[];
+	/** Whether `create` needs at least one provider key for this target. */
+	requiresKey: boolean;
 	/** Create the resources and put the agent on them. */
 	deploy(ctx: TargetContext): Promise<TargetResult>;
 	/** Replace the code, keeping conversations, settings and `AUTH_TOKEN`. */
@@ -525,32 +510,4 @@ export interface Target {
 	 * the command: an agent that cannot be reached says why in `error`.
 	 */
 	reach?(ctx: TargetContext): Promise<AgentReach>;
-}
-
-/**
- * The Gemini API key to deploy with: `--gemini-key`, else `GEMINI_API_KEY`,
- * else a question. An empty answer means "make one in my project", which the
- * `gcp` target does with the project's own service account, so the key never
- * has to travel through the terminal.
- */
-export async function geminiKeyFor(
-	values: Values,
-	dryRun: boolean
-): Promise<string> {
-	const given = typeof values["gemini-key"] === "string" ? values["gemini-key"].trim() : "";
-	if (given !== "") return given;
-	const fromEnv = (process.env.GEMINI_API_KEY ?? "").trim();
-	if (fromEnv !== "") return fromEnv;
-	if (dryRun) return "";
-	if (!process.stdin.isTTY) {
-		fail(
-			"No Gemini API key.\n" +
-				"  Pass --gemini-key <key> or set the GEMINI_API_KEY environment variable.\n" +
-				"  A key is free at https://aistudio.google.com/apikey (the cf target needs none)."
-		);
-	}
-	const answer = await askText(
-		"Gemini API key — press enter to issue a new one in the same project (https://aistudio.google.com/apikey): "
-	);
-	return answer;
 }
