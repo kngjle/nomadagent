@@ -163,11 +163,16 @@ button{font:inherit;color:inherit}
 .content{min-width:0;display:flex;flex-direction:column;gap:10px}
 .status{font-size:13px;color:var(--dim);display:flex;align-items:center;gap:7px}
 .status:empty{display:none}
-.status.busy::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;
- animation:pulse 1.1s ease-in-out infinite}
+/* A run's progress is three small dots that rise and fade in turn — no words. */
+.status.busy{gap:5px}
+.status .dot{width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.2;
+ animation:dots 1.2s ease-in-out infinite}
+.status .dot:nth-child(2){animation-delay:.16s}
+.status .dot:nth-child(3){animation-delay:.32s}
 /* The status line sits below the blocks a run has drawn, not above them. */
 .content:not(:empty)+.status{margin-top:10px}
-@keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
+@keyframes dots{0%,100%{opacity:.2;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
+@media (prefers-reduced-motion:reduce){.status .dot{animation:none;opacity:.45}}
 .note{font-size:13px;color:var(--dim);margin:0}
 .meta{font-size:12px;color:var(--dim);margin:0}
 .err{color:var(--err)}
@@ -832,26 +837,36 @@ function columnNote(text){
   var p=document.createElement("p");p.className="note";p.textContent=text;
   column.appendChild(p);bottom(true);return p;
 }
-function setStatus(out,text){
-  out.status.textContent=text;
-  if(text)out.status.classList.add("busy");else out.status.classList.remove("busy");
+/* Show or hide the run's progress dots. The line carries no words: three spans
+   animate in CSS, and aria-label is all a screen reader gets (see panel()). */
+function setStatus(out,on){
+  if(on){
+    if(!out.status.children.length){
+      for(var i=0;i<3;i++){var dot=document.createElement("span");dot.className="dot";out.status.appendChild(dot)}
+    }
+    out.status.classList.add("busy");
+  }else{
+    out.status.classList.remove("busy");
+    if(out.status.children.length)out.status.textContent="";
+  }
 }
 
 /* One run's turn: a column of blocks (thinking, tools, the answers, notes)
-   that each event family fills in, and the status line under them all. */
+   that each event family fills in, and the run's progress dots under them all. */
 function panel(){
   welcome.hidden=true;
   var turn=document.createElement("div");turn.className="turn ai";
   var content=document.createElement("div");content.className="content";
   turn.appendChild(content);column.appendChild(turn);
   var status=document.createElement("div");status.className="status";
+  status.setAttribute("role","status");status.setAttribute("aria-label","Working");
   turn.appendChild(status);
   bottom(true);
   return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false};
 }
 function resetPanel(out){
   out.content.textContent="";
-  out.status.textContent="";
+  setStatus(out,false);
   out.el.appendChild(out.status); /* keeps the one status line last, never a second */
   out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;
 }
@@ -1015,11 +1030,10 @@ function tokens(usage){
 function event(ev,out){
   var type=ev&&ev.type;
   if(type==="RUN_STARTED"){
-    setStatus(out,"Working\\u2026");
+    setStatus(out,true);
   }else if(type==="STEP_STARTED"){
-    setStatus(out,"Running "+(ev.stepName||"step")+"\\u2026");
-  }else if(type==="STEP_FINISHED"){
-    setStatus(out,"");
+    /* Every step — the model's turn or a tool — reads the same: dots, no name. */
+    setStatus(out,true);
   }else if(type==="REASONING_START"){
     reasonBlock(out,ev.messageId);
   }else if(type==="REASONING_MESSAGE_START"){
@@ -1043,12 +1057,16 @@ function event(ev,out){
   }else if(type==="REASONING_ENCRYPTED_VALUE"){
     /* Encrypted reasoning is forwarded to the agent, never shown. */
   }else if(type==="TEXT_MESSAGE_START"){
+    /* The answer is on screen, so the dots go: a later step brings them back. */
+    setStatus(out,false);
     answerBlock(out,ev.messageId);
   }else if(type==="TEXT_MESSAGE_CONTENT"){
+    setStatus(out,false);
     var answer=answerBlock(out,ev.messageId);
     var delta=ev.delta||"";
     answer.text+=delta;out.text+=delta;paint(answer);
   }else if(type==="TEXT_MESSAGE_CHUNK"){
+    setStatus(out,false);
     if(ev.delta){
       var streamed=answerBlock(out,ev.messageId);
       streamed.text+=ev.delta;out.text+=ev.delta;paint(streamed);
@@ -1096,7 +1114,7 @@ function event(ev,out){
   }else if(type==="CUSTOM"){
     line(out,"meta","CUSTOM "+(ev.name||""));
   }else if(type==="RUN_FINISHED"){
-    setStatus(out,"");
+    setStatus(out,false);
     if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"note","Waiting for input (interrupt)");
     var usage=tokens(ev.usage);
     if(usage)line(out,"meta",usage);
@@ -1104,7 +1122,7 @@ function event(ev,out){
     out.failed=true;
     var error=line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
     error.className="answer err";
-    setStatus(out,"");
+    setStatus(out,false);
   }
 }
 function thoughtFor(block){
@@ -1114,7 +1132,7 @@ function thoughtFor(block){
 /* Draw every answer of a run one last time and reveal its Copy button. */
 function settle(out){
   Object.keys(out.answers).forEach(function(id){finishBlock(out.answers[id])});
-  setStatus(out,"");
+  setStatus(out,false);
 }
 
 /* ── Token prompt ────────────────────────────────────────────────────── */
@@ -2175,7 +2193,8 @@ function stopTurn(){
   if(aborting||!busy)return;
   aborting=true;
   var panel=liveOut;
-  if(panel){stoppedPanel=panel;setStatus(panel,"Stopping\\u2026")}
+  /* Stopping is still a run in progress: the dots stay until it ends. */
+  if(panel){stoppedPanel=panel;setStatus(panel,true)}
   var id=threadId;
   stopRun(id).then(function(){
     aborting=false;
@@ -2185,7 +2204,7 @@ function stopTurn(){
        drawing and the composer keeps its Stop. The failed stop is shown in it. */
     aborting=false;stoppedPanel=null;
     if(threadId!==id||!liveOut)return;
-    setStatus(liveOut,"Working\\u2026");
+    setStatus(liveOut,true);
     line(liveOut,"note err","\\u26a0 Could not stop the turn: "+(err&&err.message?err.message:String(err)));
   });
 }
@@ -2201,7 +2220,7 @@ function interrupt(payload){
   if(aborting){attempt(payload,false);return}
   var id=threadId;
   aborting=true;
-  if(liveOut){stoppedPanel=liveOut;setStatus(liveOut,"Stopping the running turn\\u2026")}
+  if(liveOut){stoppedPanel=liveOut;setStatus(liveOut,true)}
   var after=function(){
     aborting=false;
     attempt(payload,threadId===id);
@@ -2222,7 +2241,7 @@ function attempt(payload,panelNow){
   var out=null;
   if(panelNow){
     out=livePanel();
-    setStatus(out,"Working\\u2026");
+    setStatus(out,true);
     busyNow(true);
   }
   send(payload,out).catch(function(err){
