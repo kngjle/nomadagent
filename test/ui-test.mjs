@@ -18,6 +18,11 @@
 //  - 기존(idle) 대화를 열면 MESSAGES_SNAPSHOT 뒤에 오는 STATE_SNAPSHOT 이 턴을
 //    열지 않아 빈 패널도, Stop 버튼도 생기지 않는다. 서버에 끝낼 턴이 없어
 //    RUN_FINISHED 가 오지 않아도 Stop 이 Stopping 에 갇히지 않는다.
+//  - 스냅샷에 `role: "tool"` 메시지가 섞여 있어도 다시 그린 대화에는 user 턴과
+//    assistant 답만 있고 Tool result 상자는 없다(도구 결과는 그 턴이 돌 때 보는 것이다).
+//  - RUN_FINISHED 는 `in · out` 과 함께 그 턴이 걸린 시간(`3.4s`)을 한 줄로 남기고,
+//    usage 가 없어도 시간은 남긴다. 도구 상자는 `tool calling <이름>` 이고, 결과 뒤에는
+//    `tool <이름> <시간>` 으로 바뀐다.
 //  - 모델 선택은 헤더의 버튼(`#model-btn`) 하나와 시트(`#model-sheet`)다. 버튼은
 //    고른 모델의 라벨(커스텀 id 는 프로바이더 접두사를 뺀 순수 id)을 쓰고, 누르면
 //    시트가 열린다. 시트는 담백한 2단이다 — 왼쪽은 지금 켜진 프로바이더의 텍스트
@@ -235,6 +240,9 @@ const opened = [];
 const HISTORY = [
 	{ id: "h-1", role: "user", content: "예전 질문 하나" },
 	{ id: "h-2", role: "assistant", content: "예전 답 하나" },
+	// A tool result pi stores with the turn: re-reading the conversation must
+	// not draw it as a turn of its own.
+	{ id: "h-2t", role: "tool", content: "예전 도구 결과", toolCallId: "call-1" },
 	{ id: "h-3", role: "user", content: "예전 질문 둘" },
 	{ id: "h-4", role: "assistant", content: "예전 답 둘" },
 ];
@@ -550,6 +558,28 @@ const atPanel = () =>
 		.at(-1);
 /** The panels the live stream draws into. */
 const panels = () => column.children.filter(isPanel).length;
+/** The footer lines (class `meta`) the last live panel drew. */
+const metaLines = () => {
+	const at = atPanel();
+	const parts = [];
+	const walk = (node) => {
+		if (node.className === "meta" && node.text) parts.push(node.text);
+		for (const child of node.children) walk(child);
+	};
+	if (at >= 0) walk(column.children[at]);
+	return parts;
+};
+/** The summary line of every tool box the last live panel drew. */
+const toolSummaries = () => {
+	const at = atPanel();
+	const parts = [];
+	const walk = (node) => {
+		if (node.className === "tool" && node.children[0]) parts.push(node.children[0].text);
+		for (const child of node.children) walk(child);
+	};
+	if (at >= 0) walk(column.children[at]);
+	return parts;
+};
 
 // ── 새 대화에서 두 번 ───────────────────────────────────────────────────
 await send("첫 번째");
@@ -591,6 +621,18 @@ item?.dispatch("click");
 await flush();
 check("대화를 열면 스트림으로 한 번에 받는다", requests.includes("/threads/7") && opened.at(-1) === "7", requests.join(","));
 check("받은 스냅샷이 기록을 그린다", seen().includes("예전 답 둘") && seen().includes("예전 질문 하나"), drawn().join(" | "));
+/** Every turn the column holds, by its class. */
+const turns = () => column.children.filter((node) => node.className.startsWith("turn ")).map((node) => node.className);
+check(
+	"스냅샷의 tool 메시지는 Tool result 상자로 그리지 않는다",
+	!seen().includes("Tool result") && !seen().includes("예전 도구 결과") && !created.some((el) => el.className === "tool"),
+	drawn().join(" | ")
+);
+check(
+	"다시 그린 대화에는 user 턴과 assistant 답만 있다",
+	turns().length === 6 && turns().every((name) => name === "turn user" || name === "turn ai"),
+	JSON.stringify(turns())
+);
 // 기존(idle) 대화: MESSAGES_SNAPSHOT 뒤의 STATE_SNAPSHOT 은 턴이 아니다.
 check(
 	"기존 대화를 열면 버튼이 Send — Stop 이 아니다",
@@ -635,9 +677,38 @@ live.push({ type: "TEXT_MESSAGE_END", messageId: "m-1" });
 await flush();
 check("스트림의 답이 화면에 그려진다", seen().includes("스트림으로 온 답"), drawn().join(" | "));
 
-live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-1", outcome: { type: "success" } });
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-1", usage: { input: 12, output: 34 }, outcome: { type: "success" } });
 await flush();
 check("RUN_FINISHED 뒤에는 실행 중이 아니다 (버튼이 Send)", element("send").getAttribute("aria-label") === "Send", element("send").getAttribute("aria-label"));
+check(
+	"RUN_FINISHED 는 in · out 과 함께 턴 소요 시간을 남긴다",
+	metaLines().some((text) => /^in 12 · out 34 · \d+\.\ds$/.test(text)),
+	JSON.stringify(metaLines())
+);
+
+// ── 도구 호출과 결과: 결과 요약 줄에 도구 소요 시간 ──────────────────────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-tool", protocolVersion: "1.0" });
+live.push({ type: "TOOL_CALL_START", toolCallId: "call-9", toolCallName: "search" });
+live.push({ type: "TOOL_CALL_ARGS", toolCallId: "call-9", delta: "{\"q\":\"수원 날씨\"}" });
+live.push({ type: "TOOL_CALL_END", toolCallId: "call-9" });
+await flush();
+check("도구 호출은 result 전까지 tool calling 이다", toolSummaries().includes("tool calling search"), JSON.stringify(toolSummaries()));
+live.push({ type: "TOOL_CALL_RESULT", toolCallId: "call-9", content: "맑음 3도", role: "tool" });
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-tool", role: "assistant" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-tool", delta: "도구로 확인했습니다" });
+live.push({ type: "TEXT_MESSAGE_END", messageId: "m-tool" });
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-tool", outcome: { type: "success" } });
+await flush();
+check(
+	"도구 결과 요약 줄은 `tool <이름> <시간>` 이다",
+	toolSummaries().some((text) => /^tool search \d+\.\ds$/.test(text)),
+	JSON.stringify(toolSummaries())
+);
+check(
+	"usage 가 없어도 턴 소요 시간은 남긴다",
+	metaLines().length === 1 && /^\d+\.\ds$/.test(metaLines()[0]),
+	JSON.stringify(metaLines())
+);
 
 // ── 실행 중에 보내면 먼저 멈추고 새 턴 ────────────────────────────────────
 live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-2", protocolVersion: "1.0" });

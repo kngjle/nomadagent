@@ -844,12 +844,12 @@ function panel(){
   turn.appendChild(content);column.appendChild(turn);
   var status=document.createElement("div");status.className="status";content.appendChild(status);
   bottom(true);
-  return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false};
+  return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false,started:Date.now()};
 }
 function resetPanel(out){
   out.content.textContent="";
   out.status=document.createElement("div");out.status.className="status";out.content.appendChild(out.status);
-  out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;
+  out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;out.started=Date.now();
 }
 function line(out,cls,text){
   var el=document.createElement("div");el.className=cls;el.textContent=text||"";
@@ -904,12 +904,12 @@ function toolBlock(out,id,name){
   var block=out.tools[id];
   if(!block){
     var box=document.createElement("details");box.className="tool";
-    var summary=document.createElement("summary");summary.textContent="Tool \\u00b7 "+(name||id);
+    var summary=document.createElement("summary");summary.textContent="tool calling "+(name||id);
     box.appendChild(summary);
     var args=document.createElement("div");args.className="tool-args";args.hidden=true;box.appendChild(args);
     var result=document.createElement("div");result.className="tool-result";result.hidden=true;box.appendChild(result);
     out.content.appendChild(box);bottom();
-    block=out.tools[id]={box:box,summary:summary,args:args,result:result,text:"",name:name||id};
+    block=out.tools[id]={box:box,summary:summary,args:args,result:result,text:"",name:name||id,started:Date.now()};
   }
   return block;
 }
@@ -930,7 +930,9 @@ function activityBlock(out,id,type,content,replace){
 }
 
 /* A stored conversation as the page shows a live one: the user's turns as
-   bubbles, the answers as rendered markdown, and tool results folded away.
+   bubbles and the answers as rendered markdown. Tool results stay out of it:
+   they belong to the turn that ran them, which a live stream shows as its
+   tools unfold, and reading the conversation again is the exchange itself.
    Returns how many turns it drew, so an empty conversation can say so. */
 function showConversation(list){
   var drawn=0;
@@ -943,18 +945,9 @@ function showConversation(list){
     }else if(m.role==="assistant"){
       if(!text)return;
       aiText(text);drawn++;
-    }else if(m.role==="tool"){
-      if(!text)return;
-      toolNote(text);drawn++;
     }
   });
   return drawn;
-}
-function toolNote(text){
-  var box=document.createElement("details");box.className="tool";
-  var summary=document.createElement("summary");summary.textContent="Tool result";
-  var body=document.createElement("div");body.className="tool-result";body.textContent=text;
-  box.appendChild(summary);box.appendChild(body);column.appendChild(box);
 }
 
 /* RFC 6902's add/replace/remove over the paths a state delta uses. */
@@ -1011,6 +1004,7 @@ function tokens(usage){
 function event(ev,out){
   var type=ev&&ev.type;
   if(type==="RUN_STARTED"){
+    out.started=Date.now();
     setStatus(out,"Working\\u2026");
   }else if(type==="STEP_STARTED"){
     setStatus(out,"Running "+(ev.stepName||"step")+"\\u2026");
@@ -1066,12 +1060,12 @@ function event(ev,out){
     }
   }else if(type==="TOOL_CALL_END"){
     var endedCall=out.tools[ev.toolCallId];
-    if(endedCall)endedCall.summary.textContent="Tool \\u00b7 "+endedCall.name+" \\u00b7 done";
+    if(endedCall)endedCall.summary.textContent="tool calling "+endedCall.name;
   }else if(type==="TOOL_CALL_RESULT"){
     var result=toolBlock(out,ev.toolCallId);
     result.result.textContent=ev.content===undefined?"":String(ev.content);
     result.result.hidden=!result.result.textContent;
-    result.summary.textContent="Tool \\u00b7 "+result.name+" \\u00b7 result";
+    result.summary.textContent="tool "+result.name+" "+tookFor(result);
     bottom();
   }else if(type==="STATE_SNAPSHOT"||type==="STATE_DELTA"){
     mergeState(ev);
@@ -1094,8 +1088,10 @@ function event(ev,out){
   }else if(type==="RUN_FINISHED"){
     setStatus(out,"");
     if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"note","Waiting for input (interrupt)");
-    var usage=tokens(ev.usage);
-    if(usage)line(out,"meta",usage);
+    /* The turn's own line: what it used and how long it took, the time shown
+       even when the provider reported no usage. */
+    var meta=[tokens(ev.usage),out.started?tookFor(out):""].filter(Boolean).join(" \\u00b7 ");
+    if(meta)line(out,"meta",meta);
   }else if(type==="RUN_ERROR"){
     out.failed=true;
     var error=line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
@@ -1106,6 +1102,10 @@ function event(ev,out){
 function thoughtFor(block){
   var seconds=Math.round((Date.now()-block.started)/1000);
   return seconds<1?1:seconds;
+}
+/* How long a turn, or a tool call in it, took — to a tenth of a second. */
+function tookFor(block){
+  return ((Date.now()-block.started)/1000).toFixed(1)+"s";
 }
 /* Draw every answer of a run one last time and reveal its Copy button. */
 function settle(out){
