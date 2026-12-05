@@ -862,13 +862,13 @@ function panel(){
   status.setAttribute("role","status");status.setAttribute("aria-label","Working");
   turn.appendChild(status);
   bottom(true);
-  return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false};
+  return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false,started:Date.now()};
 }
 function resetPanel(out){
   out.content.textContent="";
   setStatus(out,false);
   out.el.appendChild(out.status); /* keeps the one status line last, never a second */
-  out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;
+  out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;out.started=Date.now();
 }
 function line(out,cls,text){
   var el=document.createElement("div");el.className=cls;el.textContent=text||"";
@@ -923,12 +923,12 @@ function toolBlock(out,id,name){
   var block=out.tools[id];
   if(!block){
     var box=document.createElement("details");box.className="tool";
-    var summary=document.createElement("summary");summary.textContent="Tool \\u00b7 "+(name||id);
+    var summary=document.createElement("summary");summary.textContent="tool calling "+(name||id);
     box.appendChild(summary);
     var args=document.createElement("div");args.className="tool-args";args.hidden=true;box.appendChild(args);
     var result=document.createElement("div");result.className="tool-result";result.hidden=true;box.appendChild(result);
     out.content.appendChild(box);bottom();
-    block=out.tools[id]={box:box,summary:summary,args:args,result:result,text:"",name:name||id};
+    block=out.tools[id]={box:box,summary:summary,args:args,result:result,text:"",name:name||id,started:Date.now()};
   }
   return block;
 }
@@ -949,7 +949,9 @@ function activityBlock(out,id,type,content,replace){
 }
 
 /* A stored conversation as the page shows a live one: the user's turns as
-   bubbles, the answers as rendered markdown, and tool results folded away.
+   bubbles and the answers as rendered markdown. Tool results stay out of it:
+   they belong to the turn that ran them, which a live stream shows as its
+   tools unfold, and reading the conversation again is the exchange itself.
    Returns how many turns it drew, so an empty conversation can say so. */
 function showConversation(list){
   var drawn=0;
@@ -962,18 +964,9 @@ function showConversation(list){
     }else if(m.role==="assistant"){
       if(!text)return;
       aiText(text);drawn++;
-    }else if(m.role==="tool"){
-      if(!text)return;
-      toolNote(text);drawn++;
     }
   });
   return drawn;
-}
-function toolNote(text){
-  var box=document.createElement("details");box.className="tool";
-  var summary=document.createElement("summary");summary.textContent="Tool result";
-  var body=document.createElement("div");body.className="tool-result";body.textContent=text;
-  box.appendChild(summary);box.appendChild(body);column.appendChild(box);
 }
 
 /* RFC 6902's add/replace/remove over the paths a state delta uses. */
@@ -1030,6 +1023,7 @@ function tokens(usage){
 function event(ev,out){
   var type=ev&&ev.type;
   if(type==="RUN_STARTED"){
+    out.started=Date.now();
     setStatus(out,true);
   }else if(type==="STEP_STARTED"){
     /* Every step — the model's turn or a tool — reads the same: dots, no name. */
@@ -1088,12 +1082,12 @@ function event(ev,out){
     }
   }else if(type==="TOOL_CALL_END"){
     var endedCall=out.tools[ev.toolCallId];
-    if(endedCall)endedCall.summary.textContent="Tool \\u00b7 "+endedCall.name+" \\u00b7 done";
+    if(endedCall)endedCall.summary.textContent="tool calling "+endedCall.name;
   }else if(type==="TOOL_CALL_RESULT"){
     var result=toolBlock(out,ev.toolCallId);
     result.result.textContent=ev.content===undefined?"":String(ev.content);
     result.result.hidden=!result.result.textContent;
-    result.summary.textContent="Tool \\u00b7 "+result.name+" \\u00b7 result";
+    result.summary.textContent="tool "+result.name+" "+tookFor(result);
     bottom();
   }else if(type==="STATE_SNAPSHOT"||type==="STATE_DELTA"){
     mergeState(ev);
@@ -1116,8 +1110,10 @@ function event(ev,out){
   }else if(type==="RUN_FINISHED"){
     setStatus(out,false);
     if(ev.outcome&&ev.outcome.type==="interrupt")line(out,"note","Waiting for input (interrupt)");
-    var usage=tokens(ev.usage);
-    if(usage)line(out,"meta",usage);
+    /* The turn's own line: what it used and how long it took, the time shown
+       even when the provider reported no usage. */
+    var meta=[tokens(ev.usage),out.started?tookFor(out):""].filter(Boolean).join(" \\u00b7 ");
+    if(meta)line(out,"meta",meta);
   }else if(type==="RUN_ERROR"){
     out.failed=true;
     var error=line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
@@ -1128,6 +1124,10 @@ function event(ev,out){
 function thoughtFor(block){
   var seconds=Math.round((Date.now()-block.started)/1000);
   return seconds<1?1:seconds;
+}
+/* How long a turn, or a tool call in it, took — to a tenth of a second. */
+function tookFor(block){
+  return ((Date.now()-block.started)/1000).toFixed(1)+"s";
 }
 /* Draw every answer of a run one last time and reveal its Copy button. */
 function settle(out){
@@ -2318,12 +2318,26 @@ loadAll();
 `;
 
 /**
+ * The agent's name as the page writes it: words split on `-`, `_` and spaces,
+ * each starting with a capital and keeping the letters it was given, so a
+ * deployment's `assist`, `my-agent`, `my_agent` and `ownAgent` read as
+ * `Assist`, `MyAgent`, `MyAgent` and `OwnAgent`.
+ */
+function displayName(name: string): string {
+	return name
+		.split(/[-_\s]+/)
+		.filter((word) => word !== "")
+		.map((word) => word[0].toUpperCase() + word.slice(1))
+		.join("");
+}
+
+/**
  * The page for an agent of this name. The name reaches the markup as text, so
  * it is escaped here rather than trusted: it is set by a deployment, and a
  * stray `&` in it must not break the page.
  */
 export function page(name: string): string {
-	const safe = name
+	const safe = displayName(name)
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")

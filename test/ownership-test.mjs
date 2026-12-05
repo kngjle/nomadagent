@@ -212,7 +212,7 @@ const env = { AUTH_TOKEN: "secret-token", AGENT_NAME: "mybot" };
 
 const page = await handle(new Request("https://agent/"), env, fakeAgent, ownership);
 const html = await page.text();
-check("GET / 는 에이전트 이름이 들어간 채팅 화면", page.ok && html.includes("<title>mybot</title>") && html.includes("<h1>mybot</h1>"));
+check("GET / 는 에이전트 이름이 들어간 채팅 화면", page.ok && html.includes("<title>Mybot</title>") && html.includes("<h1>Mybot</h1>"));
 
 const closed = await handle(new Request("https://agent/_export"), env, fakeAgent, ownership);
 check("토큰 없이는 /_export 가 401", closed.status === 401, String(closed.status));
