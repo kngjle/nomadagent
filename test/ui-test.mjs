@@ -26,7 +26,8 @@
 //    테두리 없는 메뉴 줄로 그리고 그 아래 커스텀 id 입력칸 하나를 늘 보여 준다.
 //    모델 줄을 고르면, 칸에 id 를 넣고 Enter 를 누르면 곧바로 적용하고
 //    `POST /settings/model` 로 저장하고 시트를 닫는다. 보내는 id 와 저장하는 기본
-//    모델은 `provider/id` 이며, 이미 붙은 접두사는 중복하지 않는다. 시트 헤드의
+//    모델은 `provider/id` 이며, 이미 붙은 접두사는 중복하지 않는다. 왼쪽에서 다른
+//    프로바이더를 고르면 칸은 그 프로바이더 몫으로 비운다. 시트 헤드의
 //    `+ Add Provider` 는 `#provider-add-form` 을 펼쳐 프로바이더·키를
 //    `PUT /settings/providers/:id` 로 저장하고, 설정 안내의 링크는 시트를 그 폼과
 //    함께 연다. 시트는 배경·닫기 버튼·Escape 로 닫힌다.
@@ -983,6 +984,35 @@ check(
 	"OpenRouter 의 vendor/model id 에도 openrouter/ 를 붙인다",
 	modelsSaved.at(-1) === "openrouter/anthropic/claude-sonnet-5.5" && modelLabel.textContent === "anthropic/claude-sonnet-5.5",
 	JSON.stringify({ saved: modelsSaved.at(-1), label: modelLabel.textContent })
+);
+
+// ── 프로바이더를 바꾸면 커스텀 칸은 그 프로바이더 몫으로 비운다 ──────────
+modelBtn.dispatch("click");
+await flush();
+check(
+	"커스텀 모델로 시트를 열면 칸에 그 id 가 있다",
+	customField.value === "anthropic/claude-sonnet-5.5",
+	JSON.stringify(customField.value)
+);
+providerPick("google").dispatch("click");
+await flush();
+check(
+	"다른 프로바이더를 고르면 커스텀 칸은 이전 프로바이더의 id 를 남기지 않고 비워진다",
+	customField.value === "",
+	JSON.stringify({ provider: context.activeProvider, value: customField.value })
+);
+check(
+	"프로바이더를 바꾸는 것만으로는 모델·기본 모델을 바꾸지 않는다",
+	context.selectedModel() === "openrouter/anthropic/claude-sonnet-5.5" &&
+		modelLabel.textContent === "anthropic/claude-sonnet-5.5",
+	JSON.stringify({ model: context.selectedModel(), label: modelLabel.textContent })
+);
+element("model-close").dispatch("click");
+await flush();
+check(
+	"시트를 닫으면 칸은 지금 모델의 id 로 돌아온다",
+	customField.value === "anthropic/claude-sonnet-5.5",
+	JSON.stringify(customField.value)
 );
 
 // ── 목록은 최대 5개, custom: true 는 목록이 아니라 커스텀 칸으로 ─────────

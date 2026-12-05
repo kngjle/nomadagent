@@ -1316,13 +1316,15 @@ function fillProviders(){
   });
 }
 /* The left column only chooses which models the right column lists; the model
-   a run uses changes when a row or the custom field is used. */
+   a run uses changes when a row or the custom field is used. The custom field
+   answers the provider above it, so a switch starts it empty rather than
+   carrying the last provider's id over. */
 function chooseProvider(provider){
   if(provider===activeProvider)return;
   activeProvider=provider;
   fillProviders();
   fillModelList(provider);
-  syncCustomField();
+  customModel.value="";
 }
 /* The chosen provider's curated models as clickable rows, the pick marked.
    A row is the model itself, so a click applies it. */
