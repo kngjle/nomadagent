@@ -1317,14 +1317,27 @@ function fillProviders(){
 }
 /* The left column only chooses which models the right column lists; the model
    a run uses changes when a row or the custom field is used. The custom field
-   answers the provider above it, so a switch starts it empty rather than
-   carrying the last provider's id over. */
+   answers the provider above it, so a switch shows the applied custom id when
+   it belongs to the provider switched to — coming back to the model's own
+   provider restores it — and starts empty for any other provider, so the last
+   provider's id is never carried over. */
 function chooseProvider(provider){
   if(provider===activeProvider)return;
   activeProvider=provider;
   fillProviders();
   fillModelList(provider);
-  customModel.value="";
+  customModel.value=customIdFor(provider);
+}
+/* The custom field's content for 'provider': the applied model's id without
+   its provider prefix when that model is a custom one of this provider, and
+   nothing for a listed model or another provider's id. */
+function customIdFor(provider){
+  if(currentModel==="")return "";
+  var listed=curatedModels.some(function(model){
+    return model.id===currentModel&&model.provider===provider;
+  });
+  if(listed||ownerOfModel(currentModel)!==provider)return "";
+  return withoutProvider(currentModel,provider);
 }
 /* The chosen provider's curated models as clickable rows, the pick marked.
    A row is the model itself, so a click applies it. */

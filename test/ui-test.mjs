@@ -27,7 +27,8 @@
 //    모델 줄을 고르면, 칸에 id 를 넣고 Enter 를 누르면 곧바로 적용하고
 //    `POST /settings/model` 로 저장하고 시트를 닫는다. 보내는 id 와 저장하는 기본
 //    모델은 `provider/id` 이며, 이미 붙은 접두사는 중복하지 않는다. 왼쪽에서 다른
-//    프로바이더를 고르면 칸은 그 프로바이더 몫으로 비운다. 시트 헤드의
+//    프로바이더를 고르면 칸은 그 프로바이더 몫으로 비우고, 지금 모델의 프로바이더로
+//    돌아오면 그 커스텀 id 를 다시 채운다(목록의 모델이면 빈 칸 그대로다). 시트 헤드의
 //    `+ Add Provider` 는 `#provider-add-form` 을 펼쳐 프로바이더·키를
 //    `PUT /settings/providers/:id` 로 저장하고, 설정 안내의 링크는 시트를 그 폼과
 //    함께 연다. 시트는 배경·닫기 버튼·Escape 로 닫힌다.
@@ -894,6 +895,15 @@ check(
 	JSON.stringify({ model: context.selectedModel(), label: modelLabel.textContent, saves: modelsSaved.length })
 );
 check("고른 프로바이더의 모델 중 지금 모델은 없으므로 어느 줄도 선택이 아니다", modelList.children.every((row) => !row.classList.contains("on")));
+providerPick("google").dispatch("click");
+await flush();
+check(
+	"목록에 있는 모델의 프로바이더로 돌아오면 커스텀 칸은 빈 칸 그대로다",
+	customField.value === "" && modelRows().join(",") === "m1,m2",
+	JSON.stringify({ provider: context.activeProvider, value: customField.value })
+);
+providerPick("openai").dispatch("click");
+await flush();
 rowOf("o1").dispatch("click");
 await flush();
 check("다른 프로바이더의 모델을 고르면 그 모델로 적용·저장하고 닫는다", context.selectedModel() === "o1" && modelsSaved.at(-1) === "o1" && !sheetOpen(), JSON.stringify({ model: context.selectedModel(), saved: modelsSaved.at(-1) }));
@@ -1006,6 +1016,22 @@ check(
 	context.selectedModel() === "openrouter/anthropic/claude-sonnet-5.5" &&
 		modelLabel.textContent === "anthropic/claude-sonnet-5.5",
 	JSON.stringify({ model: context.selectedModel(), label: modelLabel.textContent })
+);
+const savedAtCustomSwitch = modelsSaved.length;
+providerPick("openrouter").dispatch("click");
+await flush();
+check(
+	"커스텀 모델의 프로바이더로 돌아오면 커스텀 칸에 그 id 가 다시 채워진다",
+	customField.value === "anthropic/claude-sonnet-5.5" &&
+		providerRow("openrouter")?.classList.contains("on") === true,
+	JSON.stringify({ provider: context.activeProvider, value: customField.value })
+);
+check(
+	"프로바이더를 돌아와도 모델·기본 모델은 그대로다",
+	context.selectedModel() === "openrouter/anthropic/claude-sonnet-5.5" &&
+		modelLabel.textContent === "anthropic/claude-sonnet-5.5" &&
+		modelsSaved.length === savedAtCustomSwitch,
+	JSON.stringify({ model: context.selectedModel(), saves: modelsSaved.length })
 );
 element("model-close").dispatch("click");
 await flush();
