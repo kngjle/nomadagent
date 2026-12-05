@@ -18,6 +18,11 @@
 //  - 기존(idle) 대화를 열면 MESSAGES_SNAPSHOT 뒤에 오는 STATE_SNAPSHOT 이 턴을
 //    열지 않아 빈 패널도, Stop 버튼도 생기지 않는다. 서버에 끝낼 턴이 없어
 //    RUN_FINISHED 가 오지 않아도 Stop 이 Stopping 에 갇히지 않는다.
+//  - 실행 중임은 `.status` 줄의 글자 없는 점 세 개가 은은하게 움직이는 것으로만
+//    보여 준다(`aria-label` 외에는 낱말이 없다). RUN_STARTED·STEP_STARTED 에 뜨고,
+//    답변(TEXT_MESSAGE_*)이 시작되면 사라지며, 그 턴에 다음 STEP_STARTED 가 오면
+//    다시 뜨고, RUN_FINISHED·RUN_ERROR 에 사라진다. 줄은 생각·도구·답변 블록
+//    다음, 턴의 맨 아래에 그대로 남는다.
 //  - 모델 선택은 헤더의 버튼(`#model-btn`) 하나와 시트(`#model-sheet`)다. 버튼은
 //    고른 모델의 라벨(커스텀 id 는 프로바이더 접두사를 뺀 순수 id)을 쓰고, 누르면
 //    시트가 열린다. 시트는 담백한 2단이다 — 왼쪽은 지금 켜진 프로바이더의 텍스트
@@ -443,6 +448,15 @@ check(
 	"커스텀 칸 CSS 가 다르다"
 );
 check(
+	"진행 표시는 CSS 로 점 세 개를 차례로 움직이고, 움직임을 줄이면 멈춘다",
+	/\.status \.dot\{[^}]*animation:dots/.test(html) &&
+		/\.status \.dot:nth-child\(3\)\{animation-delay:\.32s\}/.test(html) &&
+		/@keyframes dots\{/.test(html) &&
+		/@media \(prefers-reduced-motion:reduce\)\{\.status \.dot\{animation:none/.test(html) &&
+		/\.status:empty\{display:none\}/.test(html),
+	"진행 표시 CSS 가 다르다"
+);
+check(
 	"모델 줄은 테두리 없이 선택만 옅게 강조한다",
 	/\.model-item\{[^}]*border:0[^}]*background:transparent/.test(html) &&
 		/\.model-item\.on\{background:var\(--hover\)/.test(html) &&
@@ -522,17 +536,19 @@ async function send(text) {
 	await flush();
 }
 
-/** Every text the conversation column shows, one part per fragment. */
-function drawn() {
+/** Every text a node draws, one part per fragment, in the order it draws them. */
+function drawnIn(node) {
 	const parts = [];
-	const walk = (node) => {
-		if (node.text) parts.push(node.text);
-		if (node.html) parts.push(node.html);
-		for (const child of node.children) walk(child);
+	const walk = (at) => {
+		if (at.text) parts.push(at.text);
+		if (at.html) parts.push(at.html);
+		for (const child of at.children) walk(child);
 	};
-	walk(column);
+	walk(node);
 	return parts;
 }
+/** Every text the conversation column shows, one part per fragment. */
+const drawn = () => drawnIn(column);
 const seen = () => drawn().join("\u0000");
 const times = (text) => seen().split(text).length - 1;
 /** Where in the column the user's turn with `text` sits. */
@@ -540,8 +556,7 @@ const atBubble = (text) =>
 	column.children.findIndex((node) => node.className === "turn user" && node.children.some((bubble) => bubble.text === text));
 /** Whether a turn is a live panel: an AI turn with a status line (busy or not). */
 const isPanel = (node) =>
-	node.className === "turn ai" &&
-	node.children.some((content) => content.children.some((child) => child.classList.contains("status")));
+	node.className === "turn ai" && node.children.some((child) => child.classList.contains("status"));
 /** Where the live panel — the last AI turn with a status line — sits. */
 const atPanel = () =>
 	column.children
@@ -744,21 +759,158 @@ live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-3", outcome: { type: 
 await flush();
 check("다시 붙은 스트림의 답도 그려진다", seen().includes("이어지는 답"), drawn().join(" | "));
 
-// ── 서버에 끝낼 턴이 없어 RUN_FINISHED 가 오지 않아도 Stopping 에 갇히지 않는다 ──
+// ── 서버에 끝낼 턴이 없어 RUN_FINISHED 가 오지 않아도 표시가 사라진다 ──
 live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-lost", protocolVersion: "1.0" });
 await flush();
+const lostTurn = column.children.at(-1);
+const lostLine = lostTurn.children.find((child) => child.classList.contains("status"));
+const dotsOf = (line) => (line ? line.children.filter((child) => child.classList.contains("dot")) : []);
 check("실행 중에는 버튼이 Stop", button.getAttribute("aria-label") === "Stop", button.getAttribute("aria-label"));
+check(
+	"실행 중에는 글자 없는 점 세 개가 뜬다",
+	dotsOf(lostLine).length === 3 && lostLine.classList.contains("busy") && lostLine.textContent === "",
+	`${dotsOf(lostLine).length}개: "${lostLine?.textContent}" (${lostLine?.className})`
+);
 button.dispatch("click");
 await flush();
-check("Stop 을 누르면 Stopping 이라고 보여 준다", seen().includes("Stopping"), drawn().join(" | "));
+check(
+	"Stop 을 눌러도 끝날 때까지 표시는 그대로다",
+	dotsOf(lostLine).length === 3 && lostLine.classList.contains("busy") && !seen().includes("Stopping"),
+	`${dotsOf(lostLine).length}개: ${drawn().join(" | ")}`
+);
 await new Promise((resolve) => setTimeout(resolve, 1200));
 check(
-	"RUN_FINISHED 가 없어도 Stopping 에 갇히지 않는다 (버튼이 Send)",
+	"RUN_FINISHED 가 없어도 Stop 에 갇히지 않는다 (버튼이 Send)",
 	button.getAttribute("aria-label") === "Send",
 	button.getAttribute("aria-label")
 );
 check("그 턴은 Stopped 로 남는다", seen().includes("Stopped"), drawn().join(" | "));
-check("Stopping 은 지워진다", !seen().includes("Stopping"), drawn().join(" | "));
+check(
+	"멈춘 턴의 표시는 사라진다",
+	dotsOf(lostLine).length === 0 && !lostLine.classList.contains("busy") && lostLine.textContent === "",
+	`${dotsOf(lostLine).length}개: "${lostLine?.textContent}" (${lostLine?.className})`
+);
+
+// ── 실행 중 표시는 글자 없는 점 세 개 — 생각·도구·답변 아래, 턴의 맨 아래 ──
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-status", protocolVersion: "1.0" });
+live.push({ type: "STEP_STARTED", stepName: "generation" });
+await flush();
+const statusTurn = column.children.at(-1);
+const statusLine = statusTurn.children.find((child) => child.classList.contains("status"));
+const statusContent = statusTurn.children.find((child) => child.classList.contains("content"));
+const statusDots = () => dotsOf(statusLine);
+const busy = () => statusLine.classList.contains("busy");
+check(
+	"RUN_STARTED·STEP_STARTED 면 점 세 개가 뜬다",
+	statusDots().length === 3 && busy(),
+	`${statusDots().length}개: ${statusLine?.className}`
+);
+check(
+	"점은 어떤 글자도 그리지 않고 aria-label 로만 진행 중임을 알린다",
+	statusLine.textContent === "" &&
+		drawnIn(statusLine).length === 0 &&
+		statusLine.getAttribute("role") === "status" &&
+		statusLine.getAttribute("aria-label") === "Working",
+	`"${statusLine?.textContent}": ${JSON.stringify(statusLine?.attributes)}`
+);
+check(
+	"상태 줄은 content 안이 아니라 턴의 자식이다",
+	Boolean(statusLine) && statusLine.parentNode === statusTurn && !statusContent.children.includes(statusLine),
+	statusTurn?.children.map((child) => child.className).join(",")
+);
+check(
+	"상태 줄은 턴의 마지막 자식이다",
+	statusLine !== undefined && statusTurn.children.at(-1) === statusLine,
+	statusTurn?.children.map((child) => child.className).join(",")
+);
+live.push({ type: "REASONING_START", messageId: "rs-1" });
+live.push({ type: "REASONING_MESSAGE_CONTENT", messageId: "rs-1", delta: "상태 줄 시험 생각" });
+live.push({ type: "REASONING_MESSAGE_END", messageId: "rs-1" });
+await flush();
+check("생각을 그리는 동안에도 점은 그대로다", statusDots().length === 3 && busy(), statusLine?.className);
+// generation 단계가 끝나고 도구 단계가 시작되어도 점은 이어진다.
+live.push({ type: "STEP_FINISHED", stepName: "generation" });
+live.push({ type: "STEP_STARTED", stepName: "tool:bash" });
+live.push({ type: "TOOL_CALL_START", toolCallId: "tc-1", toolCallName: "bash" });
+live.push({ type: "TOOL_CALL_ARGS", toolCallId: "tc-1", delta: "{}" });
+live.push({ type: "TOOL_CALL_END", toolCallId: "tc-1" });
+live.push({ type: "TOOL_CALL_RESULT", toolCallId: "tc-1", content: "도구 결과" });
+await flush();
+check(
+	"도구 단계도 이름 없이 점만 보여 준다",
+	statusDots().length === 3 && busy() && statusLine.textContent === "",
+	`${statusDots().length}개: "${statusLine?.textContent}"`
+);
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-status", role: "assistant" });
+await flush();
+check(
+	"답변이 시작되면 점이 사라진다",
+	statusDots().length === 0 && !busy() && statusLine.textContent === "",
+	`${statusDots().length}개: ${statusLine?.className}`
+);
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-status", delta: "맨 아래 답" });
+await flush();
+check("답변이 흐르는 동안에도 점은 없다", statusDots().length === 0 && !busy(), statusLine?.className);
+// 같은 턴에서 다음 도구 단계가 이어지면 점이 다시 뜬다.
+live.push({ type: "STEP_STARTED", stepName: "tool:read" });
+await flush();
+check(
+	"같은 턴의 다음 단계에서 점이 다시 뜬다",
+	statusDots().length === 3 && busy() && statusLine.textContent === "",
+	`${statusDots().length}개: ${statusLine?.className}`
+);
+live.push({ type: "TEXT_MESSAGE_CHUNK", messageId: "m-status", delta: " — 이어짐" });
+await flush();
+check("TEXT_MESSAGE_CHUNK 로 답이 이어져도 점은 없다", statusDots().length === 0 && !busy(), statusLine?.className);
+live.push({ type: "STEP_STARTED", stepName: "generation" });
+await flush();
+check("다음 generation 단계에서도 점이 다시 뜬다", statusDots().length === 3 && busy(), statusLine?.className);
+const statusText = drawnIn(statusContent).join("\u0000");
+check(
+	"생각·도구·답변은 content 안에 그 순서로 쌓이고 상태 줄은 그 밖에 있다",
+	statusText.indexOf("상태 줄 시험 생각") >= 0 &&
+		statusText.indexOf("상태 줄 시험 생각") < statusText.indexOf("Tool · bash") &&
+		statusText.indexOf("Tool · bash") < statusText.indexOf("맨 아래 답") &&
+		!statusText.includes("Working") &&
+		!statusText.includes("Running"),
+	statusText
+);
+check(
+	"한 턴에 상태 줄은 하나뿐이다",
+	statusTurn.children.filter((child) => child.classList.contains("status")).length === 1,
+	statusTurn.children.map((child) => child.className).join(",")
+);
+live.push({ type: "TEXT_MESSAGE_END", messageId: "m-status" });
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-status", outcome: { type: "success" } });
+await flush();
+check(
+	"턴이 끝나면 점이 사라지고 줄은 그 자리에 남는다",
+	statusDots().length === 0 && !busy() && statusLine.textContent === "" && statusTurn.children.at(-1) === statusLine,
+	`${statusDots().length}개: ${statusTurn.children.map((child) => child.className).join(",")}`
+);
+check(
+	"끝난 턴에는 답이 남고 상태 줄만 빈다",
+	drawnIn(statusTurn).join("\u0000").includes("맨 아래 답") &&
+		statusLine.textContent === "" &&
+		statusTurn.children.at(-1) === statusLine,
+	drawnIn(statusTurn).join(" | ")
+);
+check("화면 어디에도 Working·Running 같은 진행 낱말이 없다", !seen().includes("Working") && !seen().includes("Running"), drawn().join(" | "));
+
+// ── RUN_ERROR 도 점을 거둔다 ──────────────────────────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-error", protocolVersion: "1.0" });
+live.push({ type: "STEP_STARTED", stepName: "generation" });
+await flush();
+const errorTurn = column.children.at(-1);
+const errorLine = errorTurn.children.find((child) => child.classList.contains("status"));
+check("오류 전에도 점이 떠 있다", dotsOf(errorLine).length === 3 && errorLine.classList.contains("busy"), errorLine?.className);
+live.push({ type: "RUN_ERROR", message: "모델 호출 실패" });
+await flush();
+check(
+	"RUN_ERROR 면 점을 거두고 오류만 남긴다",
+	dotsOf(errorLine).length === 0 && !errorLine.classList.contains("busy") && seen().includes("모델 호출 실패"),
+	`${dotsOf(errorLine).length}개: ${drawn().join(" | ")}`
+);
 
 // ── 모델 시트: 헤더 버튼 하나, 좌 프로바이더 · 우 모델, 접힌 커스텀 ─────────
 const modelBtn = element("model-btn");
