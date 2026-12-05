@@ -324,8 +324,8 @@ try {
 	});
 	const noModelBody = await noModelRun.json().catch(() => ({}));
 	check(
-		"설정 전 /run 은 Settings 안내와 함께 400",
-		noModelRun.status === 400 && /Settings/.test(String(noModelBody.error)),
+		"설정 전 /run 은 모델 시트 안내와 함께 400",
+		noModelRun.status === 400 && /model sheet/.test(String(noModelBody.error)),
 		`${noModelRun.status} ${JSON.stringify(noModelBody)}`
 	);
 	check("/settings 도 토큰 없이는 401", (await fetch(`${e.url}/settings`)).status === 401);

@@ -335,7 +335,7 @@ export class Agent {
 		return this.requiredSettings().view();
 	}
 
-	/** `POST /settings/providers/:id`: switch a provider on or off, or save its key. */
+	/** `POST` or `PUT /settings/providers/:id`: switch a provider on or off, or save its key. */
 	async setProvider(id: string, change: ProviderChange): Promise<SettingsView> {
 		return this.requiredSettings().setProvider(id, change);
 	}

@@ -37,7 +37,7 @@ export const EMPTY_SETTINGS: AgentSettings = { providers: {}, defaultModel: "" }
 
 /** What a turn says when it has no model to run on. */
 export const NO_MODEL_MESSAGE =
-	"No provider is set up yet. Open Settings (the gear in the web UI) and save an API key, then pick a model.";
+	"No provider is set up yet. Add a provider in the web UI's model sheet and save its API key, then pick a model.";
 
 /**
  * What a turn says when it names a model this deployment cannot run: the
@@ -45,7 +45,7 @@ export const NO_MODEL_MESSAGE =
  * model instead would run something the caller did not ask for.
  */
 export function modelUnavailableMessage(model: string): string {
-	return `Model ${JSON.stringify(model)} cannot run here: switch on the provider that runs it in Settings and save its key, or pick another model.`;
+	return `Model ${JSON.stringify(model)} cannot run here: switch on the provider that runs it in the web UI's model sheet and save its key, or pick another model.`;
 }
 
 /** How long a saved key may be: an API key, not a document. */
@@ -175,7 +175,7 @@ export interface SettingsView {
 	readonly models: readonly ModelInfo[];
 }
 
-/** What `POST /settings/providers/:id` takes. */
+/** What `POST` or `PUT /settings/providers/:id` takes. */
 export interface ProviderChange {
 	/** Switch it on or off; left out, it keeps its state. */
 	readonly enabled?: boolean;
@@ -245,7 +245,7 @@ export class ModelSettings {
 		};
 	}
 
-	/** `POST /settings/providers/:id`: save a switch or a key, then apply it. */
+	/** `POST` or `PUT /settings/providers/:id`: save a switch or a key, then apply it. */
 	async setProvider(id: string, change: ProviderChange): Promise<SettingsView> {
 		const provider = this.availableProvider(id);
 		const info = providerInfo(provider);

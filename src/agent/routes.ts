@@ -67,7 +67,7 @@ export interface AgentApi {
 	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
 	/** `GET /settings`: the providers this deployment offers, what is saved, and the models. */
 	providerSettings(): Promise<SettingsView>;
-	/** `POST /settings/providers/:id`: switch a provider on or off, or save its key. */
+	/** `POST` or `PUT /settings/providers/:id`: switch a provider on or off, or save its key. */
 	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
 	/** `POST /settings/model`: the model a new conversation starts on. */
 	setDefaultModel(model: string): Promise<SettingsView>;
@@ -142,7 +142,7 @@ export interface RouteEnv {
 /** The CORS headers every response carries, so a browser client can call in. */
 export const CORS = {
 	"Access-Control-Allow-Origin": "*",
-	"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+	"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
 	"Access-Control-Allow-Headers": "Content-Type, Accept, Authorization"
 };
 
@@ -316,7 +316,7 @@ export async function handle(
 	}
 
 	const providerRoute = /^\/settings\/providers\/([^/]+)$/.exec(url.pathname);
-	if (providerRoute !== null && request.method === "POST") {
+	if (providerRoute !== null && (request.method === "POST" || request.method === "PUT")) {
 		const id = decodeURIComponent(providerRoute[1] ?? "");
 		const body = await jsonBody(request);
 		if ("error" in body) return Response.json({ error: body.error }, { status: 400 });

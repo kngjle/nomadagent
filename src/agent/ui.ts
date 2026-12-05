@@ -5,13 +5,15 @@
  * `localStorage`.
  *
  * Layout: a collapsible left sidebar of conversations with `New chat`, `Extensions`
- * and `Log out` at its foot, a slim header with the agent's name, the model
- * button and the settings gear, a centered 760px conversation column, and a
- * centered composer. The model button names the model a run uses and opens the
- * model sheet — the providers this deployment can run, their curated models,
- * and a field for any other id — where a pick applies and is remembered at
- * once. Below 768px the sidebar becomes an overlay drawer and the page keeps
- * the safe-area insets of a notched phone. Light and dark follow the system.
+ * and `Log out` at its foot, a slim header with the agent's name and the model
+ * button, a centered 760px conversation column, and a centered composer. The
+ * model button names the model a run uses and opens the model sheet: the
+ * providers this deployment can run on the left, the chosen provider's curated
+ * models on the right, and the custom id field folded beneath them. A pick
+ * applies and is remembered at once, and `+ Add` in the sheet's head folds a
+ * small form where another provider and its key are saved. Below 768px the
+ * sidebar becomes an overlay drawer and the page keeps the safe-area insets of
+ * a notched phone. Light and dark follow the system.
  * Picking a conversation follows it from `GET /threads/:id` with `Accept:
  * text/event-stream`: the stored transcript and state arrive as the stream's
  * first events — the transcript drawn as the conversation, the state kept for
@@ -142,7 +144,6 @@ button{font:inherit;color:inherit}
  border-radius:8px;padding:5px 8px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;
  white-space:nowrap}
 #model-btn:hover{color:var(--fg);background:var(--hover)}
-#model-btn:disabled{opacity:.5;cursor:default}
 #model-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #model-btn .caret{flex:none;font-size:9px;opacity:.7}
 #log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
@@ -348,53 +349,57 @@ details[open]>summary{margin-bottom:8px}
 .mcp-add-actions .primary{padding:8px 14px;font-size:13.5px}
 .mcp-hint{margin:0;font-size:11.5px;line-height:1.5;color:var(--dim)}
 .mcp-hint code{font-family:var(--mono);font-size:11px;background:var(--inline);padding:1px 4px;border-radius:4px}
-/* Provider setup: one card per provider, its switch, and the key it runs on.
-   A saved key is never shown again — the field says so and takes a replacement. */
-.provider-list{display:flex;flex-direction:column;gap:10px}
-.provider{border:1px solid var(--line);border-radius:14px;padding:12px;background:var(--panel);
- display:flex;flex-direction:column;gap:9px}
-.provider-head{display:flex;align-items:center;gap:10px}
-.provider-head strong{flex:1;min-width:0;font-size:14px;font-weight:600}
-.provider-head .badge{flex:none}
-.provider-note{margin:0;font-size:11.5px;line-height:1.5;color:var(--dim)}
-.provider-note a{color:var(--link)}
-.provider-key{display:flex;align-items:center;gap:6px}
-.provider-key input{flex:1;min-width:0;border:1px solid var(--line);border-radius:10px;padding:8px 10px;
- background:var(--bg);color:inherit;font:inherit;font-size:13px}
-.provider-key input:focus{outline:2px solid var(--link);outline-offset:-1px}
-.provider-key input::placeholder{color:var(--dim);opacity:.8}
-.provider-key .primary{flex:none;padding:8px 13px;font-size:12.5px}
-.provider-key .mcp-clear{flex:none}
-.provider .switch{flex:none;display:inline-flex;align-items:center;cursor:pointer}
-.provider .switch input{position:absolute;opacity:0;width:0;height:0}
-.provider .switch span{width:38px;height:22px;border-radius:999px;background:var(--line);
- position:relative;transition:background .15s ease}
-.provider .switch span::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;
- border-radius:50%;background:var(--bg);box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s ease}
-.provider .switch input:checked+span{background:var(--link)}
-.provider .switch input:checked+span::after{transform:translateX(16px)}
-.provider .switch input:focus-visible+span{outline:2px solid var(--link);outline-offset:2px}
+/* Provider setup: one quiet inline form inside the model sheet — the
+   provider, its key, Cancel and Save. The key goes one way: it is saved in the
+   agent's database and never sent back to a page. */
 #setup-hint{color:var(--dim);font-size:13.5px;margin-top:10px}
 #setup-hint a{color:var(--link);cursor:pointer}
-/* The model sheet: the provider a deployment can run right now, that
-   provider's curated models as rows (the picked one marked), and a field for
-   any other id. A pick applies and remembers at once, so the sheet carries no
-   Save. */
-.model-field{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--dim)}
-.model-list{display:flex;flex-direction:column;gap:6px}
-.model-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;min-width:0;
- border:1px solid var(--line);border-radius:11px;padding:9px 11px;background:var(--panel);
- color:var(--fg);font:inherit;font-size:13.5px;cursor:pointer}
-.model-item:hover{background:var(--hover)}
+/* The model sheet: one quiet 480px card split in two — a narrow Providers
+   column on the left, the chosen provider's curated models as borderless menu
+   rows on the right — with the custom id field folded under a hairline until
+   asked for. A model row applies and remembers at once, so the sheet carries
+   no Save. */
+.model-card{max-width:480px}
+.model-body{display:flex;gap:10px;min-height:176px}
+.model-providers{flex:0 0 36%;min-width:0;display:flex;flex-direction:column;gap:1px;
+ padding-right:8px;border-right:1px solid var(--line)}
+.model-provider{display:flex;align-items:center;gap:2px;min-width:0;border-radius:8px;
+ padding:0 2px 0 9px}
+.model-provider:hover{background:var(--panel)}
+.model-provider.on{background:var(--hover)}
+.model-provider-pick{flex:1;min-width:0;text-align:left;border:0;background:transparent;
+ color:var(--dim);font:inherit;font-size:13px;padding:7px 0;cursor:pointer;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.model-provider:hover .model-provider-pick{color:var(--fg)}
+.model-provider.on .model-provider-pick{color:var(--fg);font-weight:600}
+.provider-off{flex:none;width:22px;height:22px;padding:0;border:0;border-radius:6px;
+ background:transparent;color:var(--dim);font-size:13px;line-height:1;cursor:pointer;opacity:.5}
+.model-provider:hover .provider-off,.model-provider.on .provider-off{opacity:1}
+.provider-off:hover{background:var(--bg);color:var(--err)}
+.model-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
+.model-list{display:flex;flex-direction:column;gap:1px}
+.model-item{display:flex;align-items:center;gap:6px;width:100%;text-align:left;min-width:0;
+ border:0;border-radius:8px;padding:7px 9px;background:transparent;color:var(--fg);
+ font:inherit;font-size:13px;cursor:pointer}
+.model-item:hover{background:var(--panel)}
 .model-item .model-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.model-item.on{border-color:var(--link);background:var(--bg)}
-.model-item.on::after{content:"\\2713";flex:none;color:var(--link);font-size:13px}
+.model-item.on{background:var(--hover);font-weight:600}
+.model-item.on::after{content:"\\2713";flex:none;color:var(--dim);font-size:12px;font-weight:400}
+.model-empty{margin:auto 0;padding:8px 2px;text-align:center}
+.model-empty p{margin:0 0 9px;font-size:12.5px;line-height:1.5;color:var(--dim)}
+.model-empty .mcp-addbtn{font-size:12px}
+.model-custom-wrap{display:flex;flex-direction:column;gap:8px;margin-top:auto;padding-top:9px;
+ border-top:1px solid var(--line)}
+#custom-toggle{align-self:flex-start;border:0;background:transparent;color:var(--dim);
+ font-size:12.5px;padding:4px 2px;cursor:pointer}
+#custom-toggle:hover,#custom-toggle[aria-expanded=true]{color:var(--fg)}
 .model-custom{display:flex;align-items:center;gap:6px}
-.model-custom input{flex:1;min-width:0;border:1px solid var(--line);border-radius:10px;padding:8px 10px;
- background:var(--bg);color:inherit;font:inherit;font-size:13.5px}
+.model-custom[hidden]{display:none}
+.model-custom input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:7px 9px;
+ background:var(--bg);color:inherit;font:inherit;font-size:13px}
 .model-custom input:focus{outline:2px solid var(--link);outline-offset:-1px}
 .model-custom input::placeholder{color:var(--dim);opacity:.8}
-.model-custom .primary{flex:none;padding:8px 14px;font-size:13px}
+.model-custom .primary{flex:none;padding:7px 13px;font-size:12.5px}
 .badge{flex:none;font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;
  color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 7px}
 #auth .card{max-width:340px}
@@ -416,14 +421,28 @@ details[open]>summary{margin-bottom:8px}
  body.sb-collapsed #sidebar{display:none}
  .sheet{align-items:center}
 }
-/* On a phone the menu, the agent's name, the one model button and the gear
-   share a single line: the name keeps its place and shrinks, and the model
-   button ellipsizes its label instead of wrapping the bar. */
+/* On a phone the menu, the agent's name and the one model button share a
+   single line: the name keeps its place and shrinks, and the model button
+   ellipsizes its label instead of wrapping the bar. */
 @media (max-width:600px){
  #topbar{flex-wrap:nowrap;height:calc(52px + env(safe-area-inset-top));
   gap:6px;padding:0 8px;padding-top:env(safe-area-inset-top)}
  #topbar h1{display:block;flex:1;min-width:0;font-size:14px}
  #model-btn{flex:0 1 auto;min-width:0;max-width:44vw}
+}
+/* A phone is too narrow for two columns: the providers become one wrapped row
+   of pills above the models instead of a side column. */
+@media (max-width:520px){
+ .model-card{max-width:100%}
+ .model-body{flex-direction:column;gap:10px;min-height:0}
+ .model-providers{flex:none;flex-direction:row;flex-wrap:wrap;gap:6px;padding:0 0 2px;
+  border-right:0}
+ .model-provider{width:auto;max-width:100%;border:1px solid var(--line);border-radius:999px;
+  padding:0 2px 0 9px}
+ .model-provider.on{background:var(--hover);border-color:transparent}
+ .model-provider-pick{padding:4px 0;font-size:12.5px}
+ .provider-off{width:20px;height:20px}
+ .model-empty{margin:10px 0}
 }
 </style>
 </head>
@@ -437,7 +456,6 @@ details[open]>summary{margin-bottom:8px}
   <div class="sb-label">Chats</div>
   <nav id="thread-list" class="threads" aria-label="Chats"></nav>
   <div class="sb-foot">
-   <button id="settings-open" type="button" class="sb-btn">Settings</button>
    <button id="ext-open" type="button" class="sb-btn">Extensions</button>
    <button id="lock" type="button" class="sb-btn" title="Log out and clear the saved token">Log out</button>
   </div>
@@ -449,7 +467,6 @@ details[open]>summary{margin-bottom:8px}
    <h1>__NAME__</h1>
    <button id="model-btn" type="button" aria-label="Select model" aria-haspopup="dialog"
     aria-controls="model-sheet" title="Select model"><span id="model-label">No model</span><span class="caret" aria-hidden="true">&#9662;</span></button>
-   <button id="settings-gear" type="button" class="icon" aria-label="Settings" title="Model &amp; providers">&#9881;</button>
   </header>
   <div id="log" role="log" aria-live="polite">
    <div class="column" id="column">
@@ -457,7 +474,7 @@ details[open]>summary{margin-bottom:8px}
      <div class="mark">&#10022;</div>
      <h2>What can I help with?</h2>
      <p>Ask anything. Your agent keeps every conversation, and you can pick one up from the sidebar.</p>
-     <p id="setup-hint" hidden>No provider is set up yet. <a id="setup-open" role="button" tabindex="0">Open Settings</a> and save an API key, then pick a model.</p>
+     <p id="setup-hint" hidden>No provider is set up yet. <a id="setup-open" role="button" tabindex="0">Add a provider</a> and save an API key, then pick a model.</p>
     </div>
    </div>
   </div>
@@ -507,37 +524,46 @@ details[open]>summary{margin-bottom:8px}
 </div>
  </div>
 </div>
-<div id="settings-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
- <div class="card mcp-card">
-  <header class="card-head">
-   <strong id="settings-title">Model &amp; providers</strong>
-   <button id="settings-close" type="button" class="icon" aria-label="Close" title="Close">&#10005;</button>
-  </header>
-  <div class="mcp-body">
-   <p class="mcp-hint">Switch on a provider and save its API key. Keys are kept in this agent's own database and are never shown again; the model itself is picked with the model button in the header.</p>
-   <div id="provider-list" class="provider-list"></div>
-   <p id="settings-msg" class="status"></p>
-  </div>
- </div>
-</div>
 <div id="model-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="model-title">
- <div class="card mcp-card">
+ <div class="card mcp-card model-card">
   <header class="card-head">
    <strong id="model-title">Model</strong>
+   <button id="provider-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="provider-add-form">+ Add</button>
    <button id="model-close" type="button" class="icon" aria-label="Close" title="Close">&#10005;</button>
   </header>
   <div class="mcp-body">
-   <label class="model-field"><span>Provider</span>
-    <select id="provider" class="mcp-select" aria-label="Select provider"></select></label>
-   <div id="model-list" class="model-list" role="listbox" aria-label="Models"></div>
-   <p id="model-empty" class="mcp-hint" hidden>No provider is switched on yet. Open Settings and save an API key, then pick a model.</p>
-   <div class="model-custom">
-    <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-     aria-label="Custom model id" placeholder="model-id">
-    <button id="custom-apply" type="button" class="primary">Use</button>
+   <form id="provider-add-form" class="mcp-add" aria-label="Add a provider">
+    <label class="mcp-field"><span>Provider</span>
+     <select id="add-provider-id" class="mcp-select"></select></label>
+    <label id="add-key-row" class="mcp-field"><span>API key</span>
+     <input id="add-provider-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste an API key"></label>
+    <p id="add-no-key" class="mcp-hint" hidden>Workers AI runs on a Cloudflare deployment's own binding &#8212; no key needed.</p>
+    <div class="mcp-add-actions">
+     <button id="add-cancel" type="button" class="ghost-btn">Cancel</button>
+     <button id="add-save" type="submit" class="primary">Save</button>
+    </div>
+   </form>
+   <p id="model-msg" class="status"></p>
+   <div class="model-body">
+    <div id="model-providers" class="model-providers" role="tablist" aria-label="Providers"></div>
+    <div class="model-main">
+     <div id="model-list" class="model-list" role="listbox" aria-label="Models"></div>
+     <div id="model-empty" class="model-empty" hidden>
+      <p>No provider is switched on yet. Add a provider and save its API key, then pick a model.</p>
+      <button id="model-empty-open" type="button" class="mcp-addbtn">+ Add provider</button>
+     </div>
+     <div id="custom-wrap" class="model-custom-wrap">
+      <button id="custom-toggle" type="button" aria-expanded="false" aria-controls="custom-box">+ Custom model&#8230;</button>
+      <div id="custom-box" class="model-custom" hidden>
+       <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+        aria-label="Custom model id" placeholder="model-id">
+       <button id="custom-apply" type="button" class="primary">Use</button>
+      </div>
+     </div>
+    </div>
    </div>
-   <p class="mcp-hint">A custom id runs on the provider above as <code>provider/id</code>. The model you pick here is what this chat, a new chat and other callers (an extension, Slack) start on.</p>
   </div>
+  <p class="mcp-hint">A custom id runs on the provider chosen on the left as <code>provider/id</code>. The model you pick here is what this chat, a new chat and other callers (an extension, Slack) start on.</p>
  </div>
 </div>
 <div id="auth" class="sheet" role="dialog" aria-modal="true" aria-labelledby="auth-title">
@@ -552,17 +578,22 @@ details[open]>summary{margin-bottom:8px}
 var column=document.getElementById("column"),logEl=document.getElementById("log"),
     welcome=document.getElementById("welcome"),form=document.getElementById("form"),
     input=document.getElementById("text"),sendButton=document.getElementById("send"),
-    providerSelect=document.getElementById("provider"),
     modelBtn=document.getElementById("model-btn"),modelLabel=document.getElementById("model-label"),
     modelSheet=document.getElementById("model-sheet"),modelClose=document.getElementById("model-close"),
+    modelProviders=document.getElementById("model-providers"),
     modelList=document.getElementById("model-list"),modelEmpty=document.getElementById("model-empty"),
+    modelEmptyOpen=document.getElementById("model-empty-open"),
+    providerAddOpen=document.getElementById("provider-add-open"),
+    providerAddForm=document.getElementById("provider-add-form"),
+    addProviderId=document.getElementById("add-provider-id"),
+    addKeyRow=document.getElementById("add-key-row"),
+    addProviderKey=document.getElementById("add-provider-key"),
+    addNoKey=document.getElementById("add-no-key"),
+    addCancel=document.getElementById("add-cancel"),
+    modelMsg=document.getElementById("model-msg"),
+    customWrap=document.getElementById("custom-wrap"),customToggle=document.getElementById("custom-toggle"),
+    customBox=document.getElementById("custom-box"),
     customModel=document.getElementById("custom-model"),customApply=document.getElementById("custom-apply"),
-    settingsOpen=document.getElementById("settings-open"),
-    settingsGear=document.getElementById("settings-gear"),
-    settingsSheet=document.getElementById("settings-sheet"),
-    settingsClose=document.getElementById("settings-close"),
-    providerList=document.getElementById("provider-list"),
-    settingsMsg=document.getElementById("settings-msg"),
     setupHint=document.getElementById("setup-hint"),
     setupOpen=document.getElementById("setup-open"),
     threadList=document.getElementById("thread-list"),
@@ -1227,6 +1258,9 @@ var CUSTOM_HINT={"cloudflare-workers-ai":"@cf/...",openrouter:"vendor/model-id"}
    default included), the curated models the sheet lists, and the providers
    among them. */
 var listedModels=[],curatedModels=[],enabledProviders=[];
+/* The provider the left column has chosen; the right column lists its models.
+   It follows the current pick whenever the sheet opens. */
+var activeProvider="";
 /* The pick's full id ('openai/gpt-6-luna'): what a run carries and what the
    header button names. Empty until a provider is on and a model is picked. */
 var currentModel="";
@@ -1268,13 +1302,39 @@ function labelOf(id){
   return withoutProvider(id,ownerOfModel(id))||id;
 }
 function fillProviders(){
-  providerSelect.textContent="";
+  modelProviders.textContent="";
   enabledProviders.forEach(function(provider){
-    var option=document.createElement("option");
-    option.value=provider;option.textContent=PROVIDERS[provider]||provider;
-    providerSelect.appendChild(option);
+    var row=document.createElement("div");
+    row.className="model-provider"+(provider===activeProvider?" on":"");
+    row.dataset.provider=provider;
+    var pick=document.createElement("button");
+    pick.type="button";
+    pick.className="model-provider-pick";
+    pick.setAttribute("role","tab");
+    pick.setAttribute("aria-selected",provider===activeProvider?"true":"false");
+    pick.textContent=PROVIDERS[provider]||provider;
+    pick.addEventListener("click",function(){chooseProvider(provider)});
+    row.appendChild(pick);
+    var off=document.createElement("button");
+    off.type="button";off.className="provider-off";off.textContent="\u00d7";
+    off.setAttribute("aria-label","Disable provider");
+    off.title="Disable provider";
+    off.addEventListener("click",function(ev){
+      if(ev&&ev.stopPropagation)ev.stopPropagation();
+      disableProvider(provider);
+    });
+    row.appendChild(off);
+    modelProviders.appendChild(row);
   });
-  providerSelect.disabled=enabledProviders.length===0;
+}
+/* The left column only chooses which models the right column lists; the model
+   a run uses changes when a row or the custom field is used. */
+function chooseProvider(provider){
+  if(provider===activeProvider)return;
+  activeProvider=provider;
+  fillProviders();
+  fillModelList(provider);
+  syncCustomField();
 }
 /* The chosen provider's curated models as clickable rows, the pick marked.
    A row is the model itself, so a click applies it. */
@@ -1302,29 +1362,40 @@ function fillModelList(provider){
 /* The custom field holds what a picked custom id adds to its provider; for a
    listed model it is empty, so switching to the field starts clean. */
 function syncCustomField(){
-  var provider=providerSelect.value;
+  var provider=activeProvider;
   customModel.placeholder=CUSTOM_HINT[provider]||"model-id";
   var listed=currentModel!==""&&curatedModels.some(function(model){
     return model.id===currentModel&&model.provider===provider;
   });
   customModel.value=listed?"":withoutProvider(currentModel,provider);
 }
+/* Whether the pick is an id no shortened list holds (a custom model). */
+function isCustomPick(provider){
+  if(!provider||!currentModel)return false;
+  return !curatedModels.some(function(model){
+    return model.id===currentModel&&model.provider===provider;
+  });
+}
+function setCustomOpen(open){
+  customBox.hidden=!open;
+  customToggle.setAttribute("aria-expanded",open?"true":"false");
+}
 function updateModelButton(){
   var hasModel=enabledProviders.length>0&&currentModel!=="";
   modelLabel.textContent=hasModel?labelOf(currentModel):"No model";
-  modelBtn.setAttribute("title",hasModel?currentModel:"Select model");
-  modelBtn.disabled=!hasModel;
+  modelBtn.setAttribute("title",hasModel?currentModel:"Select a model");
 }
-/* Nothing to pick: no provider is switched on. The button says so, the sheet
-   holds nothing, and the welcome says where to turn a provider on. */
+/* Nothing to pick: no provider is switched on. The sheet still opens — it is
+   where a provider is added — so it says so and offers the provider sheet. */
 function clearPicker(){
-  providerSelect.textContent="";
-  providerSelect.value="";
-  providerSelect.disabled=true;
+  activeProvider="";
+  modelProviders.textContent="";
   currentModel="";
   modelList.textContent="";
   modelList.hidden=true;
   modelEmpty.hidden=false;
+  customWrap.hidden=true;
+  setCustomOpen(false);
   customModel.value="";
   customModel.placeholder="model-id";
   updateModelButton();
@@ -1342,8 +1413,9 @@ function setModel(id){
     owner=enabledProviders[0];
     id=firstModelOf(owner);
   }
-  providerSelect.value=owner;
+  activeProvider=owner;
   currentModel=id;
+  fillProviders();
   fillModelList(owner);
   syncCustomField();
   updateModelButton();
@@ -1357,8 +1429,9 @@ function applyModel(id){
   if(id==="")return;
   var owner=ownerOfModel(id);
   if(!offersProvider(owner))return;
-  providerSelect.value=owner;
+  activeProvider=owner;
   currentModel=id;
+  fillProviders();
   fillModelList(owner);
   syncCustomField();
   updateModelButton();
@@ -1370,7 +1443,7 @@ function applyModel(id){
    form the agent resolves (openai/gpt-6-luna). An id that already carries that
    prefix is never doubled. */
 function applyCustomModel(){
-  var provider=providerSelect.value;
+  var provider=activeProvider;
   if(!provider)return;
   var raw=customModel.value.trim();
   if(raw==="")return;
@@ -1392,7 +1465,7 @@ function loadModels(){
       /* The pick is kept across a reload: a model still on offer stays, a
          custom id keeps its provider, and one whose provider has been
          switched off falls back to the first provider's first model. */
-      var kept=currentModel;
+      var kept=currentModel,keptProvider=activeProvider;
       listedModels=data.models||[];
       /* True for a saved custom default: no provider's catalog lists this id,
          so it belongs in its provider's custom field, not in a list. */
@@ -1401,21 +1474,24 @@ function loadModels(){
       curatedModels.forEach(function(model){
         if(model.provider&&enabledProviders.indexOf(model.provider)===-1)enabledProviders.push(model.provider);
       });
-      fillProviders();
       if(!enabledProviders.length){clearPicker();return}
       setupHint.hidden=true;
       setModel(kept||data.default||"");
+      /* A reload after a provider change keeps the column the owner was
+         browsing when that provider is still on. */
+      if(kept!==""&&keptProvider!==activeProvider&&offersProvider(keptProvider)){
+        activeProvider=keptProvider;
+        fillProviders();
+        fillModelList(keptProvider);
+        syncCustomField();
+      }
     });
   }).catch(function(){});
 }
-providerSelect.addEventListener("change",function(){
-  var provider=providerSelect.value;
-  currentModel=firstModelOf(provider);
-  fillModelList(provider);
-  syncCustomField();
-  updateModelButton();
-  setupHint.hidden=true;
-  saveModel(currentModel);
+customToggle.addEventListener("click",function(){
+  var open=customBox.hidden;
+  setCustomOpen(open);
+  if(open)customModel.focus();
 });
 customApply.addEventListener("click",applyCustomModel);
 customModel.addEventListener("keydown",function(ev){
@@ -1430,125 +1506,144 @@ function saveModel(model){
   if(!model)return;
   api("POST","/settings/model",{model:model}).catch(function(){});
 }
-function openModelSheet(){
-  if(!enabledProviders.length)return;
-  fillModelList(providerSelect.value);
-  customModel.placeholder=CUSTOM_HINT[providerSelect.value]||"model-id";
+/* Open on the pick's provider, that provider's rows on the right, and the
+   custom field already open when the pick itself is a custom id. With no
+   provider on, the sheet still opens on the empty state and its way to the
+   provider sheet. */
+function openModelSheet(withAdd){
+  var owner=currentModel?ownerOfModel(currentModel):"";
+  activeProvider=offersProvider(owner)?owner:(enabledProviders[0]||"");
+  fillProviders();
+  fillModelList(activeProvider);
+  syncCustomField();
+  setCustomOpen(isCustomPick(activeProvider));
+  if(!enabledProviders.length){
+    modelList.hidden=true;
+    modelEmpty.hidden=false;
+    customWrap.hidden=true;
+  }else{
+    modelEmpty.hidden=true;
+    customWrap.hidden=false;
+  }
+  closeAddForm();
+  if(withAdd===true)openAddForm();
   modelSheet.classList.add("on");
 }
 function closeModelSheet(){
   modelSheet.classList.remove("on");
+  closeAddForm();
   /* A field left half-typed does not outlive the sheet: what it holds always
      answers the current pick. */
+  activeProvider=currentModel?ownerOfModel(currentModel):(enabledProviders[0]||"");
   syncCustomField();
+  setCustomOpen(false);
 }
-modelBtn.addEventListener("click",openModelSheet);
+modelBtn.addEventListener("click",function(){openModelSheet(false)});
 modelClose.addEventListener("click",closeModelSheet);
 modelSheet.addEventListener("click",function(e){if(e.target===modelSheet)closeModelSheet()});
-/* Escape closes the sheet wherever the focus sits, like the backdrop and the
-   close button do. */
+/* Escape folds the add form first, then closes the sheet wherever the focus
+   sits, like the backdrop and the close button do. */
 document.addEventListener("keydown",function(e){
-  if(e&&e.key==="Escape"&&modelSheet.classList.contains("on"))closeModelSheet();
+  if(!e||e.key!=="Escape"||!modelSheet.classList.contains("on"))return;
+  if(providerAddForm.classList.contains("on"))closeAddForm();
+  else closeModelSheet();
 });
 function loadAll(){loadModels();loadThreads()}
 
 /* ── Model & providers ──────────────── */
-/* The settings sheet: which providers this agent may run turns on, the key
-   saved for each, and the model new chats start on. A key goes one way — it is
-   saved in the agent's database and the sheet only ever says one is saved, so
-   a page left open cannot leak it. */
-function settingsStatus(text,error){
-  settingsMsg.textContent=text||"";
-  settingsMsg.className=error?"status err":"status";
+/* What the add form offers and in what order: the four keyed providers, then
+   the one a Cloudflare deployment supplies itself. */
+var ADD_PROVIDERS=[["google","Google"],["anthropic","Anthropic"],["openai","OpenAI"],
+  ["cloudflare-workers-ai","Cloudflare Workers AI"],["openrouter","OpenRouter"]];
+function providerMsg(text,error){
+  modelMsg.textContent=text||"";
+  modelMsg.className=error?"status err":"status";
 }
-function openSettings(){
-  settingsStatus("");
-  settingsSheet.classList.add("on");
-  loadSettings();
-}
-function closeSettings(){settingsSheet.classList.remove("on")}
-function loadSettings(){
-  return api("GET","/settings").then(renderSettings).catch(function(err){
-    settingsStatus(err&&err.message?err.message:String(err),true);
-  });
-}
-function renderSettings(view){
-  providerList.textContent="";
-  (view.providers||[]).forEach(function(provider){
-    var card=document.createElement("div");card.className="provider";card.dataset.id=provider.id;
-    var head=document.createElement("div");head.className="provider-head";
-    var name=document.createElement("strong");name.textContent=provider.label;head.appendChild(name);
-    if(provider.builtIn){
-      var badge=document.createElement("span");badge.className="badge";badge.textContent="No key";
-      head.appendChild(badge);
-    }
-    var toggle=document.createElement("label");toggle.className="switch";
-    var box=document.createElement("input");box.type="checkbox";box.checked=provider.enabled;
-    box.setAttribute("aria-label","Enable "+provider.label);
-    box.addEventListener("change",function(){
-      saveProvider(provider.id,{enabled:box.checked});
-    });
-    toggle.appendChild(box);
-    var knob=document.createElement("span");toggle.appendChild(knob);
-    head.appendChild(toggle);
-    card.appendChild(head);
-    if(!provider.builtIn){
-      var row=document.createElement("div");row.className="provider-key";
-      var input=document.createElement("input");input.type="password";
-      input.autocomplete="off";input.autocapitalize="off";input.spellcheck=false;
-      input.placeholder=provider.hasKey?"Saved \u2014 type to replace":"Paste an API key";
-      input.setAttribute("aria-label",provider.label+" API key");
-      var save=document.createElement("button");save.type="button";save.className="primary";save.textContent="Save";
-      save.disabled=true;
-      input.addEventListener("input",function(){save.disabled=input.value.trim()===""});
-      save.addEventListener("click",function(){
-        var key=input.value.trim();
-        if(key==="")return;
-        input.value="";save.disabled=true;
-        saveProvider(provider.id,{apiKey:key});
-      });
-      row.appendChild(input);row.appendChild(save);
-      if(provider.hasKey){
-        var clear=document.createElement("button");clear.type="button";clear.className="mcp-clear";
-        clear.textContent="Remove";
-        clear.addEventListener("click",function(){saveProvider(provider.id,{apiKey:""})});
-        row.appendChild(clear);
-      }
-      card.appendChild(row);
-    }
-    var note=document.createElement("p");note.className="provider-note";
-    note.textContent=provider.builtIn?"Runs on this deployment's own binding \u2014 no key needed. "
-      :provider.hasKey?"Key saved \u2014 it is never shown again. "
-      :"No key saved. ";
-    if(provider.keyUrl){
-      var link=document.createElement("a");link.href=provider.keyUrl;link.target="_blank";link.rel="noopener";
-      link.textContent="Get a key";note.appendChild(link);
-    }
-    card.appendChild(note);
-    providerList.appendChild(card);
-  });
-  providerList.hidden=(view.providers||[]).length===0;
-}
+/* Switch a provider on or off, or save its key: the one write the model sheet
+   makes to /settings. The model list is read again afterwards, so the columns
+   and the header button answer what is saved now. */
 function saveProvider(id,change){
-  settingsStatus("Saving\u2026");
-  return api("POST","/settings/providers/"+encodeURIComponent(id),change).then(function(view){
-    renderSettings(view);
-    settingsStatus("Saved.");
-    loadModels();
+  return api("PUT","/settings/providers/"+encodeURIComponent(id),change).then(function(view){
+    return loadModels().then(function(){return view});
   }).catch(function(err){
-    settingsStatus(err&&err.message?err.message:String(err),true);
-    loadSettings();
+    providerMsg(err&&err.message?err.message:String(err),true);
+    return null;
   });
 }
-settingsOpen.addEventListener("click",function(){
-  document.body.classList.remove("sb-open");
-  openSettings();
+/* Take a provider off the left column; its key stays saved for later. */
+function disableProvider(provider){
+  providerMsg("",false);
+  return saveProvider(provider,{enabled:false});
+}
+function syncAddKey(){
+  var builtIn=addProviderId.value==="cloudflare-workers-ai";
+  addKeyRow.hidden=builtIn;
+  addProviderKey.disabled=builtIn;
+  addNoKey.hidden=!builtIn;
+}
+function fillAddProviders(selected){
+  addProviderId.textContent="";
+  ADD_PROVIDERS.forEach(function(pair){
+    var option=document.createElement("option");
+    option.value=pair[0];option.textContent=pair[1];
+    addProviderId.appendChild(option);
+  });
+  addProviderId.value=selected;
+}
+function openAddForm(){
+  var choice="";
+  ADD_PROVIDERS.forEach(function(pair){
+    if(choice===""&&!offersProvider(pair[0]))choice=pair[0];
+  });
+  fillAddProviders(choice||ADD_PROVIDERS[0][0]);
+  syncAddKey();
+  providerMsg("",false);
+  providerAddForm.classList.add("on");
+  providerAddOpen.setAttribute("aria-expanded","true");
+  addProviderKey.focus();
+}
+function closeAddForm(){
+  providerAddForm.classList.remove("on");
+  providerAddOpen.setAttribute("aria-expanded","false");
+  addProviderKey.value="";
+  providerMsg("",false);
+}
+/* Save the form's provider: switch it on with its key, then show it in the
+   left column. A provider whose key is already saved comes back on without
+   one; one with no key stays off, and the form says a key is needed. */
+function addProvider(){
+  var id=addProviderId.value;
+  if(!id)return;
+  var key=addProviderKey.value.trim();
+  var body={enabled:true};
+  if(key!=="")body.apiKey=key;
+  providerMsg("Saving\u2026",false);
+  saveProvider(id,body).then(function(view){
+    if(!view)return;
+    if(!offersProvider(id)){
+      providerMsg("That provider needs an API key to switch on.",true);
+      return;
+    }
+    closeAddForm();
+    activeProvider=id;
+    fillProviders();
+    fillModelList(id);
+    syncCustomField();
+  });
+}
+providerAddOpen.addEventListener("click",function(){
+  if(providerAddForm.classList.contains("on"))closeAddForm();
+  else openAddForm();
 });
-settingsGear.addEventListener("click",openSettings);
-settingsClose.addEventListener("click",closeSettings);
-settingsSheet.addEventListener("click",function(e){if(e.target===settingsSheet)closeSettings()});
-setupOpen.addEventListener("click",openSettings);
-setupOpen.addEventListener("keydown",function(e){if(e.key==="Enter"||e.key===" "){e.preventDefault();openSettings()}});
+addCancel.addEventListener("click",closeAddForm);
+providerAddForm.addEventListener("submit",function(ev){
+  if(ev&&ev.preventDefault)ev.preventDefault();
+  addProvider();
+});
+addProviderId.addEventListener("change",syncAddKey);
+modelEmptyOpen.addEventListener("click",openAddForm);
+setupOpen.addEventListener("click",function(){openModelSheet(true)});
+setupOpen.addEventListener("keydown",function(e){if(e.key==="Enter"||e.key===" "){e.preventDefault();openModelSheet(true)}});
 
 /* ── The Extensions drawer ──────────────────────────────────────────── */
 /* One list of both kinds: package extensions (bundled at deploy time, switched
