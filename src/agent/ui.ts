@@ -2295,12 +2295,26 @@ loadAll();
 `;
 
 /**
+ * The agent's name as the page writes it: words split on `-`, `_` and spaces,
+ * each starting with a capital and keeping the letters it was given, so a
+ * deployment's `assist`, `my-agent`, `my_agent` and `ownAgent` read as
+ * `Assist`, `MyAgent`, `MyAgent` and `OwnAgent`.
+ */
+function displayName(name: string): string {
+	return name
+		.split(/[-_\s]+/)
+		.filter((word) => word !== "")
+		.map((word) => word[0].toUpperCase() + word.slice(1))
+		.join("");
+}
+
+/**
  * The page for an agent of this name. The name reaches the markup as text, so
  * it is escaped here rather than trusted: it is set by a deployment, and a
  * stray `&` in it must not break the page.
  */
 export function page(name: string): string {
-	const safe = name
+	const safe = displayName(name)
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")

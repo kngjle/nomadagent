@@ -164,7 +164,7 @@ try {
 
 	const page = await fetch(`${a.url}/`);
 	const html = await page.text();
-	check("GET / 는 채팅 화면", page.ok && /<title>mybot<\/title>/.test(html), String(page.status));
+	check("GET / 는 채팅 화면", page.ok && /<title>Mybot<\/title>/.test(html), String(page.status));
 	check("토큰 없이는 /models 가 401", (await fetch(`${a.url}/models`)).status === 401);
 	check("/threads 는 빈 목록", (await (await fetch(`${a.url}/threads`, { headers: auth })).json()).threads.length === 0);
 

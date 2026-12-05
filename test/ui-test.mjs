@@ -391,6 +391,34 @@ const html = page("Test Agent");
 const open = html.lastIndexOf("<script>");
 const close = html.lastIndexOf("</script>");
 check("페이지에 인라인 스크립트가 있다", open >= 0 && close > open);
+
+// ── 에이전트 이름: 배포 설정의 이름을 UpperCamelCase 로 보여 준다 ──────────
+/** The title, the header and the message placeholder a page was built with. */
+const named = (agentName) => {
+	const markup = page(agentName);
+	const between = (start, end) => markup.slice(markup.indexOf(start) + start.length, markup.indexOf(end));
+	return {
+		title: between("<title>", "</title>"),
+		h1: between("<h1>", "</h1>"),
+		placeholder: /placeholder="([^"]*)"/.exec(markup)?.[1]
+	};
+};
+check(
+	"이름 assist 는 Assist 로 보인다",
+	named("assist").title === "Assist" && named("assist").h1 === "Assist" && named("assist").placeholder === "Message Assist",
+	JSON.stringify(named("assist"))
+);
+check(
+	"이름 my-agent 는 MyAgent 로 보인다",
+	named("my-agent").h1 === "MyAgent" && named("my-agent").title === "MyAgent",
+	JSON.stringify(named("my-agent"))
+);
+check(
+	"이름 my_agent 도 MyAgent, 이미 대문자가 있는 ownAgent 는 OwnAgent 그대로다",
+	named("my_agent").h1 === "MyAgent" && named("ownAgent").h1 === "OwnAgent",
+	JSON.stringify({ snake: named("my_agent"), camel: named("ownAgent") })
+);
+check("이름이 비면 OwnAgent", named("").title === "OwnAgent" && named("  ").h1 === "OwnAgent", JSON.stringify(named("")));
 const headerAt = html.indexOf("<header id=\"topbar\"");
 const headerHtml = html.slice(headerAt, html.indexOf("</header>", headerAt));
 check(
