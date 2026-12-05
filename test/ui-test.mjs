@@ -333,17 +333,19 @@ async function send(text) {
 	await flush();
 }
 
-/** Every text the conversation column shows, one part per fragment. */
-function drawn() {
+/** Every text a node draws, one part per fragment, in the order it draws them. */
+function drawnIn(node) {
 	const parts = [];
-	const walk = (node) => {
-		if (node.text) parts.push(node.text);
-		if (node.html) parts.push(node.html);
-		for (const child of node.children) walk(child);
+	const walk = (at) => {
+		if (at.text) parts.push(at.text);
+		if (at.html) parts.push(at.html);
+		for (const child of at.children) walk(child);
 	};
-	walk(column);
+	walk(node);
 	return parts;
 }
+/** Every text the conversation column shows, one part per fragment. */
+const drawn = () => drawnIn(column);
 const seen = () => drawn().join("\u0000");
 const times = (text) => seen().split(text).length - 1;
 /** Where in the column the user's turn with `text` sits. */
@@ -351,8 +353,7 @@ const atBubble = (text) =>
 	column.children.findIndex((node) => node.className === "turn user" && node.children.some((bubble) => bubble.text === text));
 /** Whether a turn is a live panel: an AI turn with a status line (busy or not). */
 const isPanel = (node) =>
-	node.className === "turn ai" &&
-	node.children.some((content) => content.children.some((child) => child.classList.contains("status")));
+	node.className === "turn ai" && node.children.some((child) => child.classList.contains("status"));
 /** Where the live panel — the last AI turn with a status line — sits. */
 const atPanel = () =>
 	column.children
@@ -570,6 +571,67 @@ check(
 );
 check("그 턴은 Stopped 로 남는다", seen().includes("Stopped"), drawn().join(" | "));
 check("Stopping 은 지워진다", !seen().includes("Stopping"), drawn().join(" | "));
+
+// ── 실행 중 상태 줄은 생각·도구·답변 아래, 턴의 맨 아래에 있다 ────────────
+live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-status", protocolVersion: "1.0" });
+live.push({ type: "STEP_STARTED", stepName: "generation" });
+live.push({ type: "REASONING_START", messageId: "rs-1" });
+live.push({ type: "REASONING_MESSAGE_CONTENT", messageId: "rs-1", delta: "상태 줄 시험 생각" });
+live.push({ type: "REASONING_MESSAGE_END", messageId: "rs-1" });
+live.push({ type: "TOOL_CALL_START", toolCallId: "tc-1", toolCallName: "echo" });
+live.push({ type: "TOOL_CALL_ARGS", toolCallId: "tc-1", delta: "{}" });
+live.push({ type: "TOOL_CALL_END", toolCallId: "tc-1" });
+live.push({ type: "TOOL_CALL_RESULT", toolCallId: "tc-1", content: "도구 결과" });
+live.push({ type: "TEXT_MESSAGE_START", messageId: "m-status", role: "assistant" });
+live.push({ type: "TEXT_MESSAGE_CONTENT", messageId: "m-status", delta: "맨 아래 답" });
+await flush();
+const statusTurn = column.children.at(-1);
+const statusLine = statusTurn.children.find((child) => child.classList.contains("status"));
+const statusContent = statusTurn.children.find((child) => child.classList.contains("content"));
+const statusText = drawnIn(statusTurn).join("\u0000");
+check(
+	"상태 줄은 Running generation… 을 보여 준다",
+	statusLine?.textContent === "Running generation…",
+	statusLine?.textContent
+);
+check(
+	"상태 줄은 content 안이 아니라 턴의 자식이다",
+	Boolean(statusLine) && statusLine.parentNode === statusTurn && !statusContent.children.includes(statusLine),
+	statusTurn?.children.map((child) => child.className).join(",")
+);
+check(
+	"상태 줄은 턴의 마지막 자식이다",
+	statusLine !== undefined && statusTurn.children.at(-1) === statusLine,
+	statusTurn?.children.map((child) => child.className).join(",")
+);
+check(
+	"상태 줄은 생각·도구·답변 블록 뒤에 그려진다",
+	statusText.indexOf("상태 줄 시험 생각") >= 0 &&
+		statusText.indexOf("상태 줄 시험 생각") < statusText.indexOf("Tool · echo") &&
+		statusText.indexOf("Tool · echo") < statusText.indexOf("맨 아래 답") &&
+		statusText.indexOf("맨 아래 답") < statusText.indexOf("Running generation…"),
+	statusText
+);
+check(
+	"한 턴에 상태 줄은 하나뿐이다",
+	statusTurn.children.filter((child) => child.classList.contains("status")).length === 1,
+	statusTurn.children.map((child) => child.className).join(",")
+);
+live.push({ type: "TEXT_MESSAGE_END", messageId: "m-status" });
+live.push({ type: "RUN_FINISHED", threadId: "7", runId: "r-status", outcome: { type: "success" } });
+await flush();
+check(
+	"턴이 끝나면 상태 줄은 비고, 그 자리에 그대로 있다",
+	statusLine.textContent === "" && statusTurn.children.at(-1) === statusLine,
+	`"${statusLine.textContent}": ${statusTurn.children.map((child) => child.className).join(",")}`
+);
+check(
+	"끝난 턴에는 답이 남고 상태 줄만 빈다",
+	drawnIn(statusTurn).join("\u0000").includes("맨 아래 답") &&
+		statusLine.textContent === "" &&
+		statusTurn.children.at(-1) === statusLine,
+	drawnIn(statusTurn).join(" | ")
+);
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

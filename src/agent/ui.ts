@@ -153,6 +153,8 @@ button{font:inherit;color:inherit}
 .status:empty{display:none}
 .status.busy::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;
  animation:pulse 1.1s ease-in-out infinite}
+/* The status line sits below the blocks a run has drawn, not above them. */
+.content:not(:empty)+.status{margin-top:10px}
 @keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
 .note{font-size:13px;color:var(--dim);margin:0}
 .meta{font-size:12px;color:var(--dim);margin:0}
@@ -699,20 +701,22 @@ function setStatus(out,text){
   if(text)out.status.classList.add("busy");else out.status.classList.remove("busy");
 }
 
-/* One run's turn: a column of blocks (status line, thinking, tools, the
-   answers, notes) that each event family fills in. */
+/* One run's turn: a column of blocks (thinking, tools, the answers, notes)
+   that each event family fills in, and the status line under them all. */
 function panel(){
   welcome.hidden=true;
   var turn=document.createElement("div");turn.className="turn ai";
   var content=document.createElement("div");content.className="content";
   turn.appendChild(content);column.appendChild(turn);
-  var status=document.createElement("div");status.className="status";content.appendChild(status);
+  var status=document.createElement("div");status.className="status";
+  turn.appendChild(status);
   bottom(true);
   return {el:turn,content:content,status:status,answers:{},reasons:{},tools:{},acts:{},text:"",failed:false};
 }
 function resetPanel(out){
   out.content.textContent="";
-  out.status=document.createElement("div");out.status.className="status";out.content.appendChild(out.status);
+  out.status.textContent="";
+  out.el.appendChild(out.status); /* keeps the one status line last, never a second */
   out.answers={};out.reasons={};out.tools={};out.acts={};out.text="";out.failed=false;
 }
 function line(out,cls,text){
