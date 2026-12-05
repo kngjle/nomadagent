@@ -7,7 +7,6 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	createRegistry,
 	Harness,
@@ -42,7 +41,10 @@ import {
 import { workerBuiltins } from "../agent/builtins.worker.ts";
 import { Mcp, SqlMcpStore, type McpState } from "../agent/mcp.ts";
 import { DurableThreads } from "./durable-threads.ts";
-import { WORKERS_AI_MODELS, defaultModelFor, type ModelInfo } from "../agent/models.ts";
+import type { ModelInfo, ProviderId } from "../agent/models.ts";
+import { PROVIDER_IDS } from "../agent/models.ts";
+import { ModelCatalog } from "../agent/registry.ts";
+import { ModelSettings, SqlSettingsStore, type ProviderChange, type SettingsView } from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
 import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
 
@@ -59,14 +61,9 @@ export interface Env {
 	AUTH_TOKEN?: string;
 	/** The name the chat page shows, set per deployment. */
 	AGENT_NAME?: string;
-	/** The model a new conversation starts on, one of `WORKERS_AI_MODELS`' ids. */
-	DEFAULT_MODEL?: string;
 	/** The agent's own instructions, written as pi's `agent.instructions`. */
 	SYSTEM_PROMPT?: string;
 }
-
-/** The models a conversation can switch to; every id is on the `cloudflare` provider's list. */
-const MODELS: readonly ModelInfo[] = WORKERS_AI_MODELS;
 
 /**
  * The name of the one Durable Object that hosts the agent. Every request goes
@@ -81,6 +78,10 @@ const INSTANCE = "agent";
  * snapshot's records nest deeply enough to exhaust the compiler there.
  */
 interface AgentRpc {
+	modelList(): Promise<{ default: string; models: readonly ModelInfo[] }>;
+	providerSettings(): Promise<SettingsView>;
+	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
+	setDefaultModel(model: string): Promise<SettingsView>;
 	listThreads(): Promise<ThreadInfo[]>;
 	extensionsState(): Promise<ExtensionsState>;
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
@@ -141,10 +142,12 @@ export default {
  */
 function workerApi(env: Env): AgentApi {
 	return {
-		modelList: () => {
-			const model = defaultModelFor(env.DEFAULT_MODEL, MODELS);
-			return { default: model.id, models: MODELS };
-		},
+		// Read from the object, not recomputed here: a custom `DEFAULT_MODEL` is part
+		// of the list, and only the object knows which providers it registered.
+		modelList: () => agentFor(env).modelList(),
+		providerSettings: () => agentFor(env).providerSettings(),
+		setProvider: (id, change) => agentFor(env).setProvider(id, change),
+		setDefaultModel: (model) => agentFor(env).setDefaultModel(model),
 		listThreads: () => agentFor(env).listThreads(),
 		extensionsState: () => agentFor(env).extensionsState(),
 		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
@@ -194,16 +197,27 @@ export class Agent extends DurableObject<Env> {
 	ai = createAI({ binding: this.env.AI });
 	// One registry per object: pi keeps every Harness subscribed to it until close.
 	registry = createRegistry();
-	/** The model a new conversation starts on: this deployment's `DEFAULT_MODEL`, else the built-in one. */
-	defaultModel = this.ai(defaultModelFor(this.env.DEFAULT_MODEL, MODELS).id);
+	/**
+	 * The models this deployment can run: empty until the owner switches a
+	 * provider on in the web UI and saves its key, applied by `modelSettings`.
+	 */
+	catalog = new ModelCatalog();
+	/** The provider setup as the owner saved it — in this object's SQLite. */
+	settingsStore = new SqlSettingsStore(this.ctx.storage.sql);
+	modelSettings = new ModelSettings({
+		store: this.settingsStore,
+		catalog: this.catalog,
+		available: PROVIDER_IDS,
+		// Workers AI comes through the `AI` binding: no key, always runnable when on.
+		runtimeProvider: (id) => (id === "cloudflare-workers-ai" ? this.ai.provider : undefined)
+	});
 
 	/**
-	 * The models a conversation can switch to, built once per object: `PiHarness`
-	 * stores a conversation's model as provider and id and resolves it against the
-	 * `Models` registry the factory opens pi with, so every id here is one that
-	 * registry lists.
+	 * What a new pi session starts with, kept in step with the settings above:
+	 * `harness` holds this object, so a model chosen in the web UI is the model
+	 * the next conversation is created on.
 	 */
-	switchable = new Map(MODELS.map((model) => [model.id, this.ai(model.id)] as const));
+	defaults: { model?: { provider: string; id: string } } = {};
 
 	/** pi's storage over this object's SQLite, kept so a snapshot can read it. */
 	storage: Storage | undefined;
@@ -211,11 +225,9 @@ export class Agent extends DurableObject<Env> {
 	harness = new PiHarness({
 		harness: ({ storage, context, onWake }) => {
 			this.storage = storage as unknown as Storage;
-			const models = createModels();
-			models.setProvider(this.ai.provider);
-			return Harness.open(storage, { models, registry: this.registry, onWake }, context);
+			return Harness.open(storage, { models: this.catalog.registry, registry: this.registry, onWake }, context);
 		},
-		defaults: { model: this.defaultModel }
+		defaults: this.defaults
 	});
 
 	lifecycle = Lifecycle.install(this).use(this.harness);
@@ -233,9 +245,10 @@ export class Agent extends DurableObject<Env> {
 	agent = new CoreAgent({
 		conversations: new HarnessConversations(this.harness),
 		threads: this.threads,
-		models: MODELS,
-		switchable: this.switchable,
-		defaultModel: this.defaultModel,
+		models: () => this.catalog.models,
+		resolveModel: (value) => this.catalog.resolve(value),
+		defaultModel: () => this.catalog.defaultModel,
+		settings: this.modelSettings,
 		systemPrompt: this.env.SYSTEM_PROMPT ?? "",
 		// What `ownagent create --ext` bundled into this Worker (none otherwise),
 		// and the one built-in a Worker can host (`tool-search`).
@@ -249,6 +262,12 @@ export class Agent extends DurableObject<Env> {
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
+		// The saved provider setup is read before the first request: `/models` and
+		// the first turn see the providers the owner switched on, not an empty list.
+		void ctx.blockConcurrencyWhile(async () => {
+			await this.agent.restoreSettings();
+			this.applyDefaults();
+		});
 		// The tools stored for each enabled server are installed before the first
 		// request; the network refresh follows without holding a request up.
 		// Nothing is registered by default: a fresh object has no tools at all.
@@ -258,6 +277,12 @@ export class Agent extends DurableObject<Env> {
 			.then(() => this.mcp.restore())
 			.then(() => this.mcp.refreshAll())
 			.catch(() => undefined);
+	}
+
+	/** The model a new session starts with, as pi's own ref; none until one is set up. */
+	private applyDefaults(): void {
+		const model = this.catalog.defaultModel;
+		this.defaults.model = model === undefined ? undefined : { provider: model.provider, id: model.id };
 	}
 
 	/** pi's storage, opening the harness first when nothing has needed it yet. */
@@ -274,11 +299,12 @@ export class Agent extends DurableObject<Env> {
 				storage: await this.piStorage(),
 				threads: this.threads,
 				mcp: new SqlMcpStore(this.ctx.storage.sql),
-				extensions: this.extensions
+				extensions: this.extensions,
+				settings: this.settingsStore
 			},
 			{
 				...(this.env.AGENT_NAME === undefined ? {} : { name: this.env.AGENT_NAME }),
-				model: this.defaultModel.id,
+				...(this.catalog.defaultModel === undefined ? {} : { model: this.catalog.defaultModel.id }),
 				source: "cloudflare workers (Durable Object SQLite)"
 			}
 		);
@@ -291,7 +317,8 @@ export class Agent extends DurableObject<Env> {
 				storage: await this.piStorage(),
 				threads: this.threads,
 				mcp: new SqlMcpStore(this.ctx.storage.sql),
-				extensions: this.extensions
+				extensions: this.extensions,
+				settings: this.settingsStore
 			},
 			snapshot
 		);
@@ -300,6 +327,9 @@ export class Agent extends DurableObject<Env> {
 		void this.mcp.refreshAll().catch(() => undefined);
 		// ...and bundled extension switches: install or uninstall to match.
 		await this.agent.restoreExtensions();
+		// ...and the provider setup: the moved agent keeps its providers and keys.
+		await this.agent.restoreSettings();
+		this.applyDefaults();
 		return result;
 	}
 
@@ -357,6 +387,11 @@ export class Agent extends DurableObject<Env> {
 		return this.mcp.refresh(id);
 	}
 
+	/** `GET /models`: the models this deployment offers, and the one it starts on. */
+	modelList(): { default: string; models: readonly ModelInfo[] } {
+		return this.agent.modelList();
+	}
+
 	/** `GET /threads`: the newest conversations. */
 	async listThreads(): Promise<ThreadInfo[]> {
 		return this.agent.listThreads();
@@ -389,6 +424,25 @@ export class Agent extends DurableObject<Env> {
 				})
 			);
 		});
+	}
+
+	/** `GET /settings`: the provider setup as the web UI shows it (keys never returned). */
+	async providerSettings(): Promise<SettingsView> {
+		return this.agent.providerSettings();
+	}
+
+	/** `POST /settings/providers/:id`: switch a provider or save its key. */
+	async setProvider(id: string, change: ProviderChange): Promise<SettingsView> {
+		const view = await this.agent.setProvider(id, change);
+		this.applyDefaults();
+		return view;
+	}
+
+	/** `POST /settings/model`: the model a new conversation starts on. */
+	async setDefaultModel(model: string): Promise<SettingsView> {
+		const view = await this.agent.setDefaultModel(model);
+		this.applyDefaults();
+		return view;
 	}
 
 	/**

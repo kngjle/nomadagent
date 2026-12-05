@@ -155,6 +155,7 @@ const document = {
 	activeElement: null,
 	getElementById: (id) => byId.get(id) ?? null,
 	createElement: (tag) => new Element(tag),
+	addEventListener() {},
 	execCommand() {}
 };
 
@@ -358,7 +359,11 @@ check("URL 은 title 에도 담긴다", part(first, "mcp-url").title === "https:
 const switchEl = part(first, "switch");
 check("토글은 role=switch 다", switchEl.getAttribute("role") === "switch");
 check("켜진 서버는 aria-checked=true", switchEl.getAttribute("aria-checked") === "true");
-check("옛 체크박스는 더 이상 없다", all(list, "checkbox").length === 0 && !html.includes('type="checkbox"'));
+const extensionsSheet = html.slice(html.indexOf('id="ext-sheet"'), html.indexOf('id="model-sheet"'));
+check(
+	"옛 체크박스는 더 이상 없다 (확장 목록의 스위치는 체크박스가 아니다)",
+	all(list, "checkbox").length === 0 && !extensionsSheet.includes('type="checkbox"')
+);
 
 const toolsDetails = part(first, "mcp-tools");
 check("도구 목록은 details 로 접혀 있다", toolsDetails !== undefined && toolsDetails.open === false);

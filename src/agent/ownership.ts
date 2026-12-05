@@ -32,6 +32,8 @@ import type {
 import type { AgentThreads } from "./core.ts";
 import type { ExtensionRow, ExtensionStore } from "./extensions.ts";
 import type { McpRow, McpStore } from "./mcp.ts";
+import type { AgentSettings, SettingsStore } from "./settings.ts";
+import { normalizeSettings } from "./settings.ts";
 
 /** The name this document gives itself, so an import can refuse a stranger's JSON. */
 export const SNAPSHOT_FORMAT = "ownagent.state";
@@ -83,6 +85,12 @@ export interface Snapshot {
 	readonly mcp: readonly McpRow[];
 	/** The bundled extensions' switches; left out by a build that carries none. */
 	readonly extensions?: readonly ExtensionRow[];
+	/**
+	 * The owner's provider setup — which providers are on, their saved API keys,
+	 * and the chosen model. A build before this leaves it out, and an import then
+	 * keeps whatever the target had, which for a new agent is not set up yet.
+	 */
+	readonly settings?: AgentSettings;
 }
 
 /** What a runtime keeps, as this module uses it. */
@@ -95,6 +103,8 @@ export interface OwnedState {
 	readonly mcp: McpStore;
 	/** Which bundled package extensions are on; a runtime without any leaves it out. */
 	readonly extensions?: ExtensionStore;
+	/** The owner's provider setup; a runtime with no settings leaves it out. */
+	readonly settings?: SettingsStore;
 }
 
 /** How many records one commit carries, so a big agent still imports in pieces. */
@@ -116,6 +126,8 @@ export interface ImportResult {
 	mcp: number;
 	/** Bundled extension switches carried over. */
 	extensions: number;
+	/** Whether the snapshot's provider setup (switches, keys, model) was taken. */
+	settings: number;
 	/** Records the target already held, left as they were. */
 	skipped: number;
 }
@@ -235,6 +247,11 @@ export async function exportSnapshot(
 	// the store that keeps them, and left out by a runtime that has none.
 	const extensions = state.extensions === undefined ? undefined : await state.extensions.list();
 
+	// The provider setup is a setting too: the switches, the saved keys and the
+	// chosen model travel with the agent, so a `move` keeps answering on the
+	// provider it was set up on instead of arriving bare.
+	const settings = state.settings === undefined ? undefined : await state.settings.read();
+
 	return {
 		format: SNAPSHOT_FORMAT,
 		version: SNAPSHOT_VERSION,
@@ -248,7 +265,8 @@ export async function exportSnapshot(
 		threads,
 		titles,
 		mcp,
-		...(extensions === undefined ? {} : { extensions })
+		...(extensions === undefined ? {} : { extensions }),
+		...(settings === undefined ? {} : { settings })
 	};
 }
 
@@ -315,6 +333,7 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 		titles: 0,
 		mcp: 0,
 		extensions: 0,
+		settings: 0,
 		skipped: 0
 	};
 
@@ -439,6 +458,14 @@ export async function importSnapshot(state: OwnedState, snapshot: Snapshot): Pro
 			await state.extensions.put(row);
 			result.extensions += 1;
 		}
+	}
+
+	// The provider setup is authoritative the same way: a moved agent answers on
+	// the provider it was set up on, keys included, so the snapshot's is written
+	// over the target's own.
+	if (state.settings !== undefined && snapshot.settings !== undefined) {
+		await state.settings.write(normalizeSettings(snapshot.settings));
+		result.settings = 1;
 	}
 
 	return result;

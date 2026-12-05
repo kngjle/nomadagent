@@ -8,7 +8,7 @@
 //  - ctx.run(확장 실행)도 첫 질문을 제목으로 저장하고, 뒤의 메시지가 덮어쓰지 않는다.
 //  - 채팅 페이지는 title 만 보여 주고, 없는 대화는 New conversation 이다.
 import { Agent } from "../src/agent/core.ts";
-import { GEMINI_MODELS } from "../src/agent/models.ts";
+import { modelsFor } from "../src/agent/models.ts";
 import { runAgentInput } from "../src/agent/agui.ts";
 import { page } from "../src/agent/ui.ts";
 import { FirestoreError, FirestoreThreads } from "../src/runtimes/firestore.ts";
@@ -26,7 +26,13 @@ function check(name, condition, detail) {
 }
 
 const DEFAULT_MODEL = { id: "gemini-3.5-flash-lite", provider: "google", reasoning: false };
-const switchable = new Map([[DEFAULT_MODEL.id, DEFAULT_MODEL]]);
+/** 이 배포가 실행할 수 있는 모델: pi-ai 의 Gemini 목록이면 충분하다. */
+const models = modelsFor(["google"]);
+/** 요청된 id 가 이 배포의 모델이면 그것을, 아니면 `undefined`(기본 모델)를 준다. */
+function resolveModel(value) {
+	const id = typeof value === "string" ? value : value.modelId;
+	return id === DEFAULT_MODEL.id ? DEFAULT_MODEL : undefined;
+}
 
 /** A transcript entry holding one assistant answer text. */
 function answer(conversationId, text) {
@@ -153,10 +159,7 @@ async function run(agent, input) {
 
 /** The run input a client sends, as `/run` turns it into an `AgentRun`. */
 function request(threadId, runId, text, extra = {}) {
-	const parsed = runAgentInput(
-		{ threadId, runId, messages: [{ id: `${runId}-1`, role: "user", content: text }], ...extra },
-		GEMINI_MODELS
-	);
+	const parsed = runAgentInput({ threadId, runId, messages: [{ id: `${runId}-1`, role: "user", content: text }], ...extra });
 	if ("error" in parsed) throw new Error(parsed.error);
 	return parsed;
 }
@@ -173,8 +176,8 @@ const w = world();
 const agent = new Agent({
 	conversations: w.conversations,
 	threads: w.threads,
-	models: GEMINI_MODELS,
-	switchable,
+	models,
+	resolveModel,
 	defaultModel: DEFAULT_MODEL,
 	systemPrompt: ""
 });
@@ -217,8 +220,7 @@ const resumeOnly = runAgentInput(
 		runId: "r-4",
 		messages: [],
 		resume: [{ interruptId: "i-1", status: "resolved" }]
-	},
-	GEMINI_MODELS
+	}
 );
 check("재개만 있는 실행도 받는다", !("error" in resumeOnly) && resumeOnly.userText === "", JSON.stringify(resumeOnly));
 await run(agent, resumeOnly);
@@ -255,8 +257,8 @@ const ext = world();
 const extAgent = new Agent({
 	conversations: ext.conversations,
 	threads: ext.threads,
-	models: GEMINI_MODELS,
-	switchable,
+	models,
+	resolveModel,
 	defaultModel: DEFAULT_MODEL,
 	systemPrompt: ""
 });

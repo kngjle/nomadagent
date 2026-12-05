@@ -426,7 +426,7 @@ function installed(registry) {
 			saveTitle: async () => undefined
 		},
 		models: [],
-		switchable: new Map(),
+		resolveModel: () => undefined,
 		defaultModel: { provider: "fake", id: "fake-model" },
 		systemPrompt: ""
 	});

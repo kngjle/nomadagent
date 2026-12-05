@@ -7,16 +7,20 @@
  * settings. The agent's conversations live in that object's SQLite, so
  * upgrading the bundle keeps them and deleting the Worker deletes them.
  *
- * `AUTH_TOKEN`, `AGENT_NAME`, `DEFAULT_MODEL` and `SYSTEM_PROMPT` ride as Worker
- * `vars` (plain environment bindings) in that `wrangler.jsonc`, so one
- * `wrangler deploy` sets them all. Unlike a secret, a var can be read back
- * through the Cloudflare API: `upgrade` keeps the ones it was not asked to
- * change, and `move` reads the source's `AUTH_TOKEN` instead of replacing it.
+ * `AUTH_TOKEN`, `AGENT_NAME` and `SYSTEM_PROMPT` ride as Worker `vars` (plain
+ * environment bindings) in that `wrangler.jsonc`, so one `wrangler deploy` sets
+ * them all. Unlike a secret, a var can be read back through the Cloudflare API:
+ * `upgrade` keeps the ones it was not asked to change, and `move` reads the
+ * source's `AUTH_TOKEN` instead of replacing it.
+ *
+ * No provider key is deployed: the agent starts bare, and its owner switches a
+ * provider on and saves its API key in the web UI, where it is kept in the
+ * Durable Object's own SQLite and carried by `move`. Nothing this target writes
+ * can become a provider key the owner did not enter.
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { WORKERS_AI_MODELS } from "../../agent/models.ts";
 import { EXTENSIONS_VAR, bundleExtensions, carriedSpecs, extensionsValue, specsOfValue } from "../lib/extensions.ts";
 import {
 	fail,
@@ -31,9 +35,6 @@ import {
 	type TargetListContext,
 	type TargetResult
 } from "../kit.ts";
-
-/** The models Workers AI runs on the free plan; the first is the default. */
-const MODELS = WORKERS_AI_MODELS.map((model) => model.id);
 
 /** The `wrangler` this package was built against, fetched through npx when it is not installed. */
 const WRANGLER_SPEC = `wrangler@${wranglerVersion()}`;
@@ -193,12 +194,27 @@ async function waitForHealth(url: string): Promise<boolean> {
 	return false;
 }
 
+/** Put one secret on the Worker over standard input; `false` when wrangler refused. */
+async function putSecret(
+	ctx: TargetContext,
+	wrangler: ReturnType<typeof wranglerOf>,
+	dir: string,
+	key: string,
+	value: string
+): Promise<boolean> {
+	const args = [...wrangler.prefix, "secret", "put", key, "--name", ctx.name];
+	const put = await ctx.run(wrangler.command, args, `${wrangler.shown} secret put ${key} --name ${ctx.name}`, value, dir);
+	return put.code === 0;
+}
+
+/**
+ * `create`: put one Worker up with the agent's vars. No provider key rides here:
+ * the agent is created bare and its owner sets a provider up in the web UI.
+ */
 async function deploy(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values, MODELS);
 	const prompt = ctx.promptText(ctx.values);
 	const { token, generated } = ctx.tokenText(ctx.values);
 	const vars: Vars = { AGENT_NAME: ctx.name, AUTH_TOKEN: token };
-	if (model !== undefined) vars.DEFAULT_MODEL = model;
 	if (prompt !== "") vars.SYSTEM_PROMPT = prompt;
 	// The build's own record of `--ext`, so a later upgrade keeps the extensions
 	// and `GET /extensions` can name the specifier behind each one.
@@ -214,7 +230,6 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 	console.log("  - Target: cf (Cloudflare Workers + Durable Objects)");
 	console.log(`  - Worker: ${ctx.name}`);
 	console.log("  - Storage: this Worker's Durable Object SQLite (conversations and memory stay here)");
-	console.log(`  - Default model: ${model ?? `${MODELS[0]} (runtime default)`}`);
 	console.log(`  - Extensions: ${extensionLine(extensions)}${extensionSource(ctx, extensions)}`);
 	console.log(
 		`  - System prompt: ${prompt === "" ? "none (pi's default prompt)" : `${prompt.split("\n").length} lines · ${prompt.length} chars`}`
@@ -266,7 +281,6 @@ async function deploy(ctx: TargetContext): Promise<TargetResult> {
 }
 
 async function upgrade(ctx: TargetContext): Promise<TargetResult> {
-	const model = ctx.modelText(ctx.values, MODELS);
 	const prompt = ctx.promptText(ctx.values);
 	// Only `--token`/`--generate-token` replace the token; an upgrade on its own keeps it.
 	const { token } = ctx.tokenText(ctx.values, "none");
@@ -294,7 +308,6 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 	const secretToken = "bindings" in read && read.bindings.secrets.includes("AUTH_TOKEN");
 	const specs = carriedSpecs(ctx.values, specsOfValue(kept[EXTENSIONS_VAR] ?? ""));
 	const vars: Vars = { ...kept, AGENT_NAME: ctx.name };
-	if (model !== undefined) vars.DEFAULT_MODEL = model;
 	if (prompt !== "") vars.SYSTEM_PROMPT = prompt;
 	if (token !== "") vars.AUTH_TOKEN = token;
 	// A secret keeps its name: a var cannot be written beside it, and its value
@@ -318,7 +331,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		`  - Kept vars: ${"bindings" in read ? Object.keys(kept).length === 0 ? "none yet" : Object.keys(kept).join(" · ") : "unknown (not readable)"}`
 	);
 	console.log(
-		`  - Default model: ${model ?? (kept.DEFAULT_MODEL === undefined ? "unchanged (new conversations use the runtime default)" : `unchanged (${kept.DEFAULT_MODEL})`)}`
+		`  - Provider setup: kept in the Durable Object's own database (switches, keys and model)\n`
 	);
 	console.log(`  - System prompt: ${prompt !== "" ? "replaced" : kept.SYSTEM_PROMPT === undefined ? "unchanged (none set)" : "unchanged"}`);
 	console.log(
@@ -367,7 +380,7 @@ async function upgrade(ctx: TargetContext): Promise<TargetResult> {
 		hint(deployed.output);
 		if (switching) {
 			// The secret is gone; put the new value back so the Worker is not left open.
-			if (await putSecret(ctx, wrangler, token)) console.log("\n  The AUTH_TOKEN secret was put back, so the Worker is still locked.");
+			if (await putSecret(ctx, wrangler, dir, "AUTH_TOKEN", token)) console.log("\n  The AUTH_TOKEN secret was put back, so the Worker is still locked.");
 			else
 				console.log(
 					`\n  WARNING: the AUTH_TOKEN secret is deleted and the deploy failed — the Worker answers without a token until you run:\n    ${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}`
@@ -654,18 +667,6 @@ async function deleteSecret(ctx: TargetContext, name: string): Promise<void> {
 	}
 }
 
-/** Write one secret over standard input — the way back if a deploy after a secret delete failed. */
-async function putSecret(
-	ctx: TargetContext,
-	wrangler: ReturnType<typeof wranglerOf>,
-	value: string
-): Promise<boolean> {
-	const dir = ctx.stage(ctx.packageRoot, [], { "wrangler.jsonc": wranglerConfig(ctx.name) });
-	const args = [...wrangler.prefix, "secret", "put", "AUTH_TOKEN", "--name", ctx.name];
-	const put = await ctx.run(wrangler.command, args, `${wrangler.shown} secret put AUTH_TOKEN --name ${ctx.name}`, value, dir);
-	return put.code === 0;
-}
-
 /**
  * The account's `workers.dev` subdomain, or `""`: `wrangler 4.166.0` has no
  * `subdomain` command, and neither `deployments list` nor `deployments status
@@ -811,8 +812,8 @@ export const cf: Target = {
 	key: "cf",
 	title: "Cloudflare Workers + Durable Objects",
 	detail: "Starts right away on the free tier, no card needed. Conversations stay in the Worker's Durable Object SQLite.",
-	models: MODELS,
-	needsKey: false,
+	builtIn: ["cloudflare-workers-ai"],
+	requiresKey: false,
 	deploy,
 	upgrade,
 	destroy,

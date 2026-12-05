@@ -10,7 +10,7 @@
  * both a Cloud Run container and a plain server (the shared `Dockerfile`), so
  * the choice is storage, not code.
  */
-import { firestoreClient, FirestoreExtensionStore, FirestoreMcpStore, FirestoreThreads, openFirestoreStorage } from "./firestore.ts";
+import { firestoreClient, FirestoreExtensionStore, FirestoreMcpStore, FirestoreSettingsStore, FirestoreThreads, openFirestoreStorage } from "./firestore.ts";
 import type { Runtime } from "./node-server.ts";
 
 /**
@@ -32,6 +32,7 @@ export async function openFirestoreRuntime(): Promise<Runtime> {
 		mcp: new FirestoreMcpStore(client),
 		threads: new FirestoreThreads(client),
 		extensions: new FirestoreExtensionStore(client),
+		settings: new FirestoreSettingsStore(client),
 		close: () => undefined
 	};
 }

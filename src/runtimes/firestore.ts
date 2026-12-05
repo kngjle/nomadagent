@@ -21,6 +21,7 @@
  *   mcpServers/{id}                       MCP 서버
  *   aguiThreads/{threadId}                AG-UI 스레드: conversationId·state·title (SQLite 의 agui_threads 한 줄)
  *   extensions/{name}                     패키지 확장 스위치
+ *   settings/providers                    프로바이더 설정·API 키·기본 모델 (SQLite 의 agent_settings 한 줄)
  *
  * id 는 16자리 0 패딩 문자열로 적는다. Firestore 는 문서 id 로 정렬하므로
  * 패딩이 있으면 사전순이 곧 숫자순이고, 한 대화의 엔트리를 id 범위로 잘라
@@ -38,6 +39,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { apply, type Op } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { StorageRequestError } from "@earendil-works/pi-durable";
+import { EMPTY_SETTINGS, normalizeSettings, type AgentSettings, type SettingsStore } from "../agent/settings.ts";
 import type {
 	CommitResult,
 	ConversationId,
@@ -2090,6 +2092,41 @@ export function firestoreClient(projectId: string): FirestoreClient {
 		...(baseUrl === undefined ? {} : { baseUrl }),
 		...(accessToken === "" ? {} : { accessToken })
 	});
+}
+
+/**
+ * `SettingsStore` over one Firestore document (`settings/providers`): the
+ * provider switches, the saved API keys and the chosen model, as one JSON
+ * string. The same document shape the SQLite store keeps in one row, so a
+ * snapshot moves between them unchanged.
+ */
+export class FirestoreSettingsStore implements SettingsStore {
+	private readonly client: FirestoreClient;
+	private readonly path = "settings/providers";
+
+	constructor(client: FirestoreClient) {
+		this.client = client;
+	}
+
+	async read(): Promise<AgentSettings> {
+		const document = await this.client.get(this.path);
+		const value = document?.fields.value;
+		if (typeof value !== "string" || value.trim() === "") return EMPTY_SETTINGS;
+		try {
+			return normalizeSettings(JSON.parse(value) as unknown);
+		} catch {
+			return EMPTY_SETTINGS;
+		}
+	}
+
+	async write(settings: AgentSettings): Promise<void> {
+		await this.client.commit([
+			this.client.fieldsOf(this.path, {
+				value: JSON.stringify(normalizeSettings(settings)),
+				updatedAt: Date.now()
+			})
+		]);
+	}
 }
 
 /** Firestore 저장소를 연다. */

@@ -18,7 +18,13 @@ import { Agent } from "../src/agent/core.ts";
 import { handle } from "../src/agent/routes.ts";
 import { runAgentInput } from "../src/agent/agui.ts";
 import { LiveThreads, PublishingTurns } from "../src/agent/live.ts";
-import { GEMINI_MODELS } from "../src/agent/models.ts";
+
+/** The models a deployment's picker would offer; the fake provider answers any id. */
+const GEMINI_MODELS = [
+	{ id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", provider: "google" },
+	{ id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", provider: "google" },
+	{ id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "google" }
+];
 
 let passed = 0;
 const failures = [];

@@ -34,6 +34,13 @@ import {
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
+import {
+	NO_MODEL_MESSAGE,
+	modelUnavailableMessage,
+	type ModelSettings,
+	type ProviderChange,
+	type SettingsView
+} from "./settings.ts";
 import { LiveThreads, PublishingTurns } from "./live.ts";
 import {
 	SSE_HEADERS,
@@ -152,12 +159,29 @@ export interface AgentThreads {
 export interface AgentOptions {
 	conversations: AgentConversations;
 	threads: AgentThreads;
-	/** The models `GET /models` offers, in picker order. */
-	models: readonly ModelInfo[];
-	/** The resolved model each offered id names, for `setModel()`. */
-	switchable: ReadonlyMap<string, Model<Api>>;
-	/** The model a new conversation starts on. */
-	defaultModel: Model<Api>;
+	/**
+	 * The models `GET /models` offers, in picker order. A function is read at each
+	 * call: what the owner switched on in the web UI changes without a restart.
+	 */
+	models: readonly ModelInfo[] | (() => readonly ModelInfo[]);
+	/**
+	 * The model a request or a stored conversation names, custom ids included; a
+	 * `{ provider, modelId }` is a conversation's own model, which may be a custom
+	 * id the picker never listed. `undefined` means this deployment cannot run it.
+	 */
+	resolveModel(value: string | { provider: string; modelId: string }): Model<Api> | undefined;
+	/**
+	 * The model a new conversation starts on. A function is read at each turn: a
+	 * deployment with no provider set up has none yet, and one saved in the web
+	 * UI becomes the default without a restart.
+	 */
+	defaultModel: Model<Api> | (() => Model<Api> | undefined);
+	/**
+	 * The owner's provider setup (switched-on providers, saved keys, chosen
+	 * model). The agent serves `/settings` through it; a runtime that leaves it out
+	 * offers no settings, and turns run on the models it was given.
+	 */
+	settings?: ModelSettings;
 	/** The agent's instructions; `""` keeps pi's own prompt. */
 	systemPrompt: string;
 	/**
@@ -303,7 +327,48 @@ export class Agent {
 
 	/** `GET /models`: the models this deployment offers, and its default. */
 	modelList(): { default: string; models: readonly ModelInfo[] } {
-		return { default: this.options.defaultModel.id, models: this.options.models };
+		return { default: this.defaultNow()?.id ?? "", models: this.modelsNow() };
+	}
+
+	/** `GET /settings`: the providers this deployment offers, what is saved, and the models. */
+	async providerSettings(): Promise<SettingsView> {
+		return this.requiredSettings().view();
+	}
+
+	/** `POST` or `PUT /settings/providers/:id`: switch a provider on or off, or save its key. */
+	async setProvider(id: string, change: ProviderChange): Promise<SettingsView> {
+		return this.requiredSettings().setProvider(id, change);
+	}
+
+	/** `POST /settings/model`: the model a new conversation starts on. */
+	async setDefaultModel(model: string): Promise<SettingsView> {
+		return this.requiredSettings().setDefaultModel(model);
+	}
+
+	/** Read the saved provider settings into the catalog; a runtime calls this at start-up. */
+	async restoreSettings(): Promise<void> {
+		await this.options.settings?.load();
+	}
+
+	/**
+	 * The settings the routes serve. A build that carries none says so instead of
+	 * answering with a list that could not be changed.
+	 */
+	private requiredSettings(): ModelSettings {
+		if (this.options.settings === undefined) {
+			throw new Error("This agent has no provider settings.");
+		}
+		return this.options.settings;
+	}
+
+	/** The models offered now. */
+	private modelsNow(): readonly ModelInfo[] {
+		return typeof this.options.models === "function" ? this.options.models() : this.options.models;
+	}
+
+	/** The model a new conversation starts on now; `undefined` until a provider is set up. */
+	private defaultNow(): Model<Api> | undefined {
+		return typeof this.options.defaultModel === "function" ? this.options.defaultModel() : this.options.defaultModel;
 	}
 
 	/**
@@ -861,34 +926,38 @@ export class Agent {
 	 *
 	 * A request that names no model leaves the conversation on the model it holds:
 	 * the default applies only at creation, and that is what keeps a
-	 * conversation on the model it was switched to. The exception is a stored
-	 * model this build no longer offers — an older deploy left conversations on a
-	 * model a free plan cannot call — which goes back to the default.
+	 * conversation on the provider and model it was switched to. The exception
+	 * is a stored model this deployment can no longer run — an older deploy left
+	 * conversations on a provider whose key is gone — which goes back to the
+	 * default. A request that names such a model is refused rather than answered
+	 * on the default.
 	 *
-	 * Read the stored settings and write only when they differ: `configure` is
-	 * a commit, and doing it on every turn would grow pi's log for nothing.
+	 * Read the stored settings and write only when they differ: `setModel` is a
+	 * commit, and doing it on every turn would grow pi's log for nothing.
 	 */
 	private async useModel(conversation: AgentConversation, requested?: string): Promise<string> {
 		const current = (await conversation.settings()).model;
-		const offered =
-			current !== undefined && this.options.models.some((model) => model.id === current.modelId);
-		const target =
-			requested !== undefined
-				? this.options.switchable.get(requested)
-				: offered
+		const named = requested?.trim() ?? "";
+		const resolved =
+			named === ""
+				? current === undefined
 					? undefined
-					: this.options.defaultModel;
-		let id = current?.modelId ?? this.options.defaultModel.id;
-		if (
-			target !== undefined &&
-			!(current?.provider === target.provider && current.modelId === target.id)
-		) {
-			await conversation.setModel(target);
-			id = target.id;
+					: this.options.resolveModel(current)
+				: this.options.resolveModel(named);
+		// A request that names a model nothing here can run — its provider is off,
+		// or the id has no provider of its own — is refused. Answering it on the
+		// default model would be a model the caller never asked for.
+		if (named !== "" && resolved === undefined) throw new Error(modelUnavailableMessage(named));
+		const active = resolved ?? this.defaultNow();
+		// A deployment nobody set up has no model at all: the turn says how to fix
+		// that instead of failing somewhere inside pi.
+		if (active === undefined) throw new Error(NO_MODEL_MESSAGE);
+		if (!(current?.provider === active.provider && current.modelId === active.id)) {
+			await conversation.setModel(active);
 		}
-		await this.useThinking(conversation, id);
+		await this.useThinking(conversation, active);
 		await this.useInstructions(conversation);
-		return id;
+		return active.id;
 	}
 
 	/**
@@ -910,9 +979,8 @@ export class Agent {
 	 * whose metadata says `reasoning: true`, `"off"` for one that does not, so a
 	 * provider that cannot reason is never sent a reasoning option.
 	 */
-	private async useThinking(conversation: AgentConversation, modelId: string): Promise<void> {
-		const reasoning = (this.options.switchable.get(modelId) ?? this.options.defaultModel).reasoning;
-		const wanted: ModelThinkingLevel = reasoning ? REASONING_LEVEL : "off";
+	private async useThinking(conversation: AgentConversation, model: Model<Api>): Promise<void> {
+		const wanted: ModelThinkingLevel = model.reasoning ? REASONING_LEVEL : "off";
 		const agent = await conversation.settings();
 		if (agent.thinkingLevel === wanted) return;
 		await conversation.configure({ thinkingLevel: wanted });

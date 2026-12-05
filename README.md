@@ -10,8 +10,9 @@ completely.
 
 ```bash
 npx ownagent create mybot
-# → Where should it run? (cf · gcp · server) → Gemini key (gcp, server) → done
+# → Where should it run? (cf · gcp · server)
 # → prints the URL and the AUTH_TOKEN
+# Then open it: switch a provider on in the model sheet, paste its API key, pick a model.
 ```
 
 ## Why it is different
@@ -33,14 +34,21 @@ server, in either direction.
 
 **3. Ultra-lightweight, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
-memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle under 4 MB,
-dependencies and all. Point any AG-UI client at it, or use the single-page web chat it serves
-at `/` — no build step, no CDN.
+memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.1 MB for the Worker,
+7.3 MB for the Node server, dependencies and all (918 KB / 1.6 MB gzipped). Point any AG-UI client at
+it, or use the single-page web chat it serves at `/` — no build step, no CDN.
 
 **4. Upgrade code without touching memory (`upgrade`).**
 `ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
-stored memory, the `AUTH_TOKEN` and the settings it was deployed with (port, model, prompt, Gemini
-key) exactly where they are. New behavior, same agent.
+stored memory, the `AUTH_TOKEN`, the extensions, the provider setup (switches, saved keys, chosen
+model) and the deployment settings (port, prompt) exactly where they are. New behavior, same agent.
+
+**5. Five providers, set up in the browser, kept with the agent.**
+Google, Anthropic, OpenAI, OpenRouter and (on Cloudflare) Workers AI. An agent is created bare: you
+add a provider in the web UI's model sheet, paste its API key, and pick a model from pi-ai's own
+catalog. The key is saved in the agent's database — not in this shell's environment and not in a
+deploy secret — so it moves with the agent (`move` carries it) and `ctx.run` from an extension or
+Slack uses the same default model and keys.
 
 ## Requirements
 
@@ -100,16 +108,16 @@ targets still answer — unless `--target` named that target, in which case the 
 ### Examples
 
 ```bash
-# Cloudflare — starts on the free tier, no card required (Workers AI models)
+# Cloudflare — starts on the free tier, no card required (Workers AI is on from the start)
 ownagent create mybot --target cf
 
 # GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
 ownagent create mybot --target gcp --project my-project --region us-central1
-#   without a Gemini key it issues one in the same project and injects it
 
 # Your server — this machine, or a remote host over SSH
-ownagent create mybot --target server --gemini-key "$GEMINI_API_KEY"
+ownagent create mybot --target server
 ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
+# Then open the URL and set a provider up in the model sheet (no key is asked here).
 
 # Move it, memory and all — the source target supplies the address and token
 ownagent move mybot --from cf --to gcp
@@ -143,39 +151,113 @@ ownagent delete mybot --target gcp
 
 ```
 --target cf|gcp|server   Where it runs (asked with descriptions when omitted)
---model <id>             Default model for this agent (DEFAULT_MODEL)
 --ext <pkg|path>         Bundle a pi-durable extension into the agent (repeatable; create, upgrade, ext, move)
                           create records the list; upgrade keeps it when --ext is omitted; --ext replaces it
 --no-ext                  Bundle none: upgrade drops the recorded list, create starts without one
 --prompt <text>          System prompt (--prompt-file <path> reads it from a file)
 --token <secret>         Use this as AUTH_TOKEN (on move: the source's token; otherwise one is generated and printed)
---gemini-key <key>       Gemini API key for gcp and server (otherwise GEMINI_API_KEY, then a question)
 --dry-run                Print the plan only
 --yes                    Skip the type-the-name confirmation on delete
 --project --region       gcp (region defaults to us-central1)
 --host --port --dir      server
 ```
 
+## Providers and models
+
+Exactly five providers are offered: **Google**, **Anthropic**, **OpenAI**, **OpenRouter**, and
+**Workers AI** (on a Cloudflare Worker, where the `AI` binding supplies it — no key). An agent is
+created bare, with no provider, key or model. Open it, press the header's model button, and use
+**+ Add Provider** in that sheet:
+
+- pick a provider in the form, paste its API key and press **Save** — the key is saved in the agent's
+  own database (`agent_settings` on SQLite, `settings/providers` on Firestore) and is never sent back
+  to a page. The provider then joins the sheet's left column; the `×` beside it asks before it
+  switches that provider off, and keeps its key for later;
+- pick the model with the header's model button: it names the model new chats start on and opens a
+  sheet with the switched-on providers on the left and the chosen provider's short model list on the
+  right. A pick applies and is saved as the deployment's default model at once, so a new chat and any
+  caller without a model of its own (`ctx.run` from an extension, Slack) start on it;
+- a model newer than this build, or one outside the short list, goes in the field under the list:
+  type the model id alone (the provider column supplies the provider) and press Enter. An id that
+  already starts with the provider's prefix is taken as it is.
+
+Keys are not read from the shell. `create` and `upgrade` never ask for one and never pass one, so a
+`GEMINI_API_KEY` exported in a laptop's shell for something else cannot end up in an agent. A `move`
+carries the saved keys inside the snapshot, so the destination answers on the same provider without
+being set up again.
+
+| Provider | Key | `cf` | `gcp` · `server` |
+|---|---|---|---|
+| Workers AI | none — the Worker's `AI` binding | built in, on by default | — |
+| Google | `GEMINI_API_KEY` saved in the model sheet | yes | yes |
+| OpenAI | `OPENAI_API_KEY` saved in the model sheet | yes | yes |
+| Anthropic | `ANTHROPIC_API_KEY` saved in the model sheet | yes | yes |
+| OpenRouter | `OPENROUTER_API_KEY` saved in the model sheet | yes | yes |
+
+The lists are `@earendil-works/pi-ai`'s own catalogs, installed with the agent — no provider API is
+called to build the picker. Each provider offers five curated chat models, its representative
+first; a model outside those five is still reachable as a custom id:
+
+| Provider | Representative | Models |
+|---|---|---|
+| Google | `gemini-3.5-flash-lite` | five Gemini chat models |
+| Anthropic | `claude-sonnet-4-6` | five Claude models |
+| OpenAI | `gpt-5.4` | five GPT/o-series models |
+| Workers AI | `@cf/google/gemma-4-26b-a4b-it` | five `@cf/…` chat models |
+| OpenRouter | `anthropic/claude-sonnet-5.5` | five chat models |
+
+The representative of the first provider you switch on becomes the default model. `GET /models`
+lists only the providers that are switched on (and Workers AI on `cf`), each model with the provider
+that runs it:
+
+```json
+{ "default": "gemini-3.5-flash-lite",
+  "models": [
+    { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite", "provider": "google" },
+    { "id": "gemini-4-neon", "label": "Gemini 4 Neon", "provider": "google" }
+  ] }
+```
+
+**Any model id runs.** `forwardedProps.model`, a saved default and a conversation's stored model
+each take:
+
+- a listed id — `gemini-3.5-flash-lite`, `@cf/qwen/qwen3.8-27b`, `anthropic/claude-sonnet-5.5`.
+  A listed id wins, so the picker always resolves to the model it shows;
+- `<provider>/<model-id>` — `openai/gpt-5.4`, `openrouter/x-ai/grok-4.7`, `google/gemini-4-neon`;
+- anything else as a custom id — a model newer than this build. It runs on the provider it names, on
+  OpenRouter for a `vendor/model` shape, and otherwise on the deployment's default provider. A
+  provider the id names but that is switched off is refused; the id is never quietly sent to
+  another provider.
+
+A custom id keeps the provider's own transport but gets limits this build cannot know (128k context,
+8k output), zero cost and no reasoning options, so it runs without a release and without claiming a
+price it never read.
+
+A turn before any provider is switched on is refused with a plain `400` and the sentence
+`No provider is set up yet. Add a provider in the web UI's model sheet and save its API key, then pick a model.` — not a stream
+that fails somewhere inside pi.
+
 ## Configuration
 
-The agent reads its settings from the environment; `create` writes them for you
+The agent reads its deployment settings from the environment; `create` writes them for you
 (`agent.env` on a server, a Cloud Run env file on GCP, `wrangler.jsonc` `vars` on Cloudflare).
-`upgrade` reads the existing ones back and changes only what you name with `--model`, `--prompt` or
-`--token`.
+`upgrade` reads the existing ones back and changes only what you name with `--prompt` or `--token`;
+an unreadable setting stays as it is. Providers, keys and the model are **not** here: they are saved
+in the agent's database from the web UI (see above).
 
 | Variable | Meaning |
 |---|---|
 | `STORAGE` | `memory`, `sqlite` or `firestore` |
-| `GEMINI_API_KEY` | Gemini API key (GCP and server targets) |
 | `AUTH_TOKEN` | The bearer token every route but `/` and `/health` requires |
 | `AGENT_NAME` | The name shown by the agent |
-| `DEFAULT_MODEL` | Model a new conversation starts on |
+| `SYSTEM_PROMPT` | The agent's own instructions |
 | `PACKAGE_EXTENSIONS` | The `--ext` list this deployment was built with, as JSON — written by `create`/`upgrade`, read back so an upgrade keeps it and `ownagent ext` can change it |
 | `PORT` | Listen port (default `8787`) |
 | `HOST` | Listen host (default `127.0.0.1`) |
 
 Leaving `AUTH_TOKEN` empty is development-only: the API then answers anyone who has the URL.
-Do not do that on a public address.
+Do not do that on a public address. A deployment with no provider set up still starts — it just has
+no model to answer with until its owner saves a key in the model sheet.
 
 ## HTTP surface
 
@@ -183,7 +265,10 @@ Do not do that on a public address.
 |---|---|
 | `GET /` | The single-page web chat. Enter `AUTH_TOKEN` once and the browser remembers it. |
 | `GET /health` | Liveness — no token needed |
-| `GET /models` | Models this deployment can use, with its default |
+| `GET /models` | Models this deployment can use, each with its provider, and its default |
+| `GET /settings` | The five providers: whether each is on, whether a key is saved (never the key), and the models they offer |
+| `POST /settings/providers/:id` | Switch a provider on or off, or save/remove its key (`{ enabled?, apiKey? }`; `apiKey: ""` removes it) |
+| `POST /settings/model` | Choose the default model (`{ model }`) — listed or a custom id |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out (with `Accept: application/json`, `202 { threadId, runId, operationId }` and the run continues in the background) |
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and named by its first prompt — read from the thread store, never from a transcript |
 | `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread, then every event of a run on it, live |
@@ -275,7 +360,7 @@ from `node_modules` there.
 Each switch lives in the agent's database — the Durable Object's SQLite, the server's SQLite file,
 or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it when the agent moves.
 
-### Settings and routes
+### Extension settings and routes
 
 An `ownagent` extension is a `pi-durable` `Extension` with two optional additions; one that has
 neither is a plain `pi-durable` extension and works as before:
@@ -298,7 +383,8 @@ export default {
 - `ctx.config` is every saved setting, secrets included. `GET /extensions` shows non-secret values
   and only whether a secret is saved, so a key never travels back to a browser.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
-  the same thread mapping and model choice `POST /run` uses.
+  the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
+  the web UI, so an extension or a Slack message runs on what the owner set up in the browser.
 - `ctx.waitUntil()` keeps work going after the response: a Durable Object's `ctx.waitUntil` on
   Cloudflare, logged-and-continued in the Node server.
 - `/ext/<name>/*` is **not** behind `AUTH_TOKEN`: it is for webhooks, whose sender verifies itself
@@ -341,7 +427,7 @@ destination's URL and `AUTH_TOKEN` and the `delete` command for it when that hap
 
 | Target | Runs as | Stores | Deleting it |
 |---|---|---|---|
-| `cf` | Cloudflare Worker + `Agent` Durable Object, Workers AI models | The object's SQLite (`pi_*` tables) | Goes with the Worker |
+| `cf` | Cloudflare Worker + `Agent` Durable Object; Workers AI (on by default) plus any provider switched on in the model sheet | The object's SQLite (`pi_*` tables, `agent_settings`) | Goes with the Worker |
 | `gcp` | Cloud Run service (1 instance, public, API locked by token) | Firestore database `agent-<name>` (`pi_*` collections) | Service and its `agent-<name>` database, in one go |
 | `server` | Node process at `~/.ownagent/agents/<name>/` (SSH for a remote host) | `data/agent.sqlite` under that folder | Stops the process and removes the folder |
 
@@ -382,8 +468,12 @@ src/
 │   ├── core.ts           pi-durable harness, model choice, AG-UI execution
 │   ├── agui.ts           AG-UI 1.0 events and the SSE stream
 │   ├── ownership.ts      /_export · /_import snapshots (the one contract between runtimes)
-│   ├── routes.ts         /health · /models · /threads · /threads/:id · /threads/:id/abort · /run · /_export · /_import · /extensions · /mcp · /
-│   ├── models.ts         model catalogs (Workers AI · Gemini)
+│   ├── routes.ts         /health · /models · /threads · /threads/:id · /threads/:id/abort · /run · /_export · /_import · /extensions · /ext/<name>/* · /mcp · /
+│   ├── live.ts           a running turn's events, and the streams that follow them
+│   ├── models.ts         the five providers and their catalogs (from pi-ai), picker order
+│   ├── settings.ts       provider switches, saved keys and the chosen model — the DB and /settings
+│   ├── providers.ts      the pi-ai provider factories a process builds
+│   ├── registry.ts       the pi Models registry: listed and custom model ids
 │   ├── mcp.ts            remote MCP servers and their tools
 │   ├── extensions.ts     built-in and bundled package extensions, their switches, settings and /ext/<name>
 │   ├── builtins.node.ts  built-in extensions of a Node runtime (coding-tools · tool-search · codemode)
@@ -413,8 +503,10 @@ src/
   that account's access like the token itself. A Worker from an older `ownagent` keeps its secret
   until you run `ownagent upgrade <name> --target cf --generate-token`.
 - A `/_export` snapshot contains every conversation, the **header values of your MCP servers**
-  (which may be credentials), and the extension switches. It sits behind `AUTH_TOKEN` and `ownagent move` passes it in memory,
-  but a snapshot you saved to disk must be treated like a secret.
+  (which may be credentials), the extension switches, and the **provider API keys saved in the model sheet**
+  (that is what lets `move` keep the agent answering on the same provider). It sits behind
+  `AUTH_TOKEN` and `ownagent move` passes it in memory, but a snapshot you saved to disk must be
+  treated like a secret. A key is never handed back by `GET /settings` — only whether one is saved.
 - Storage names changed once, in both layouts: a `server` agent kept pi's data in a second file
   (`data/pi.sqlite`), and a `gcp` agent's database was `<name>-db`; now there is one file
   (`data/agent.sqlite`) and one database (`agent-<name>`). An agent made by an older version is not
