@@ -422,10 +422,10 @@ check(
 	sheetHtml.slice(0, 700)
 );
 check(
-	"모델 시트는 좌 프로바이더·우 모델의 2단이고, 목록 아래에 Enter others 칸 하나가 늘 있다",
+	"모델 시트는 좌 프로바이더·우 모델의 2단이고, 목록 아래에 Enter model ID 칸 하나가 늘 있다",
 	/<div id="model-providers" class="model-providers" role="tablist"/.test(sheetHtml) &&
 		/<div id="model-list" class="model-list" role="listbox"/.test(sheetHtml) &&
-		/<div id="custom-wrap" class="model-custom-wrap">[\s\S]{0,200}?<input id="custom-model"[\s\S]{0,200}?placeholder="Enter others"/.test(sheetHtml) &&
+		/<div id="custom-wrap" class="model-custom-wrap">[\s\S]{0,200}?<input id="custom-model"[\s\S]{0,200}?placeholder="Enter model ID"/.test(sheetHtml) &&
 		!/id="custom-toggle"/.test(sheetHtml) &&
 		!/id="custom-apply"/.test(sheetHtml) &&
 		!/id="custom-box"/.test(sheetHtml),
@@ -498,7 +498,7 @@ const context = vm.createContext({
 let threw = null;
 // The markup gives the custom field its prompt; the shim does not read
 // attributes, so the one the script never writes is seeded here.
-element("custom-model").placeholder = "Enter others";
+element("custom-model").placeholder = "Enter model ID";
 try {
 	vm.runInContext(script, context, { filename: "agent-ui.js" });
 } catch (error) {
@@ -835,8 +835,8 @@ await flush();
 check("모델 버튼을 누르면 시트가 열린다", sheetOpen(), modelSheet.className);
 check("시트를 열면 추가 폼은 접혀 있다", !addFormOpen());
 check(
-	"시트를 열면 칸은 목록 아래에 Enter others 안내로 보인다",
-	customWrap.hidden === false && customField.placeholder === "Enter others",
+	"시트를 열면 칸은 목록 아래에 Enter model ID 안내로 보인다",
+	customWrap.hidden === false && customField.placeholder === "Enter model ID",
 	JSON.stringify({ hidden: customWrap.hidden, placeholder: customField.placeholder })
 );
 element("model-close").dispatch("click");
@@ -951,12 +951,12 @@ check(
 element("model-close").dispatch("click");
 await flush();
 
-// ── 칸의 안내는 프로바이더와 무관하게 Enter others ──────────────────────
+// ── 칸의 안내는 프로바이더와 무관하게 Enter model ID ──────────────────────
 modelBtn.dispatch("click");
 await flush();
 providerPick("cloudflare-workers-ai").dispatch("click");
 await flush();
-check("프로바이더를 골라도 칸의 안내는 Enter others 그대로다", customField.placeholder === "Enter others", customField.placeholder);
+check("프로바이더를 골라도 칸의 안내는 Enter model ID 그대로다", customField.placeholder === "Enter model ID", customField.placeholder);
 check("Workers AI 의 목록은 자기 모델만", modelRows().join(",") === "w1", modelRows().join(","));
 customField.value = "@cf/meta/llama-9";
 customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
@@ -976,7 +976,7 @@ modelBtn.dispatch("click");
 await flush();
 providerPick("openrouter").dispatch("click");
 await flush();
-check("OpenRouter 에서도 칸의 안내는 Enter others 그대로다", customField.placeholder === "Enter others", customField.placeholder);
+check("OpenRouter 에서도 칸의 안내는 Enter model ID 그대로다", customField.placeholder === "Enter model ID", customField.placeholder);
 customField.value = "anthropic/claude-sonnet-5.5";
 customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
 await flush();

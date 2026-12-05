@@ -548,7 +548,7 @@ details[open]>summary{margin-bottom:8px}
      </div>
      <div id="custom-wrap" class="model-custom-wrap">
       <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-       aria-label="Custom model id" placeholder="Enter others">
+       aria-label="Custom model id" placeholder="Enter model ID">
      </div>
     </div>
    </div>
