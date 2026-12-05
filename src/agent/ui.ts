@@ -9,11 +9,11 @@
  * button, a centered 760px conversation column, and a centered composer. The
  * model button names the model a run uses and opens the model sheet: the
  * providers this deployment can run on the left, the chosen provider's curated
- * models on the right, and the custom id field folded beneath them. A pick
- * applies and is remembered at once, and `+ Add` in the sheet's head folds a
- * small form where another provider and its key are saved. Below 768px the
- * sidebar becomes an overlay drawer and the page keeps the safe-area insets of
- * a notched phone. Light and dark follow the system.
+ * models on the right, and a field beneath them for any other model id. A pick
+ * applies and is remembered at once, and `+ Add Provider` in the sheet's head
+ * folds a small form where another provider and its key are saved. Below 768px
+ * the sidebar becomes an overlay drawer and the page keeps the safe-area
+ * insets of a notched phone. Light and dark follow the system.
  * Picking a conversation follows it from `GET /threads/:id` with `Accept:
  * text/event-stream`: the stored transcript and state arrive as the stream's
  * first events — the transcript drawn as the conversation, the state kept for
@@ -356,9 +356,9 @@ details[open]>summary{margin-bottom:8px}
 #setup-hint a{color:var(--link);cursor:pointer}
 /* The model sheet: one quiet 480px card split in two — a narrow Providers
    column on the left, the chosen provider's curated models as borderless menu
-   rows on the right — with the custom id field folded under a hairline until
-   asked for. A model row applies and remembers at once, so the sheet carries
-   no Save. */
+   rows on the right — with a field under the list for any other model id. A
+   model row, or an id typed into that field and entered, applies and remembers
+   at once, so the sheet carries no Save. */
 .model-card{max-width:480px}
 .model-body{display:flex;gap:10px;min-height:176px}
 .model-providers{flex:0 0 36%;min-width:0;display:flex;flex-direction:column;gap:1px;
@@ -388,18 +388,12 @@ details[open]>summary{margin-bottom:8px}
 .model-empty{margin:auto 0;padding:8px 2px;text-align:center}
 .model-empty p{margin:0 0 9px;font-size:12.5px;line-height:1.5;color:var(--dim)}
 .model-empty .mcp-addbtn{font-size:12px}
-.model-custom-wrap{display:flex;flex-direction:column;gap:8px;margin-top:auto;padding-top:9px;
- border-top:1px solid var(--line)}
-#custom-toggle{align-self:flex-start;border:0;background:transparent;color:var(--dim);
- font-size:12.5px;padding:4px 2px;cursor:pointer}
-#custom-toggle:hover,#custom-toggle[aria-expanded=true]{color:var(--fg)}
-.model-custom{display:flex;align-items:center;gap:6px}
-.model-custom[hidden]{display:none}
-.model-custom input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:7px 9px;
- background:var(--bg);color:inherit;font:inherit;font-size:13px}
-.model-custom input:focus{outline:2px solid var(--link);outline-offset:-1px}
-.model-custom input::placeholder{color:var(--dim);opacity:.8}
-.model-custom .primary{flex:none;padding:7px 13px;font-size:12.5px}
+.model-custom-wrap{display:flex;margin-top:auto}
+.model-custom-wrap[hidden]{display:none}
+.model-custom-wrap input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;
+ padding:7px 9px;background:var(--bg);color:inherit;font:inherit;font-size:13px}
+.model-custom-wrap input:focus{outline:2px solid var(--link);outline-offset:-1px}
+.model-custom-wrap input::placeholder{color:var(--dim);opacity:.8}
 .badge{flex:none;font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;
  color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 7px}
 #auth .card{max-width:340px}
@@ -528,7 +522,7 @@ details[open]>summary{margin-bottom:8px}
  <div class="card mcp-card model-card">
   <header class="card-head">
    <strong id="model-title">Model</strong>
-   <button id="provider-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="provider-add-form">+ Add</button>
+   <button id="provider-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="provider-add-form">+ Add Provider</button>
    <button id="model-close" type="button" class="icon" aria-label="Close" title="Close">&#10005;</button>
   </header>
   <div class="mcp-body">
@@ -553,17 +547,12 @@ details[open]>summary{margin-bottom:8px}
       <button id="model-empty-open" type="button" class="mcp-addbtn">+ Add provider</button>
      </div>
      <div id="custom-wrap" class="model-custom-wrap">
-      <button id="custom-toggle" type="button" aria-expanded="false" aria-controls="custom-box">+ Custom model&#8230;</button>
-      <div id="custom-box" class="model-custom" hidden>
-       <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-        aria-label="Custom model id" placeholder="model-id">
-       <button id="custom-apply" type="button" class="primary">Use</button>
-      </div>
+      <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+       aria-label="Custom model id" placeholder="Enter others">
      </div>
     </div>
    </div>
   </div>
-  <p class="mcp-hint">A custom id runs on the provider chosen on the left as <code>provider/id</code>. The model you pick here is what this chat, a new chat and other callers (an extension, Slack) start on.</p>
  </div>
 </div>
 <div id="auth" class="sheet" role="dialog" aria-modal="true" aria-labelledby="auth-title">
@@ -591,9 +580,8 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     addNoKey=document.getElementById("add-no-key"),
     addCancel=document.getElementById("add-cancel"),
     modelMsg=document.getElementById("model-msg"),
-    customWrap=document.getElementById("custom-wrap"),customToggle=document.getElementById("custom-toggle"),
-    customBox=document.getElementById("custom-box"),
-    customModel=document.getElementById("custom-model"),customApply=document.getElementById("custom-apply"),
+    customWrap=document.getElementById("custom-wrap"),
+    customModel=document.getElementById("custom-model"),
     setupHint=document.getElementById("setup-hint"),
     setupOpen=document.getElementById("setup-open"),
     threadList=document.getElementById("thread-list"),
@@ -1253,7 +1241,6 @@ var PROVIDER_ORDER=["cloudflare-workers-ai","google","openai","anthropic","openr
 /* How many of a provider's curated models the sheet lists; any other id is
    typed into the custom field instead. */
 var MODEL_LIMIT=5;
-var CUSTOM_HINT={"cloudflare-workers-ai":"@cf/...",openrouter:"vendor/model-id"};
 /* What 'GET /models' last said: every entry it carried (a saved custom
    default included), the curated models the sheet lists, and the providers
    among them. */
@@ -1321,6 +1308,7 @@ function fillProviders(){
     off.title="Disable provider";
     off.addEventListener("click",function(ev){
       if(ev&&ev.stopPropagation)ev.stopPropagation();
+      if(!window.confirm("Disable "+(PROVIDERS[provider]||provider)+"?"))return;
       disableProvider(provider);
     });
     row.appendChild(off);
@@ -1360,25 +1348,13 @@ function fillModelList(provider){
   modelEmpty.hidden=true;
 }
 /* The custom field holds what a picked custom id adds to its provider; for a
-   listed model it is empty, so switching to the field starts clean. */
+   listed model it is empty, so the field always answers the current pick. */
 function syncCustomField(){
   var provider=activeProvider;
-  customModel.placeholder=CUSTOM_HINT[provider]||"model-id";
   var listed=currentModel!==""&&curatedModels.some(function(model){
     return model.id===currentModel&&model.provider===provider;
   });
   customModel.value=listed?"":withoutProvider(currentModel,provider);
-}
-/* Whether the pick is an id no shortened list holds (a custom model). */
-function isCustomPick(provider){
-  if(!provider||!currentModel)return false;
-  return !curatedModels.some(function(model){
-    return model.id===currentModel&&model.provider===provider;
-  });
-}
-function setCustomOpen(open){
-  customBox.hidden=!open;
-  customToggle.setAttribute("aria-expanded",open?"true":"false");
 }
 function updateModelButton(){
   var hasModel=enabledProviders.length>0&&currentModel!=="";
@@ -1395,9 +1371,7 @@ function clearPicker(){
   modelList.hidden=true;
   modelEmpty.hidden=false;
   customWrap.hidden=true;
-  setCustomOpen(false);
   customModel.value="";
-  customModel.placeholder="model-id";
   updateModelButton();
   setupHint.hidden=false;
 }
@@ -1488,12 +1462,8 @@ function loadModels(){
     });
   }).catch(function(){});
 }
-customToggle.addEventListener("click",function(){
-  var open=customBox.hidden;
-  setCustomOpen(open);
-  if(open)customModel.focus();
-});
-customApply.addEventListener("click",applyCustomModel);
+/* Enter in the custom field is its whole gesture: the id is applied, saved and
+   the sheet put away, just as a model row's click is. */
 customModel.addEventListener("keydown",function(ev){
   if(ev&&ev.key==="Enter"){
     ev.preventDefault();
@@ -1507,7 +1477,7 @@ function saveModel(model){
   api("POST","/settings/model",{model:model}).catch(function(){});
 }
 /* Open on the pick's provider, that provider's rows on the right, and the
-   custom field already open when the pick itself is a custom id. With no
+   custom field holding the pick when it is an id no list carries. With no
    provider on, the sheet still opens on the empty state and its way to the
    provider sheet. */
 function openModelSheet(withAdd){
@@ -1516,7 +1486,6 @@ function openModelSheet(withAdd){
   fillProviders();
   fillModelList(activeProvider);
   syncCustomField();
-  setCustomOpen(isCustomPick(activeProvider));
   if(!enabledProviders.length){
     modelList.hidden=true;
     modelEmpty.hidden=false;
@@ -1536,7 +1505,6 @@ function closeModelSheet(){
      answers the current pick. */
   activeProvider=currentModel?ownerOfModel(currentModel):(enabledProviders[0]||"");
   syncCustomField();
-  setCustomOpen(false);
 }
 modelBtn.addEventListener("click",function(){openModelSheet(false)});
 modelClose.addEventListener("click",closeModelSheet);

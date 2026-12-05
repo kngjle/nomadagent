@@ -167,19 +167,19 @@ ownagent delete mybot --target gcp
 Exactly five providers are offered: **Google**, **Anthropic**, **OpenAI**, **OpenRouter**, and
 **Workers AI** (on a Cloudflare Worker, where the `AI` binding supplies it — no key). An agent is
 created bare, with no provider, key or model. Open it, press the header's model button, and use
-**+ Add** in that sheet:
+**+ Add Provider** in that sheet:
 
 - pick a provider in the form, paste its API key and press **Save** — the key is saved in the agent's
   own database (`agent_settings` on SQLite, `settings/providers` on Firestore) and is never sent back
-  to a page. The provider then joins the sheet's left column; the `×` beside it switches it off and
-  keeps its key for later;
+  to a page. The provider then joins the sheet's left column; the `×` beside it asks before it
+  switches that provider off, and keeps its key for later;
 - pick the model with the header's model button: it names the model new chats start on and opens a
   sheet with the switched-on providers on the left and the chosen provider's short model list on the
   right. A pick applies and is saved as the deployment's default model at once, so a new chat and any
   caller without a model of its own (`ctx.run` from an extension, Slack) start on it;
-- a model newer than this build, or one outside the short list, goes in the sheet's custom field under
-  the list: open **+ Custom model…**, type the model id alone (the provider column supplies the
-  provider) and press **Use**. An id that already starts with the provider's prefix is taken as it is.
+- a model newer than this build, or one outside the short list, goes in the field under the list:
+  type the model id alone (the provider column supplies the provider) and press Enter. An id that
+  already starts with the provider's prefix is taken as it is.
 
 Keys are not read from the shell. `create` and `upgrade` never ask for one and never pass one, so a
 `GEMINI_API_KEY` exported in a laptop's shell for something else cannot end up in an agent. A `move`

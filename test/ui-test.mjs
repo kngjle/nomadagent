@@ -21,15 +21,15 @@
 //  - 모델 선택은 헤더의 버튼(`#model-btn`) 하나와 시트(`#model-sheet`)다. 버튼은
 //    고른 모델의 라벨(커스텀 id 는 프로바이더 접두사를 뺀 순수 id)을 쓰고, 누르면
 //    시트가 열린다. 시트는 담백한 2단이다 — 왼쪽은 지금 켜진 프로바이더의 텍스트
-//    줄(각 줄의 × 는 그 프로바이더를 PUT 으로 끈다), 오른쪽은 고른 프로바이더의
-//    큐레이션 모델(최대 5개, `custom: true` 제외)을 테두리 없는 메뉴 줄로 그린다.
-//    모델 줄을 고르면 곧바로 적용하고 `POST /settings/model` 로 저장하고 시트를
-//    닫는다. 오른쪽 아래 `+ Custom model…` 은 접힌 채 있다가 펼치면 입력칸과 `Use`
-//    를 보여 주고, 커스텀 모델이 선택된 채 시트를 열면 펼쳐진 채 순수 id 가 들어
-//    있다. 보내는 id 와 저장하는 기본 모델은 `provider/id` 이며, 이미 붙은 접두사는
-//    중복하지 않는다. 시트 헤드의 `+ Add` 는 `#provider-add-form` 을 펼쳐
-//    프로바이더·키를 `PUT /settings/providers/:id` 로 저장하고, 설정 안내의 링크는
-//    시트를 그 폼과 함께 연다. 시트는 배경·닫기 버튼·Escape 로 닫힌다.
+//    줄(각 줄의 × 는 확인창에서 확인을 받아야 그 프로바이더를 PUT 으로 끈다),
+//    오른쪽은 고른 프로바이더의 큐레이션 모델(최대 5개, `custom: true` 제외)을
+//    테두리 없는 메뉴 줄로 그리고 그 아래 커스텀 id 입력칸 하나를 늘 보여 준다.
+//    모델 줄을 고르면, 칸에 id 를 넣고 Enter 를 누르면 곧바로 적용하고
+//    `POST /settings/model` 로 저장하고 시트를 닫는다. 보내는 id 와 저장하는 기본
+//    모델은 `provider/id` 이며, 이미 붙은 접두사는 중복하지 않는다. 시트 헤드의
+//    `+ Add Provider` 는 `#provider-add-form` 을 펼쳐 프로바이더·키를
+//    `PUT /settings/providers/:id` 로 저장하고, 설정 안내의 링크는 시트를 그 폼과
+//    함께 연다. 시트는 배경·닫기 버튼·Escape 로 닫힌다.
 import vm from "node:vm";
 import { page } from "../src/agent/ui.ts";
 
@@ -206,9 +206,18 @@ const document = {
 	},
 };
 
+/** What the page's `confirm()` answers, and every question it was asked. */
+let confirmAnswer = true;
+const confirmCalls = [];
+const confirmMock = (text) => {
+	confirmCalls.push(String(text));
+	return confirmAnswer;
+};
+
 const window = {
 	matchMedia: () => ({ matches: false, addEventListener() {} }),
 	addEventListener() {},
+	confirm: confirmMock,
 };
 
 const storage = new Map();
@@ -404,20 +413,32 @@ check(
 	sheetHtml.slice(0, 300)
 );
 check(
-	"모델 시트 헤드에 + Add 와 닫기가 있고, 프로바이더 선택 셀렉트는 없다",
+	"모델 시트 헤드에 + Add Provider 와 닫기가 있고, 프로바이더 선택 셀렉트는 없다",
 	!/<select id="provider"/.test(html) &&
-		/<strong id="model-title">Model<\/strong>[\s\S]{0,300}?<button id="provider-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="provider-add-form">\+ Add<\/button>[\s\S]{0,300}?<button id="model-close"/.test(
+		/<strong id="model-title">Model<\/strong>[\s\S]{0,300}?<button id="provider-add-open" type="button" class="mcp-addbtn" aria-expanded="false" aria-controls="provider-add-form">\+ Add Provider<\/button>[\s\S]{0,300}?<button id="model-close"/.test(
 			sheetHtml
 		),
 	sheetHtml.slice(0, 700)
 );
 check(
-	"모델 시트는 좌 프로바이더·우 모델의 2단이고 커스텀은 접힌 채다",
+	"모델 시트는 좌 프로바이더·우 모델의 2단이고, 목록 아래에 Enter others 칸 하나가 늘 있다",
 	/<div id="model-providers" class="model-providers" role="tablist"/.test(sheetHtml) &&
 		/<div id="model-list" class="model-list" role="listbox"/.test(sheetHtml) &&
-		/<button id="custom-toggle" type="button" aria-expanded="false" aria-controls="custom-box">\+ Custom model/.test(sheetHtml) &&
-		/<div id="custom-box" class="model-custom" hidden>[\s\S]{0,300}?<input id="custom-model"[\s\S]{0,300}?<button id="custom-apply" type="button" class="primary">Use<\/button>/.test(sheetHtml),
+		/<div id="custom-wrap" class="model-custom-wrap">[\s\S]{0,200}?<input id="custom-model"[\s\S]{0,200}?placeholder="Enter others"/.test(sheetHtml) &&
+		!/id="custom-toggle"/.test(sheetHtml) &&
+		!/id="custom-apply"/.test(sheetHtml) &&
+		!/id="custom-box"/.test(sheetHtml),
 	sheetHtml
+);
+check(
+	"모델 시트에는 하단 설명 문구가 없다",
+	!/A custom id runs on/.test(sheetHtml) && !/<p class="mcp-hint">/.test(sheetHtml),
+	sheetHtml.slice(-400)
+);
+check(
+	"커스텀 칸 위에는 구분선이 없다",
+	/\.model-custom-wrap\{display:flex;margin-top:auto\}/.test(html) && !/\.model-custom-wrap\{[^}]*border-top/.test(html),
+	"커스텀 칸 CSS 가 다르다"
 );
 check(
 	"모델 줄은 테두리 없이 선택만 옅게 강조한다",
@@ -470,10 +491,13 @@ const context = vm.createContext({
 	cancelAnimationFrame: (id) => clearTimeout(id),
 	setTimeout,
 	clearTimeout,
-	confirm: () => true,
+	confirm: confirmMock,
 	console,
 });
 let threw = null;
+// The markup gives the custom field its prompt; the shim does not read
+// attributes, so the one the script never writes is seeded here.
+element("custom-model").placeholder = "Enter others";
 try {
 	vm.runInContext(script, context, { filename: "agent-ui.js" });
 } catch (error) {
@@ -740,10 +764,8 @@ const modelLabel = element("model-label");
 const modelSheet = element("model-sheet");
 const modelProviders = element("model-providers");
 const modelList = element("model-list");
-const customToggle = element("custom-toggle");
-const customBox = element("custom-box");
+const customWrap = element("custom-wrap");
 const customField = element("custom-model");
-const customApply = element("custom-apply");
 const modelEmpty = element("model-empty");
 const modelEmptyOpen = element("model-empty-open");
 const providerAddOpen = element("provider-add-open");
@@ -811,7 +833,11 @@ modelBtn.dispatch("click");
 await flush();
 check("모델 버튼을 누르면 시트가 열린다", sheetOpen(), modelSheet.className);
 check("시트를 열면 추가 폼은 접혀 있다", !addFormOpen());
-check("시트를 열면 커스텀 칸도 접혀 있다", customBox.hidden === true && customToggle.getAttribute("aria-expanded") === "false");
+check(
+	"시트를 열면 칸은 목록 아래에 Enter others 안내로 보인다",
+	customWrap.hidden === false && customField.placeholder === "Enter others",
+	JSON.stringify({ hidden: customWrap.hidden, placeholder: customField.placeholder })
+);
 element("model-close").dispatch("click");
 await flush();
 check("닫기 버튼으로 시트를 닫는다", !sheetOpen(), modelSheet.className);
@@ -827,12 +853,11 @@ await flush();
 check("시트 안을 눌러서는 닫히지 않는다", sheetOpen(), modelSheet.className);
 document.dispatch("keydown", { key: "a", preventDefault() {} });
 check("다른 키는 시트를 닫지 않는다", sheetOpen());
-customToggle.dispatch("click");
-check("+ Custom model… 을 누르면 커스텀 칸이 펼쳐진다", customBox.hidden === false && customToggle.getAttribute("aria-expanded") === "true");
 customField.value = "쓰다-만-id";
 document.dispatch("keydown", { key: "Escape", preventDefault() {} });
 await flush();
-check("Escape 는 펼친 폼 대신 시트를 닫는다", !sheetOpen(), modelSheet.className);
+check("Escape 는 시트를 닫는다", !sheetOpen(), modelSheet.className);
+check("쓰다 만 커스텀 id 는 시트를 닫으면 버려진다", customField.value === "", JSON.stringify(customField.value));
 
 // ── 목록에서 고르면 곧바로 적용·저장하고 닫는다 ──────────────────────────
 modelBtn.dispatch("click");
@@ -872,30 +897,30 @@ rowOf("o1").dispatch("click");
 await flush();
 check("다른 프로바이더의 모델을 고르면 그 모델로 적용·저장하고 닫는다", context.selectedModel() === "o1" && modelsSaved.at(-1) === "o1" && !sheetOpen(), JSON.stringify({ model: context.selectedModel(), saved: modelsSaved.at(-1) }));
 
-// ── 커스텀 모델: 접힌 칸을 펼쳐 provider/ 접두사를 붙여 적용한다 ──────────
+// ── 커스텀 모델: 목록 아래 칸에 id 를 넣고 Enter 로 적용한다 ──────────────
 modelBtn.dispatch("click");
 await flush();
-check("목록의 모델로 열면 커스텀 칸은 접혀 있다", customBox.hidden === true);
-customToggle.dispatch("click");
-check("커스텀 토글은 칸을 펼치고 aria-expanded 를 바꾼다", customBox.hidden === false && customToggle.getAttribute("aria-expanded") === "true");
+check("목록의 모델로 열면 커스텀 칸은 비어 있다", customField.value === "", JSON.stringify(customField.value));
+const enterPrevented = [];
 customField.value = "gpt-6-luna";
-customApply.dispatch("click");
+customField.dispatch("keydown", { key: "Enter", preventDefault: () => enterPrevented.push("prevented") });
 await flush();
 check("커스텀 id 에는 그 프로바이더를 붙여 쓴다", context.selectedModel() === "openai/gpt-6-luna", context.selectedModel());
+check("Enter 로 적용할 때 기본 동작을 막는다", enterPrevented.length === 1, JSON.stringify(enterPrevented));
 check("커스텀 모델의 버튼 라벨은 접두사를 뺀 순수 id 다", modelLabel.textContent === "gpt-6-luna", modelLabel.textContent);
 check("커스텀 모델도 기본 모델로 저장한다", modelsSaved.at(-1) === "openai/gpt-6-luna", JSON.stringify(modelsSaved));
-check("커스텀 모델을 적용하면 시트가 닫힌다", !sheetOpen(), modelSheet.className);
+check("Enter 로 적용하면 시트가 닫힌다", !sheetOpen(), modelSheet.className);
 check("커스텀 id 는 칸에 접두사 없이 남는다", customField.value === "gpt-6-luna", JSON.stringify(customField.value));
 check("커스텀 모델을 쓰면 목록의 어떤 줄도 선택으로 남지 않는다", modelList.children.every((row) => !row.classList.contains("on")));
 modelBtn.dispatch("click");
 await flush();
 check(
-	"커스텀 모델이 선택된 상태로 열면 칸이 펼쳐진 채 순수 id 가 들어 있다",
-	customBox.hidden === false && customField.value === "gpt-6-luna",
-	JSON.stringify({ open: !customBox.hidden, value: customField.value })
+	"커스텀 모델이 선택된 상태로 열면 칸에 순수 id 가 들어 있다",
+	customWrap.hidden === false && customField.value === "gpt-6-luna",
+	JSON.stringify({ shown: !customWrap.hidden, value: customField.value })
 );
 customField.value = "openai/gpt-6-luna";
-customApply.dispatch("click");
+customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
 await flush();
 check(
 	"이미 붙은 접두사는 중복되지 않는다",
@@ -905,39 +930,35 @@ check(
 modelBtn.dispatch("click");
 await flush();
 customField.value = "gpt-6-luna-v2";
-const enterPrevented = [];
-customField.dispatch("keydown", { key: "Enter", preventDefault: () => enterPrevented.push("prevented") });
+customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
 await flush();
 check(
-	"커스텀 칸에서 Enter 로도 적용한다",
-	context.selectedModel() === "openai/gpt-6-luna-v2" && modelsSaved.at(-1) === "openai/gpt-6-luna-v2",
-	JSON.stringify({ model: context.selectedModel(), saved: modelsSaved.at(-1) })
+	"칸에서 Enter 를 누르면 곧바로 적용·저장하고 시트를 닫는다",
+	context.selectedModel() === "openai/gpt-6-luna-v2" && modelsSaved.at(-1) === "openai/gpt-6-luna-v2" && !sheetOpen(),
+	JSON.stringify({ model: context.selectedModel(), saved: modelsSaved.at(-1), open: sheetOpen() })
 );
-check("Enter 로 적용할 때 기본 동작을 막는다", enterPrevented.length === 1, JSON.stringify(enterPrevented));
-check("Enter 로 적용하면 시트가 닫힌다", !sheetOpen(), modelSheet.className);
 modelBtn.dispatch("click");
 await flush();
 customField.value = "";
-customApply.dispatch("click");
+customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
 await flush();
 check(
-	"빈 커스텀 칸으로는 아무것도 바꾸지 않는다",
+	"빈 커스텀 칸에서 Enter 로는 아무것도 바꾸지 않는다",
 	context.selectedModel() === "openai/gpt-6-luna-v2" && sheetOpen(),
 	JSON.stringify({ model: context.selectedModel(), open: sheetOpen() })
 );
 element("model-close").dispatch("click");
 await flush();
 
-// ── 프로바이더마다 다른 placeholder ─────────────────────────────────────
+// ── 칸의 안내는 프로바이더와 무관하게 Enter others ──────────────────────
 modelBtn.dispatch("click");
 await flush();
 providerPick("cloudflare-workers-ai").dispatch("click");
 await flush();
-check("Workers AI 의 placeholder 는 @cf/...", customField.placeholder === "@cf/...", customField.placeholder);
+check("프로바이더를 골라도 칸의 안내는 Enter others 그대로다", customField.placeholder === "Enter others", customField.placeholder);
 check("Workers AI 의 목록은 자기 모델만", modelRows().join(",") === "w1", modelRows().join(","));
-customToggle.dispatch("click");
 customField.value = "@cf/meta/llama-9";
-customApply.dispatch("click");
+customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
 await flush();
 check(
 	"@cf/ id 는 접두사를 중복하지 않고 그대로 쓴다",
@@ -954,9 +975,9 @@ modelBtn.dispatch("click");
 await flush();
 providerPick("openrouter").dispatch("click");
 await flush();
-check("OpenRouter 의 placeholder 는 vendor/model-id", customField.placeholder === "vendor/model-id", customField.placeholder);
+check("OpenRouter 에서도 칸의 안내는 Enter others 그대로다", customField.placeholder === "Enter others", customField.placeholder);
 customField.value = "anthropic/claude-sonnet-5.5";
-customApply.dispatch("click");
+customField.dispatch("keydown", { key: "Enter", preventDefault() {} });
 await flush();
 check(
 	"OpenRouter 의 vendor/model id 에도 openrouter/ 를 붙인다",
@@ -1007,7 +1028,7 @@ check("복원한 프로바이더의 큐레이션 모델만 목록에 있다", mo
 check("복원은 저장을 일으키지 않는다", modelsSaved.at(-1) === "openrouter/anthropic/claude-sonnet-5.5", JSON.stringify(modelsSaved.slice(-2)));
 modelBtn.dispatch("click");
 await flush();
-check("복원한 커스텀 모델로 시트를 열면 칸이 펼쳐져 있다", customBox.hidden === false && customField.value === "gpt-6-luna", JSON.stringify({ open: !customBox.hidden, value: customField.value }));
+check("복원한 커스텀 모델로 시트를 열면 칸에 순수 id 가 있다", customWrap.hidden === false && customField.value === "gpt-6-luna", JSON.stringify({ shown: !customWrap.hidden, value: customField.value }));
 element("model-close").dispatch("click");
 await flush();
 
@@ -1149,9 +1170,9 @@ await context.loadModels();
 await flush();
 modelBtn.dispatch("click");
 await flush();
-check("+ Add 를 누르면 시트 본문에 폼이 펼쳐진다", !addFormOpen());
+check("+ Add Provider 를 누르면 시트 본문에 폼이 펼쳐진다", !addFormOpen());
 providerAddOpen.dispatch("click");
-check("+ Add 는 폼을 펼치고 aria-expanded 를 바꾼다", addFormOpen() && providerAddOpen.getAttribute("aria-expanded") === "true");
+check("+ Add Provider 는 폼을 펼치고 aria-expanded 를 바꾼다", addFormOpen() && providerAddOpen.getAttribute("aria-expanded") === "true");
 check("폼은 다섯 프로바이더를 순서대로 담고, 아직 꺼진 첫 프로바이더를 고른다", addOptions().join(",") === "google,anthropic,openai,cloudflare-workers-ai,openrouter" && addProviderId.value === "anthropic", JSON.stringify({ options: addOptions(), chosen: addProviderId.value }));
 check("프로바이더 라벨은 사람이 읽는 이름이다", addOptionLabels().join(",") === "Google,Anthropic,OpenAI,Cloudflare Workers AI,OpenRouter", addOptionLabels().join(","));
 check("키가 필요한 프로바이더는 키 칸을 보여 준다", addKeyRow.hidden === false && addNoKey.hidden === true);
@@ -1188,12 +1209,24 @@ check(
 check("그 프로바이더의 모델이 오른쪽에 있다", modelRows().join(",") === "anthropic-1", modelRows().join(","));
 check("프로바이더를 더해도 지금 모델은 그대로다", context.selectedModel() === "m1" && modelLabel.textContent === "Model 1", JSON.stringify({ model: context.selectedModel(), label: modelLabel.textContent }));
 
-// ── 왼쪽 줄의 × 로 프로바이더를 끈다 ────────────────────────────────────
+// ── 왼쪽 줄의 × 는 확인창을 거쳐 프로바이더를 끈다 ──────────────────────
 const activeBeforeOff = context.activeProvider;
+const offsBefore = providerSaves.length;
+const confirmsBefore = confirmCalls.length;
+confirmAnswer = false;
+providerOffButton("openrouter").dispatch("click", { stopPropagation() {} });
+await flush();
+check("× 는 그 프로바이더를 끄기 전에 확인창을 띄운다", confirmCalls.length === confirmsBefore + 1 && confirmCalls.at(-1) === "Disable OpenRouter?", JSON.stringify(confirmCalls.at(-1)));
+check(
+	"확인창에서 취소하면 아무것도 보내지 않고 프로바이더도 남긴다",
+	providerSaves.length === offsBefore && providerRows().includes("openrouter"),
+	JSON.stringify({ saves: providerSaves.length, rows: providerRows() })
+);
+confirmAnswer = true;
 providerOffButton("openrouter").dispatch("click", { stopPropagation() {} });
 await flush();
 check(
-	"× 는 PUT 으로 그 프로바이더를 끈다",
+	"확인창에서 확인하면 PUT 으로 그 프로바이더를 끈다",
 	providerSaves.at(-1)?.id === "openrouter" && providerSaves.at(-1)?.body.enabled === false,
 	JSON.stringify(providerSaves.at(-1))
 );
